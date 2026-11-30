@@ -6,13 +6,6 @@
         title="Reportes y Estadísticas de Recuperación"
         description="Análisis integral del rendimiento del agente inteligente, consultas a fuentes externas y enriquecimiento del repositorio científico."
       />
-      <!-- Badge de Estado de Datos -->
-      <div class="flex items-center gap-2 print:hidden">
-        <span class="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-          <span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-          Datos en tiempo real (PostgreSQL)
-        </span>
-      </div>
     </div>
 
     <!-- Selector de período y exportación -->
