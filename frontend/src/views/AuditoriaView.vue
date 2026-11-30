@@ -646,6 +646,7 @@ const filterCategories = computed(() => [
   { key: 'validaciones', label: 'Validaciones', count: parsedEvents.value.filter(e => e.action.toLowerCase().includes('valid')).length },
   { key: 'rechazos', label: 'Rechazos', count: parsedEvents.value.filter(e => e.action.toLowerCase().includes('rechaz')).length },
   { key: 'ediciones', label: 'Ediciones', count: parsedEvents.value.filter(e => e.action.toLowerCase().includes('edit')).length },
+  { key: 'exportaciones', label: 'Exportaciones CSV', count: parsedEvents.value.filter(e => e.action.toLowerCase().includes('export')).length },
   { key: 'seguridad', label: 'Seguridad / Sesión', count: parsedEvents.value.filter(e => e.isSystem).length },
 ])
 
@@ -677,6 +678,7 @@ const getActionIcon = (action: string) => {
   if (a.includes('aprob')) return CheckCircle2
   if (a.includes('rechaz')) return XCircle
   if (a.includes('edit')) return Edit
+  if (a.includes('export')) return Download
   if (a.includes('enrique')) return Zap
   if (a.includes('login') || a.includes('sesión') || a.includes('sesion')) return Key
   return Activity
@@ -690,6 +692,7 @@ const getActionBadgeClass = (action: string): string => {
   if (a.includes('aprob')) return 'bg-emerald-50 text-emerald-700 border-emerald-200'
   if (a.includes('rechaz')) return 'bg-rose-50 text-rose-700 border-rose-200'
   if (a.includes('edit')) return 'bg-amber-50 text-amber-800 border-amber-200'
+  if (a.includes('export')) return 'bg-emerald-50 text-emerald-800 border-emerald-200'
   if (a.includes('enrique')) return 'bg-cyan-50 text-cyan-800 border-cyan-200'
   if (a.includes('login') || a.includes('sesión')) return 'bg-indigo-50 text-indigo-700 border-indigo-200'
   return 'bg-slate-100 text-slate-700 border-slate-200'
@@ -939,6 +942,8 @@ const filteredEvents = computed(() => {
     list = list.filter(e => e.action.toLowerCase().includes('rechaz'))
   } else if (selectedCategory.value === 'ediciones') {
     list = list.filter(e => e.action.toLowerCase().includes('edit'))
+  } else if (selectedCategory.value === 'exportaciones') {
+    list = list.filter(e => e.action.toLowerCase().includes('export'))
   } else if (selectedCategory.value === 'seguridad') {
     list = list.filter(e => e.isSystem)
   }

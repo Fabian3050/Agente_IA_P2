@@ -150,6 +150,27 @@ export const proposalService = {
     return res.data
   },
 
+  async previewApprovedQueueCSV(): Promise<{
+    status: string
+    total_exported: number
+    columns: string[]
+    rows: Array<Record<string, any>>
+  }> {
+    const res = await ms4Client.get('/dspace/enrichment-queue/export-csv/preview')
+    return res.data
+  },
+
+  async exportApprovedQueueCSV(params: { user_id?: string; user_name?: string; user_email?: string }): Promise<{
+    status: string
+    filename: string
+    total_exported: number
+    columns: string[]
+    csv_content: string
+  }> {
+    const res = await ms4Client.post('/dspace/enrichment-queue/export-csv', params)
+    return res.data
+  },
+
   async detectMissing(items: Array<{ item_id: string; title: string; missing_fields: string[]; doi?: string; last_modified_dspace?: string }>) {
     const res = await ms4Client.post('/v3/proposals/detect-missing', { items })
     return res.data

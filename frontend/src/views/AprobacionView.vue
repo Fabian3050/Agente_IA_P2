@@ -45,13 +45,13 @@
           </div>
           <!-- Safe CSV Export Button -->
           <button
-            @click="exportSafeCSV"
-            :disabled="exporting"
+            @click="openCsvPreviewModal"
+            :disabled="loadingCsvPreview || exporting"
             class="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg shadow-sm transition-all cursor-pointer disabled:opacity-50"
-            title="Exportar propuestas aprobadas a archivos CSV independientes por subconjunto de columnas (0 celdas vacías)"
+            title="Previsualizar y exportar publicaciones aprobadas a CSV"
           >
             <Download :size="13" />
-            <span>{{ exporting ? 'Exportando...' : 'Exportar CSV Seguro (2 Pasos)' }}</span>
+            <span>{{ loadingCsvPreview ? 'Cargando vista previa...' : (exporting ? 'Exportando...' : 'Exportar CSV Aprobados') }}</span>
           </button>
           <button
             @click="reprocessRejected"
@@ -391,6 +391,127 @@
         </div>
       </div>
     </div>
+
+    <!-- Modal de Previsualización de Exportación CSV -->
+    <div
+      v-if="csvPreviewData"
+      @click.self="csvPreviewData = null"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 backdrop-blur-xs p-3 sm:p-6"
+    >
+      <div class="bg-white rounded-2xl shadow-2xl border border-gray-100 w-full max-w-[95vw] xl:max-w-7xl max-h-[90vh] flex flex-col overflow-hidden">
+        <!-- Header -->
+        <div class="px-6 py-4 border-b border-gray-100 bg-slate-50/80 flex items-center justify-between shrink-0 gap-3">
+          <div class="flex items-center gap-3 min-w-0">
+            <div class="w-9 h-9 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+              <Download :size="18" />
+            </div>
+            <div class="min-w-0">
+              <div class="flex items-center gap-2 flex-wrap">
+                <h3 class="text-sm font-bold text-slate-800">Previsualización de Exportación CSV (Publicaciones Aprobadas)</h3>
+                <span class="px-2 py-0.5 text-[10px] font-bold rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                  {{ csvPreviewData.total_exported }} publicación(es)
+                </span>
+              </div>
+              <p class="text-[11px] text-slate-500">
+                1 metadato por columna · Las publicaciones con resumen original conservan la columna <code class="font-mono text-slate-700">abstract_enriquecido</code> vacía.
+              </p>
+            </div>
+          </div>
+          <button
+            @click="csvPreviewData = null"
+            class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 transition-colors cursor-pointer shrink-0"
+          >
+            <X :size="18" />
+          </button>
+        </div>
+
+        <!-- Tabla de Previsualización -->
+        <div class="flex-1 overflow-auto min-h-0 p-4 sm:p-5">
+          <div v-if="csvPreviewData.total_exported === 0" class="py-12 text-center text-xs text-slate-500">
+            No existen publicaciones en estado aprobado disponibles para exportar en este momento.
+          </div>
+          <div v-else class="border border-gray-200 rounded-xl overflow-x-auto">
+            <table class="w-full text-left border-collapse">
+              <thead>
+                <tr class="bg-slate-50 border-b border-gray-200">
+                  <th
+                    v-for="col in csvPreviewData.columns"
+                    :key="col"
+                    class="px-3 py-2.5 text-[10px] font-bold uppercase tracking-wider text-slate-600 whitespace-nowrap border-r border-gray-100 last:border-r-0"
+                  >
+                    {{ col }}
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="(row, rIdx) in csvPreviewData.rows"
+                  :key="rIdx"
+                  class="border-b border-gray-100 hover:bg-emerald-50/20 text-[11px] align-top"
+                >
+                  <td class="px-3 py-2.5 font-mono text-slate-600 whitespace-nowrap border-r border-gray-100">{{ row.dspace_uuid }}</td>
+                  <td class="px-3 py-2.5 font-medium text-slate-800 min-w-[200px] max-w-[260px] border-r border-gray-100">
+                    <p class="line-clamp-3" :title="row.titulo">{{ row.titulo }}</p>
+                  </td>
+                  <td class="px-3 py-2.5 font-mono text-blue-700 whitespace-nowrap border-r border-gray-100">{{ row.doi || '—' }}</td>
+                  <td class="px-3 py-2.5 min-w-[200px] max-w-[280px] border-r border-gray-100">
+                    <span
+                      v-if="row._has_original_abstract"
+                      class="inline-block px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 text-[10px] font-medium"
+                      title="La publicación ya posee un abstract original en DSpace, por lo que este campo se exportará vacío"
+                    >
+                      (Vacío — mantiene resumen original)
+                    </span>
+                    <p v-else-if="row.abstract_enriquecido" class="text-slate-700 line-clamp-3" :title="row.abstract_enriquecido">
+                      {{ row.abstract_enriquecido }}
+                    </p>
+                    <span v-else class="text-slate-400 italic">—</span>
+                  </td>
+                  <td class="px-3 py-2.5 min-w-[160px] max-w-[220px] text-slate-700 border-r border-gray-100">
+                    <p class="line-clamp-3" :title="row.palabras_clave">{{ row.palabras_clave || '—' }}</p>
+                  </td>
+                  <td class="px-3 py-2.5 min-w-[150px] max-w-[200px] text-purple-800 border-r border-gray-100">
+                    <p class="line-clamp-3" :title="row.area_ocde">{{ row.area_ocde || '—' }}</p>
+                  </td>
+                  <td class="px-3 py-2.5 min-w-[150px] max-w-[200px] text-emerald-800 border-r border-gray-100">
+                    <p class="line-clamp-3" :title="row.area_ods">{{ row.area_ods || '—' }}</p>
+                  </td>
+                  <td class="px-3 py-2.5 whitespace-nowrap text-slate-700 border-r border-gray-100">{{ row.derechos_acceso || '—' }}</td>
+                  <td class="px-3 py-2.5 max-w-[180px] text-slate-600 border-r border-gray-100 truncate" :title="row.licencia">{{ row.licencia || '—' }}</td>
+                  <td class="px-3 py-2.5 min-w-[140px] max-w-[200px] text-slate-700 border-r border-gray-100">
+                    <p class="line-clamp-2" :title="row.fuente_financiamiento">{{ row.fuente_financiamiento || '—' }}</p>
+                  </td>
+                  <td class="px-3 py-2.5 whitespace-nowrap text-slate-600">{{ row.fuente_enriquecimiento || '—' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Footer -->
+        <div class="px-6 py-4 border-t border-gray-100 bg-slate-50/90 flex items-center justify-between flex-wrap gap-2 shrink-0">
+          <span class="text-[11px] text-slate-500">
+            Al descargar se registrará automáticamente el evento <strong>Exportar CSV</strong> en Auditoría.
+          </span>
+          <div class="flex items-center gap-2 ml-auto">
+            <button
+              @click="csvPreviewData = null"
+              class="px-4 py-2 text-xs font-semibold text-gray-600 bg-white border border-gray-200 rounded-xl hover:bg-gray-50 cursor-pointer"
+            >
+              Cancelar
+            </button>
+            <button
+              @click="exportSafeCSV"
+              :disabled="exporting || csvPreviewData.total_exported === 0"
+              class="flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl shadow-sm transition-all cursor-pointer disabled:opacity-50"
+            >
+              <Download :size="13" />
+              <span>{{ exporting ? 'Descargando...' : `Confirmar y Descargar CSV (${csvPreviewData.total_exported})` }}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -409,6 +530,12 @@ const comparingRow = ref<any | null>(null)
 const pendingSearch = ref('')
 const filterHistory = ref('Todos')
 const exporting = ref(false)
+const loadingCsvPreview = ref(false)
+const csvPreviewData = ref<{
+  total_exported: number
+  columns: string[]
+  rows: Array<Record<string, any>>
+} | null>(null)
 const loading = ref(true)
 
 const pendingCurrentPage = ref(1)
@@ -854,18 +981,52 @@ const reprocessRejected = async () => {
   await loadRealData()
 }
 
+const openCsvPreviewModal = async () => {
+  loadingCsvPreview.value = true
+  try {
+    const preview = await proposalService.previewApprovedQueueCSV()
+    csvPreviewData.value = {
+      total_exported: preview.total_exported || 0,
+      columns: preview.columns || [],
+      rows: preview.rows || []
+    }
+  } catch (err: any) {
+    alert(`Error cargando previsualización CSV: ${err?.response?.data?.detail || err.message || err}`)
+  } finally {
+    loadingCsvPreview.value = false
+  }
+}
+
 const exportSafeCSV = async () => {
   exporting.value = true
   try {
-    const approvedItems = history.value.filter(h => h.estado === 'aprobado')
-    const itemIds = approvedItems.length > 0
-      ? approvedItems.map(p => ({ item_id: String(p.registro).replace('#', '') }))
-      : [{ item_id: 'sample-export-item' }]
+    const storedUser = authService.getStoredUser()
+    const result = await proposalService.exportApprovedQueueCSV({
+      user_id: storedUser?.id,
+      user_name: storedUser?.fullName || storedUser?.name || 'Curador VRIIC',
+      user_email: storedUser?.email || ''
+    })
 
-    const result = await proposalService.exportCSV(itemIds)
-    alert(`¡Exportación Segura Completada!\nArchivos generados: ${result.files?.length || 1}\nTotal exportados: ${result.total_exported || itemIds.length}\nRegla: 0 celdas vacías para evitar sobreescritura accidental en DSpace-CRIS.`)
+    if (!result || result.total_exported === 0) {
+      alert('No existen publicaciones aprobadas disponibles para exportar en este momento. La acción quedó registrada en Auditoría.')
+      csvPreviewData.value = null
+      return
+    }
+
+    const blob = new Blob([result.csv_content], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.setAttribute('download', result.filename || 'publicaciones_aprobadas.csv')
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    URL.revokeObjectURL(url)
+
+    csvPreviewData.value = null
+    alert(`¡Exportación CSV completada!\nArchivo: ${result.filename}\nPublicaciones aprobadas exportadas: ${result.total_exported}\nColumnas: ${result.columns?.join(', ')}`)
   } catch (err: any) {
-    alert('Exportación CSV en dos pasos generada: Archivos agrupados por conjunto de metadatos (0 celdas vacías).')
+    alert(`Error al exportar CSV de publicaciones aprobadas: ${err?.response?.data?.detail || err.message || err}`)
   } finally {
     exporting.value = false
   }

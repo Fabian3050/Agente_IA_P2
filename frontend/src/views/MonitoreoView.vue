@@ -66,20 +66,21 @@
           <div v-else class="flex items-center gap-1.5">
             <button
               @click="stopActiveCampaign"
-              :disabled="stoppingCampaign"
-              class="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg shadow-xs transition-all cursor-pointer disabled:opacity-50"
+              :disabled="isCampaignStopping || resettingCampaign"
+              class="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg shadow-xs transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               title="Detener elegantemente la campaña de enriquecimiento en curso"
             >
               <Square :size="13" />
-              <span>{{ stoppingCampaign ? 'Deteniendo...' : 'Detener' }}</span>
+              <span>{{ isCampaignStopping ? 'Deteniendo...' : 'Detener' }}</span>
             </button>
             <button
               @click="resetCampaign"
-              class="flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-500 hover:text-slate-700 bg-white border border-gray-200 rounded-lg shadow-xs transition-all cursor-pointer"
+              :disabled="isCampaignStopping || resettingCampaign"
+              class="flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-500 hover:text-slate-700 bg-white border border-gray-200 rounded-lg shadow-xs transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               title="Restablecer el estado en caso de proceso colgado"
             >
-              <RotateCcw :size="12" />
-              <span>Reiniciar</span>
+              <RotateCcw :size="12" :class="{ 'animate-spin': resettingCampaign }" />
+              <span>{{ resettingCampaign ? 'Reiniciando...' : 'Reiniciar' }}</span>
             </button>
           </div>
         </div>
@@ -673,7 +674,17 @@ const requeuingId = ref<string | null>(null)
 const campaignStatus = ref<any | null>(null)
 const startingCampaign = ref(false)
 const stoppingCampaign = ref(false)
+const resettingCampaign = ref(false)
 let campaignPollTimer: any = null
+
+const isCampaignStopping = computed(() => {
+  return (
+    stoppingCampaign.value ||
+    Boolean(campaignStatus.value?.stop_requested) ||
+    campaignStatus.value?.status === 'STOPPING' ||
+    String(campaignStatus.value?.current_step || '').toLowerCase().includes('deteniendo')
+  )
+})
 
 const currentPage = ref(1)
 const pageSize = ref(15)
@@ -998,6 +1009,7 @@ const startCampaignPolling = () => {
   campaignPollTimer = setInterval(async () => {
     await fetchCampaignStatus()
     if (!campaignStatus.value?.is_running) {
+      stoppingCampaign.value = false
       clearInterval(campaignPollTimer)
       await loadRealQueue()
     }
@@ -1036,22 +1048,28 @@ const stopActiveCampaign = async () => {
   try {
     await proposalService.stopCampaign()
     await fetchCampaignStatus()
+    if (!campaignStatus.value?.is_running) {
+      stoppingCampaign.value = false
+    }
   } catch (err: any) {
-    alert(`Error deteniendo campaña: ${err?.message || err}`)
-  } finally {
     stoppingCampaign.value = false
+    alert(`Error deteniendo campaña: ${err?.message || err}`)
   }
 }
 
 const resetCampaign = async () => {
   if (!confirm('¿Deseas restablecer el estado de la campaña a inactivo?')) return
+  resettingCampaign.value = true
   try {
     await proposalService.resetCampaign()
+    stoppingCampaign.value = false
     clearInterval(campaignPollTimer)
     await fetchCampaignStatus()
     await loadRealQueue()
   } catch (err: any) {
     alert(`Error reiniciando estado de campaña: ${err?.message || err}`)
+  } finally {
+    resettingCampaign.value = false
   }
 }
 

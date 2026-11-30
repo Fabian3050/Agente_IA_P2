@@ -881,6 +881,156 @@ def approve_queue_item(
 
     return {"status": "APPROVED", "id": item.id, "estado": item.estado}
 
+
+def _build_approved_csv_rows(db: Session):
+    """
+    Construye las columnas y filas normalizadas para la exportación CSV de publicaciones aprobadas
+    (estado SINCRONIZADO_DSPACE). Si la publicación ya posee resumen original, deja abstract_enriquecido vacío.
+    """
+    import json
+
+    try:
+        from models import DSpaceEnrichmentQueue
+    except ImportError:
+        from services.ms4_orchestrator.models import DSpaceEnrichmentQueue
+
+    approved_items = db.query(DSpaceEnrichmentQueue).filter(
+        DSpaceEnrichmentQueue.estado == "SINCRONIZADO_DSPACE"
+    ).order_by(DSpaceEnrichmentQueue.updated_at.desc()).all()
+
+    def _format_list_val(val) -> str:
+        if not val:
+            return ""
+        if isinstance(val, list):
+            return " || ".join(str(v).strip() for v in val if str(v).strip())
+        if isinstance(val, str):
+            trimmed = val.strip()
+            if not trimmed or trimmed in ("[]", "null"):
+                return ""
+            try:
+                parsed = json.loads(trimmed)
+                if isinstance(parsed, list):
+                    return " || ".join(str(v).strip() for v in parsed if str(v).strip())
+            except Exception:
+                pass
+            return trimmed
+        return str(val)
+
+    columns = [
+        "dspace_uuid",
+        "titulo",
+        "doi",
+        "abstract_enriquecido",
+        "palabras_clave",
+        "area_ocde",
+        "area_ods",
+        "derechos_acceso",
+        "licencia",
+        "fuente_financiamiento",
+        "fuente_enriquecimiento"
+    ]
+
+    rows = []
+    for it in approved_items:
+        rec = it.metadatos_recuperados if isinstance(it.metadatos_recuperados, dict) else {}
+        has_original_abstract = bool(it.resumen_original and str(it.resumen_original).strip())
+        export_abstract = "" if has_original_abstract else (it.abstract_enriquecido or rec.get("abstract") or "")
+        rows.append({
+            "dspace_uuid": it.dspace_uuid or "",
+            "titulo": it.titulo or "",
+            "doi": it.doi or rec.get("doi") or "",
+            "abstract_enriquecido": export_abstract,
+            "palabras_clave": _format_list_val(it.palabras_clave or rec.get("keywords")),
+            "area_ocde": _format_list_val(it.area_ocde or rec.get("area_ocde")),
+            "area_ods": _format_list_val(it.area_ods or rec.get("area_ods")),
+            "derechos_acceso": it.derechos_acceso or rec.get("access_rights") or "",
+            "licencia": it.licencia or rec.get("license") or "",
+            "fuente_financiamiento": _format_list_val(it.fuente_financiamiento or rec.get("funding")),
+            "fuente_enriquecimiento": it.fuente_enriquecimiento or rec.get("best_source") or "",
+            "_has_original_abstract": has_original_abstract
+        })
+
+    return columns, rows
+
+
+@router.get("/enrichment-queue/export-csv/preview")
+def preview_approved_queue_csv(db: Session = Depends(get_db)):
+    """
+    Retorna la previsualización tabular de todas las publicaciones aprobadas que se incluirán
+    en la exportación CSV (sin generar descarga ni registro de auditoría).
+    """
+    columns, rows = _build_approved_csv_rows(db)
+    return {
+        "status": "success",
+        "total_exported": len(rows),
+        "columns": columns,
+        "rows": rows
+    }
+
+
+@router.post("/enrichment-queue/export-csv")
+def export_approved_queue_csv(
+    payload: Optional[dict] = None,
+    db: Session = Depends(get_db)
+):
+    """
+    Exporta a formato CSV todas las publicaciones aprobadas (estado SINCRONIZADO_DSPACE),
+    incluyendo UUID de DSpace, título y cada metadato enriquecido en una columna independiente.
+    Registra la exportación en el log de auditoría de MS3 identificando al usuario responsable.
+    """
+    import csv
+    import io
+
+    columns, rows = _build_approved_csv_rows(db)
+
+    output = io.StringIO()
+    output.write("\ufeff")  # BOM UTF-8 para compatibilidad con Excel / DSpace
+    writer = csv.writer(output, quoting=csv.QUOTE_MINIMAL)
+    writer.writerow(columns)
+
+    for r in rows:
+        writer.writerow([r.get(col, "") for col in columns])
+
+    csv_content = output.getvalue()
+    total_exported = len(rows)
+    filename = f"publicaciones_aprobadas_dspace_{datetime.utcnow().strftime('%Y-%m-%d_%H%M')}.csv"
+
+    user_id = (payload or {}).get("user_id")
+    user_name = (payload or {}).get("user_name") or "Curador VRIIC"
+    user_email = (payload or {}).get("user_email") or ""
+
+    # Registro obligatorio de auditoría en MS3
+    try:
+        try:
+            from clients.ms_clients import MS3Client
+        except ImportError:
+            from services.ms4_orchestrator.clients.ms_clients import MS3Client
+        ms3_client = MS3Client()
+        ms3_client.record_audit_sync(
+            user_id=user_id,
+            item_id=None,
+            action="Exportar CSV",
+            new_value={
+                "archivo": filename,
+                "total_exportados": total_exported,
+                "usuario": user_name,
+                "email": user_email,
+                "columnas": columns,
+                "resumen": f"Exportación CSV de {total_exported} publicación(es) aprobada(s) realizada por {user_name}."
+            }
+        )
+    except Exception as e_aud:
+        print(f"[DSpaceRouter MS4] Advertencia registrando auditoría de exportación CSV en MS3: {e_aud}")
+
+    return {
+        "status": "success",
+        "filename": filename,
+        "total_exported": total_exported,
+        "columns": columns,
+        "csv_content": csv_content
+    }
+
+
 @router.post("/enrichment-queue/{item_id}/reject")
 def reject_queue_item(
     item_id: str,
