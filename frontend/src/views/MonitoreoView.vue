@@ -6,7 +6,7 @@
     />
 
     <!-- Stats bar -->
-    <div class="flex gap-4 mb-6">
+    <div class="flex flex-wrap gap-4 mb-6">
       <Card
         v-for="s in stats"
         :key="s.label"
@@ -193,7 +193,7 @@
                     </div>
                     <div class="space-y-1 py-0.5">
                       <label
-                        v-for="opt in ['Pendiente', 'Pendiente de validación', 'En proceso', 'Completado']"
+                        v-for="opt in ['Pendiente', 'Pendiente de validación', 'En proceso', 'Completado', 'Rechazado']"
                         :key="opt"
                         class="flex items-center gap-2.5 px-2 py-1.5 rounded-lg hover:bg-slate-50 cursor-pointer text-xs font-medium text-slate-700 select-none transition-colors"
                       >
@@ -300,16 +300,17 @@
                   </button>
                   <button
                     @click="runAgentSingle(row)"
-                    :disabled="enrichingIds[row.id] || row.estado === 'Completado' || row.estado === 'Pendiente de validación' || campaignStatus?.is_running"
-                    :title="campaignStatus?.is_running ? 'Enriquecimiento individual deshabilitado temporalmente mientras la campaña está en curso' : (row.estado === 'Completado' ? 'Registro enriquecido' : row.estado === 'Pendiente de validación' ? 'Registro enriquecido (requiere validación manual en sección Validación)' : 'Ejecutar agente sobre este único registro')"
+                    :disabled="enrichingIds[row.id] || row.estado === 'Completado' || row.estado === 'Pendiente de validación' || row.estado === 'Rechazado' || campaignStatus?.is_running"
+                    :title="campaignStatus?.is_running ? 'Enriquecimiento individual deshabilitado temporalmente mientras la campaña está en curso' : (row.estado === 'Completado' ? 'Registro enriquecido' : row.estado === 'Pendiente de validación' ? 'Registro enriquecido (requiere validación manual en sección Validación)' : row.estado === 'Rechazado' ? 'Registro rechazado (abra el detalle para revisar o re-encolar)' : 'Ejecutar agente sobre este único registro')"
                     class="p-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer disabled:cursor-not-allowed"
                     :class="[
-                      campaignStatus?.is_running ? 'text-slate-300 opacity-40' : (row.estado === 'Completado' ? 'text-emerald-600 bg-emerald-50' : row.estado === 'Pendiente de validación' ? 'text-amber-700 bg-amber-50 border border-amber-200' : 'text-[#1565C0] hover:bg-blue-50')
+                      campaignStatus?.is_running ? 'text-slate-300 opacity-40' : (row.estado === 'Completado' ? 'text-emerald-600 bg-emerald-50' : row.estado === 'Pendiente de validación' ? 'text-amber-700 bg-amber-50 border border-amber-200' : row.estado === 'Rechazado' ? 'text-rose-600 bg-rose-50 border border-rose-200' : 'text-[#1565C0] hover:bg-blue-50')
                     ]"
                   >
                     <div v-if="enrichingIds[row.id]" class="w-3.5 h-3.5 border-2 border-[#1565C0] border-t-transparent rounded-full animate-spin"></div>
                     <Check v-else-if="row.estado === 'Completado'" :size="14" />
                     <AlertCircle v-else-if="row.estado === 'Pendiente de validación'" :size="14" />
+                    <XCircle v-else-if="row.estado === 'Rechazado'" :size="14" />
                     <Zap v-else :size="14" />
                   </button>
                 </div>
@@ -431,6 +432,23 @@
                 <span class="text-[10px] font-medium text-slate-400 uppercase block">UUID DSpace</span>
                 <span class="text-xs font-mono font-medium text-slate-700 truncate block select-all cursor-copy" :title="selectedRecord.uuid">{{ selectedRecord.uuid || 'N/A' }}</span>
               </div>
+            </div>
+          </div>
+
+          <!-- Alerta de Registro Rechazado -->
+          <div
+            v-if="selectedRecord.estado === 'Rechazado'"
+            class="p-4 rounded-xl border border-rose-200 bg-rose-50/70 flex items-start gap-3 text-xs text-rose-900"
+          >
+            <XCircle :size="18" class="text-rose-600 shrink-0 mt-0.5" />
+            <div>
+              <p class="font-bold text-rose-950">Registro Rechazado (Excluido del procesamiento automático)</p>
+              <p class="mt-0.5 text-rose-800">
+                <strong>Motivo:</strong> {{ selectedRecord.mensajeError || 'Coincidencia rechazada por el curador o validador.' }}
+              </p>
+              <p class="text-[11px] text-rose-700 mt-1">
+                Este registro no será procesado automáticamente por la campaña para evitar recuperar la misma información errónea. Puede re-encolarlo manualmente si ya corrigió los metadatos base.
+              </p>
             </div>
           </div>
 
@@ -585,6 +603,16 @@
             <AlertCircle :size="14" /> Pendiente de Validación
           </button>
           <button
+            v-else-if="selectedRecord.estado === 'Rechazado'"
+            @click="requeueRecord(selectedRecord)"
+            :disabled="requeuingId === selectedRecord.id"
+            class="px-4 py-2 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            title="Devolver manualmente a estado PENDIENTE para volver a intentar el enriquecimiento"
+          >
+            <RotateCcw :size="14" :class="{ 'animate-spin': requeuingId === selectedRecord.id }" />
+            <span>{{ requeuingId === selectedRecord.id ? 'Re-encolando...' : 'Re-encolar a Pendiente' }}</span>
+          </button>
+          <button
             v-else
             @click="runAgentSingle(selectedRecord)"
             :disabled="enrichingIds[selectedRecord.id] || campaignStatus?.is_running"
@@ -639,6 +667,7 @@ const runningBatch = ref(false)
 const scanningMissing = ref(false)
 const loading = ref(true)
 const enrichingIds = ref<Record<string, boolean>>({})
+const requeuingId = ref<string | null>(null)
 
 // Estado de la Campaña Anual y Enriquecimiento Autónomo
 const campaignStatus = ref<any | null>(null)
@@ -655,6 +684,7 @@ const pendientesCount = ref(0)
 const pendientesValidacionCount = ref(0)
 const enProcesoCount = ref(0)
 const completadosCount = ref(0)
+const rechazadosCount = ref(0)
 
 const stats = computed(() => [
   { label: 'Total detectados', value: totalDetectados.value.toLocaleString('es-CL'), color: '#F57C00' },
@@ -662,6 +692,7 @@ const stats = computed(() => [
   { label: 'Pend. validación', value: pendientesValidacionCount.value.toLocaleString('es-CL'), color: '#E65100' },
   { label: 'En proceso', value: enProcesoCount.value.toLocaleString('es-CL'), color: '#00aea7' },
   { label: 'Completados', value: completadosCount.value.toLocaleString('es-CL'), color: '#2E7D32' },
+  { label: 'Rechazados', value: rechazadosCount.value.toLocaleString('es-CL'), color: '#BE123C' },
 ])
 
 const records = ref<MonitoreoRecord[]>([])
@@ -802,7 +833,8 @@ const getBackendEstadoFilter = (): string | undefined => {
     'Pendiente': ['PENDIENTE'],
     'Pendiente de validación': ['PENDIENTE_VALIDACION', 'VALIDACION', 'COINCIDENCIA_DUDOSA'],
     'En proceso': ['EN_PROCESO'],
-    'Completado': ['ENRIQUECIDO', 'SINCRONIZADO_DSPACE', 'COMPLETO']
+    'Completado': ['ENRIQUECIDO', 'SINCRONIZADO_DSPACE', 'COMPLETO'],
+    'Rechazado': ['RECHAZADO']
   }
   const backendStates: string[] = []
   for (const s of selectedStatuses.value) {
@@ -837,6 +869,7 @@ const loadRealQueue = async () => {
     pendientesValidacionCount.value = (porEstado['PENDIENTE_VALIDACION'] || 0) + (porEstado['VALIDACION'] || 0) + (porEstado['COINCIDENCIA_DUDOSA'] || 0)
     enProcesoCount.value = porEstado['EN_PROCESO'] || 0
     completadosCount.value = (porEstado['ENRIQUECIDO'] || 0) + (porEstado['SINCRONIZADO_DSPACE'] || 0) + (porEstado['COMPLETO'] || 0)
+    rechazadosCount.value = porEstado['RECHAZADO'] || 0
 
     totalFilteredRecords.value = queueRes?.total || 0
 
@@ -873,8 +906,9 @@ const loadRealQueue = async () => {
 
         const isEnriched = item.estado === 'ENRIQUECIDO' || item.estado === 'SINCRONIZADO_DSPACE' || item.estado === 'COMPLETO'
         const isPendingValidation = item.estado === 'PENDIENTE_VALIDACION' || item.estado === 'VALIDACION' || item.estado === 'COINCIDENCIA_DUDOSA'
+        const isRejected = item.estado === 'RECHAZADO'
         const isEnProceso = item.estado === 'EN_PROCESO'
-        const mappedEstado = isEnriched ? 'Completado' : isPendingValidation ? 'Pendiente de validación' : isEnProceso ? 'En proceso' : 'Pendiente'
+        const mappedEstado = isEnriched ? 'Completado' : isPendingValidation ? 'Pendiente de validación' : isRejected ? 'Rechazado' : isEnProceso ? 'En proceso' : 'Pendiente'
 
         mapped.push({
           id: String(item.id || item.uuid_dspace || ''),
@@ -885,6 +919,7 @@ const loadRealQueue = async () => {
           prioridad: item.tipo_falencia?.includes('AMBOS') || item.tipo_falencia?.includes(',') ? 'Alta' : 'Media',
           estado: mappedEstado,
           rawEstado: item.estado,
+          mensajeError: item.mensaje_error || '',
           completitud: item.completitud !== undefined ? item.completitud : compData.completitud,
           completitudPre: item.completitud_pre !== undefined ? item.completitud_pre : compData.completitudPre,
           completitudDetalle: compData.detalle,
@@ -1236,6 +1271,24 @@ const scanAndPopulateMissing = async () => {
     alert(`Error al escanear DSpace y poblar la cola: ${err?.response?.data?.detail || err.message || err}`)
   } finally {
     scanningMissing.value = false
+  }
+}
+
+const requeueRecord = async (record: MonitoreoRecord) => {
+  if (!confirm(`¿Desea devolver el registro #${record.id} a estado PENDIENTE para que el agente vuelva a intentar enriquecerlo?`)) {
+    return
+  }
+  requeuingId.value = record.id
+  try {
+    const storedUser = authService.getStoredUser()
+    await proposalService.requeueQueueItem(record.id, storedUser?.id)
+    selectedRecord.value = null
+    await loadRealQueue()
+    alert(`Registro #${record.id} devuelto a estado PENDIENTE exitosamente.`)
+  } catch (err: any) {
+    alert(`Error al re-encolar el registro #${record.id}: ${err?.response?.data?.detail || err.message || err}`)
+  } finally {
+    requeuingId.value = null
   }
 }
 </script>

@@ -58,6 +58,9 @@ class RetrievalRequest(BaseModel):
     title: Optional[str] = Field(default=None, description="Título del documento")
     author: Optional[str] = Field(default=None, description="Primer autor")
     year: Optional[int] = Field(default=None, description="Año de publicación")
+    excluded_dois: List[str] = Field(default_factory=list, description="DOIs rechazados previamente")
+    excluded_titles: List[str] = Field(default_factory=list, description="Títulos candidatos rechazados previamente")
+    excluded_sources: List[str] = Field(default_factory=list, description="Fuentes rechazadas previamente")
 
 
 class CandidateMetadataDTO(BaseModel):

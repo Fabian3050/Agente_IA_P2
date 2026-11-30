@@ -45,6 +45,8 @@ def startup():
         with engine.connect() as conn:
             conn.execute(text('ALTER TABLE "user" ADD COLUMN IF NOT EXISTS sub VARCHAR(255);'))
             conn.execute(text('ALTER TABLE "user" ADD COLUMN IF NOT EXISTS last_login TIMESTAMP;'))
+            conn.execute(text('ALTER TABLE "user" ADD COLUMN IF NOT EXISTS approval_status VARCHAR(30) DEFAULT \'APPROVED\' NOT NULL;'))
+            conn.execute(text('ALTER TABLE "user" ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;'))
             conn.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS ix_user_sub ON "user" (sub);'))
             # Migración defensiva para audit_log: permitir NULL en id_item_enrichment y DROP FK constraint si existiera
             conn.execute(text('ALTER TABLE "audit_log" ALTER COLUMN id_item_enrichment DROP NOT NULL;'))

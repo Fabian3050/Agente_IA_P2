@@ -46,10 +46,12 @@ export function normalizeUser(apiUser: any): User {
     fullName: fullName,
     email: apiUser.email,
     role: displayRole as any,
+    rawRole: rawRole || 'Academico',
     isActive: apiUser.is_active !== undefined ? apiUser.is_active : true,
+    approvalStatus: apiUser.approval_status || 'APPROVED',
     orcid: apiUser.orcid,
     dspacePersonId: apiUser.dspace_person_id,
-    createdAt: apiUser.last_login || apiUser.created_at,
+    createdAt: apiUser.created_at || apiUser.last_login,
   }
 }
 
@@ -214,6 +216,43 @@ export const authService = {
   async toggleUserStatus(userId: string, isActive: boolean): Promise<any> {
     const res = await ms3Client.patch(`/auth/users/${userId}/status`, null, {
       params: { is_active: isActive }
+    })
+    return res.data
+  },
+
+  /**
+   * Modifica datos, rol o permisos de un usuario existente (/auth/users/:id).
+   */
+  async updateUser(userId: string, data: {
+    name?: string
+    last_name?: string
+    role_name?: string
+    orcid?: string
+    is_active?: boolean
+    admin_user_id?: string
+  }): Promise<User> {
+    const res = await ms3Client.patch<any>(`/auth/users/${userId}`, data)
+    return normalizeUser(res.data)
+  },
+
+  /**
+   * Aprueba una solicitud de acceso pendiente (/auth/users/:id/approve).
+   */
+  async approveUserRequest(userId: string, roleName?: string, adminUserId?: string): Promise<User> {
+    const res = await ms3Client.post<any>(`/auth/users/${userId}/approve`, {
+      role_name: roleName,
+      admin_user_id: adminUserId
+    })
+    return normalizeUser(res.data)
+  },
+
+  /**
+   * Rechaza una solicitud de acceso pendiente (/auth/users/:id/reject).
+   */
+  async rejectUserRequest(userId: string, reason?: string, adminUserId?: string): Promise<any> {
+    const res = await ms3Client.post<any>(`/auth/users/${userId}/reject`, {
+      reason,
+      admin_user_id: adminUserId
     })
     return res.data
   },

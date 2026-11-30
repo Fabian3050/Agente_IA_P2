@@ -654,14 +654,20 @@ const validateFromModal = async (item: any) => {
 }
 
 const rejectItem = async (item: any) => {
-  if (!confirm(`¿Desea rechazar esta coincidencia dudosa para #${item.id} y devolver el registro a la cola PENDIENTE?`)) {
+  const reasonInput = window.prompt(
+    `Indique el motivo del rechazo para el registro #${item.id} (quedará en estado RECHAZADO y no se reprocesará automáticamente):`,
+    'Coincidencia dudosa o incorrecta en validación manual'
+  )
+  if (reasonInput === null) {
     return
   }
+  const finalReason = reasonInput.trim() || 'Coincidencia dudosa rechazada en validación manual'
   processingId.value = item.id
   try {
     const targetId = item.rawId || item.fullId || item.id
-    await proposalService.rejectQueueItem(targetId, 'Coincidencia dudosa rechazada en validación manual')
-    showToast(`Coincidencia rechazada para #${item.id}. El registro volvió a estado PENDIENTE.`)
+    const storedUser = authService.getStoredUser()
+    await proposalService.rejectQueueItem(targetId, finalReason, storedUser?.id)
+    showToast(`Registro #${item.id} marcado como RECHAZADO. No se reprocesará automáticamente.`)
     selectedVal.value = null
     await loadProposals()
   } catch (err: any) {

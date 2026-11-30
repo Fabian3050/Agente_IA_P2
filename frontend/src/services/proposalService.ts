@@ -85,8 +85,13 @@ export const proposalService = {
     return res.data
   },
 
-  async rejectQueueItem(id: number | string, reason?: string): Promise<any> {
-    const res = await ms4Client.post(`/dspace/enrichment-queue/${id}/reject`, { reason })
+  async rejectQueueItem(id: number | string, reason?: string, userId?: string): Promise<any> {
+    const res = await ms4Client.post(`/dspace/enrichment-queue/${id}/reject`, { reason, user_id: userId })
+    return res.data
+  },
+
+  async requeueQueueItem(id: number | string, userId?: string): Promise<any> {
+    const res = await ms4Client.post(`/dspace/enrichment-queue/${id}/requeue`, { user_id: userId })
     return res.data
   },
 

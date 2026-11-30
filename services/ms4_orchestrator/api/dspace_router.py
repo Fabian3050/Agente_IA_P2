@@ -303,7 +303,7 @@ def get_dashboard_stats(
                 or_(
                     DSpaceEnrichmentQueue.estado.in_(["PENDIENTE_VALIDACION", "VALIDACION", "COINCIDENCIA_DUDOSA"]),
                     and_(
-                        DSpaceEnrichmentQueue.estado.notin_(["ENRIQUECIDO", "COMPLETO", "PENDIENTE"]),
+                        DSpaceEnrichmentQueue.estado.notin_(["ENRIQUECIDO", "COMPLETO", "PENDIENTE", "RECHAZADO"]),
                         DSpaceEnrichmentQueue.dspace_uuid.in_(list(candidate_uuid_set))
                     ) if candidate_uuid_set else False
                 )
@@ -313,7 +313,7 @@ def get_dashboard_stats(
             print(f"[DashboardStats] Advertencia consultando pendientes_val_items: {e_val}")
 
         all_queue_not_enriched = db.query(DSpaceEnrichmentQueue).filter(
-            DSpaceEnrichmentQueue.estado.notin_(["ENRIQUECIDO", "COMPLETO", "PENDIENTE"])
+            DSpaceEnrichmentQueue.estado.notin_(["ENRIQUECIDO", "COMPLETO", "PENDIENTE", "RECHAZADO"])
         ).all()
         for it in all_queue_not_enriched:
             if it.id not in pendientes_val_ids and it.metadatos_recuperados:
@@ -685,7 +685,7 @@ def get_validation_records(
         print(f"[ValidationRecords] Advertencia consultando candidate_match: {e_cm}")
 
     items = db.query(DSpaceEnrichmentQueue).filter(
-        DSpaceEnrichmentQueue.estado.notin_(["ENRIQUECIDO", "COMPLETO", "PENDIENTE"])
+        DSpaceEnrichmentQueue.estado.notin_(["ENRIQUECIDO", "COMPLETO", "PENDIENTE", "RECHAZADO"])
     ).all()
 
     validation_items = []
@@ -889,7 +889,7 @@ def reject_queue_item(
 ):
     """
     Rechaza una publicación enriquecida o coincidencia dudosa, limpiando los metadatos
-    propuestos y reiniciándola a PENDIENTE para re-procesamiento.
+    propuestos y marcándola como RECHAZADO para evitar que la campaña automática vuelva a procesarla en bucle.
     """
     from sqlalchemy import text
     import uuid as uuid_lib
@@ -906,8 +906,55 @@ def reject_queue_item(
     if not item:
         raise HTTPException(status_code=404, detail=f"No se encontró el registro #{item_id}")
 
-    # Limpiar los metadatos rechazados para evitar que queden residuos de una coincidencia errónea
-    item.estado = "PENDIENTE"
+    reason = (payload or {}).get("reason") or "Rechazado en validación/aprobación por coincidencia incorrecta"
+    user_id = (payload or {}).get("user_id")
+
+    # Recopilar historial de candidatos rechazados para que al re-encolar no se recupere la misma coincidencia errónea
+    prev_meta = item.metadatos_recuperados if isinstance(item.metadatos_recuperados, dict) else {}
+    excluded_dois = set(prev_meta.get("excluded_dois") or [])
+    excluded_titles = set(prev_meta.get("excluded_titles") or [])
+    excluded_sources = set(prev_meta.get("excluded_sources") or [])
+
+    if item.dspace_uuid:
+        try:
+            uuid_lib.UUID(str(item.dspace_uuid))
+            cm_rows = db.execute(
+                text("""
+                    SELECT cm.candidate_doi, cm.raw_metadata_json, eas.name
+                    FROM candidate_match cm
+                    LEFT JOIN external_api_source eas ON cm.id_external_source = eas.id
+                    WHERE cm.id_item_enrichment = :uid AND cm.query_result = 'exitosa'
+                """),
+                {"uid": str(item.dspace_uuid)}
+            ).fetchall()
+            for r_doi, r_json, r_src in cm_rows:
+                if r_doi:
+                    excluded_dois.add(str(r_doi).strip())
+                if isinstance(r_json, dict) and r_json.get("title"):
+                    excluded_titles.add(str(r_json["title"]).strip())
+        except Exception as e_cm_read:
+            print(f"[DSpaceRouter MS4] Advertencia leyendo candidate_match al rechazar: {e_cm_read}")
+
+    if prev_meta.get("doi") and ("SIN_DOI" in str(item.tipo_falencia or "").upper() or not item.doi):
+        excluded_dois.add(str(prev_meta["doi"]).strip())
+
+    # Si el DOI actual fue descubierto por un enriquecimiento previo (originalmente SIN_DOI), limpiarlo y excluirlo
+    if item.doi and "SIN_DOI" in str(item.tipo_falencia or "").upper():
+        excluded_dois.add(str(item.doi).strip())
+        item.doi = None
+
+    # Si no se capturaron DOIs ni títulos (ej. fallback), excluir al menos la fuente ganadora previa
+    if not excluded_dois and not excluded_titles:
+        if prev_meta.get("best_source"):
+            excluded_sources.add(str(prev_meta["best_source"]).strip())
+        elif item.fuente_enriquecimiento:
+            for src_name in str(item.fuente_enriquecimiento).split(","):
+                if src_name.strip():
+                    excluded_sources.add(src_name.strip())
+
+    # Pasar a estado RECHAZADO y limpiar metadatos propuestos, conservando únicamente el historial de exclusiones
+    item.estado = "RECHAZADO"
+    item.mensaje_error = reason
     item.fuente_enriquecimiento = None
     item.abstract_enriquecido = None
     item.palabras_clave = None
@@ -916,7 +963,11 @@ def reject_queue_item(
     item.licencia = None
     item.area_ocde = None
     item.area_ods = None
-    item.metadatos_recuperados = None
+    item.metadatos_recuperados = {
+        "excluded_dois": sorted(excluded_dois),
+        "excluded_titles": sorted(excluded_titles),
+        "excluded_sources": sorted(excluded_sources),
+    } if (excluded_dois or excluded_titles or excluded_sources) else None
     item.updated_at = datetime.utcnow()
 
     # Limpiar candidatos previos en candidate_match si el dspace_uuid es un UUID válido
@@ -933,9 +984,6 @@ def reject_queue_item(
     db.commit()
     db.refresh(item)
 
-    reason = (payload or {}).get("reason") or "Rechazado en validación/aprobación para re-procesamiento"
-    user_id = (payload or {}).get("user_id")
-
     # Registro de auditoría vía MS3 (Microservicio propietario de AuditLog)
     try:
         try:
@@ -947,13 +995,61 @@ def reject_queue_item(
             user_id=user_id,
             item_id=str(item.dspace_uuid or item.id),
             action="Rechazar",
-            new_value={"titulo": item.titulo, "estado": "PENDIENTE", "doi": item.doi},
+            new_value={"titulo": item.titulo, "estado": "RECHAZADO", "doi": item.doi},
             rejection_reason=reason
         )
     except Exception as e_aud:
         print(f"[DSpaceRouter MS4] Advertencia registrando auditoría de rechazo en MS3: {e_aud}")
 
-    return {"status": "REJECTED", "id": item.id, "estado": item.estado}
+    return {"status": "REJECTED", "id": item.id, "estado": item.estado, "reason": reason}
+
+
+@router.post("/enrichment-queue/{item_id}/requeue")
+def requeue_item(
+    item_id: str,
+    payload: Optional[dict] = None,
+    db: Session = Depends(get_db)
+):
+    """
+    Devuelve manualmente un registro RECHAZADO o con ERROR al estado PENDIENTE
+    para que pueda volver a ser procesado por el agente.
+    """
+    try:
+        from models import DSpaceEnrichmentQueue
+    except ImportError:
+        from services.ms4_orchestrator.models import DSpaceEnrichmentQueue
+
+    item = None
+    if str(item_id).isdigit():
+        item = db.query(DSpaceEnrichmentQueue).filter(DSpaceEnrichmentQueue.id == int(item_id)).first()
+    if not item:
+        item = db.query(DSpaceEnrichmentQueue).filter(DSpaceEnrichmentQueue.dspace_uuid == str(item_id)).first()
+    if not item:
+        raise HTTPException(status_code=404, detail=f"No se encontró el registro #{item_id}")
+
+    item.estado = "PENDIENTE"
+    item.mensaje_error = None
+    item.updated_at = datetime.utcnow()
+    db.commit()
+    db.refresh(item)
+
+    user_id = (payload or {}).get("user_id")
+    try:
+        try:
+            from clients.ms_clients import MS3Client
+        except ImportError:
+            from services.ms4_orchestrator.clients.ms_clients import MS3Client
+        ms3_client = MS3Client()
+        ms3_client.record_audit_sync(
+            user_id=user_id,
+            item_id=str(item.dspace_uuid or item.id),
+            action="Re-encolar",
+            new_value={"titulo": item.titulo, "estado": "PENDIENTE", "doi": item.doi}
+        )
+    except Exception as e_aud:
+        print(f"[DSpaceRouter MS4] Advertencia registrando auditoría de re-encolado en MS3: {e_aud}")
+
+    return {"status": "REQUEUED", "id": item.id, "estado": item.estado}
 
 @router.patch("/enrichment-queue/{item_id}")
 def edit_queue_item(

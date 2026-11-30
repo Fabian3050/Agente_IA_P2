@@ -14,7 +14,7 @@ try:
         User, Role, UserDTO, TokenResponseDTO,
         OIDCTokenExchangeRequest, MockLoginRequest,
         TokenIntrospectRequest, TokenIntrospectResponse,
-        CreateUserRequest
+        CreateUserRequest, UpdateUserRequest, ApproveUserRequest
     )
     from services.ms3_auth.services.audit_service import MS3AuditWorker
     from services.ms3_auth.services.oidc_service import oidc_service
@@ -24,7 +24,7 @@ except ImportError:
         User, Role, UserDTO, TokenResponseDTO,
         OIDCTokenExchangeRequest, MockLoginRequest,
         TokenIntrospectRequest, TokenIntrospectResponse,
-        CreateUserRequest
+        CreateUserRequest, UpdateUserRequest, ApproveUserRequest
     )
     from services.audit_service import MS3AuditWorker
     from services.oidc_service import oidc_service
@@ -444,6 +444,44 @@ def sso_authorize(
     return RedirectResponse(url=target_url, status_code=status.HTTP_303_SEE_OTHER)
 
 
+def _verify_user_access_allowed(db: Session, user: User) -> None:
+    """
+    Verifica si el usuario aprovisionado tiene permiso de acceso al sistema.
+    Si es una solicitud nueva (approval_status == 'PENDING'), registra la solicitud y bloquea con HTTP 403.
+    Si la solicitud fue rechazada o su acceso revocado, bloquea con HTTP 403.
+    """
+    app_status = getattr(user, "approval_status", "APPROVED") or "APPROVED"
+    if app_status == "PENDING":
+        try:
+            audit_worker.record_action(
+                db=db,
+                user_id=user.id,
+                item_id=None,
+                action="Solicitud de Acceso",
+                new_value={
+                    "email": user.email,
+                    "role": user.role.name if user.role else "Academico",
+                    "status": "PENDING"
+                }
+            )
+        except Exception as e_aud:
+            print(f"[AuthRouter] Advertencia registrando auditoría de solicitud: {e_aud}")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Su solicitud de acceso con correo institucional (@usach.cl) fue registrada con Perfil Académico y está pendiente de aprobación por el Administrador del sistema."
+        )
+    if app_status == "REJECTED":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Su solicitud de acceso fue rechazada por el Administrador del sistema. Contacte a VRIIC para más información."
+        )
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Su acceso al sistema ha sido revocado o desactivado por el Administrador."
+        )
+
+
 @router.get("/callback", response_model=TokenResponseDTO)
 async def auth_callback(
     code: str = Query(..., description="Código de autorización emitido por el IdP"),
@@ -468,7 +506,8 @@ async def auth_callback(
             )
 
         claims = oidc_service.parse_id_token_unverified(id_token)
-        user = oidc_service.provision_user_from_claims(db, claims)
+        user = oidc_service.provision_user_from_claims(db, claims, require_approval_for_new=True)
+        _verify_user_access_allowed(db, user)
         jwt_token, expires_in = oidc_service.create_session_jwt(user)
 
         try:
@@ -506,6 +545,8 @@ async def auth_callback(
             user=user_dto
         )
 
+    except HTTPException:
+        raise
     except ValueError as ex:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ex))
     except Exception as ex:
@@ -523,7 +564,8 @@ def exchange_oidc_id_token(
     """
     try:
         claims = oidc_service.parse_id_token_unverified(payload.id_token)
-        user = oidc_service.provision_user_from_claims(db, claims)
+        user = oidc_service.provision_user_from_claims(db, claims, require_approval_for_new=True)
+        _verify_user_access_allowed(db, user)
         jwt_token, expires_in = oidc_service.create_session_jwt(user)
 
         try:
@@ -560,6 +602,8 @@ def exchange_oidc_id_token(
             expires_in=expires_in,
             user=user_dto
         )
+    except HTTPException:
+        raise
     except Exception as ex:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Token OIDC inválido: {str(ex)}")
 
@@ -588,7 +632,8 @@ def mock_login(
         "dspace_person_id": payload.dspace_person_id
     }
 
-    user = oidc_service.provision_user_from_claims(db, simulated_claims)
+    user = oidc_service.provision_user_from_claims(db, simulated_claims, require_approval_for_new=True)
+    _verify_user_access_allowed(db, user)
     jwt_token, expires_in = oidc_service.create_session_jwt(user)
 
     # Registro inmutable de auditoría para inicio de sesión
@@ -765,7 +810,7 @@ def create_user(
 
 @router.get("/users")
 def list_users(db: Session = Depends(get_db)):
-    """Lista todos los usuarios registrados y su rol asignado."""
+    """Lista todos los usuarios registrados (incluyendo solicitudes pendientes) y su rol asignado."""
     users = db.query(User).all()
     return [
         {
@@ -778,10 +823,171 @@ def list_users(db: Session = Depends(get_db)):
             "orcid": u.orcid,
             "dspace_person_id": u.dspace_person_id,
             "is_active": u.is_active,
+            "approval_status": getattr(u, "approval_status", "APPROVED") or "APPROVED",
+            "created_at": u.created_at.isoformat() if getattr(u, "created_at", None) else None,
             "last_login": u.last_login.isoformat() if u.last_login else None
         }
         for u in users
     ]
+
+
+@router.patch("/users/{user_id}", response_model=UserDTO)
+def update_user(
+    user_id: uuid.UUID,
+    payload: UpdateUserRequest,
+    db: Session = Depends(get_db)
+):
+    """Modifica los datos, rol o permisos de un usuario existente en el sistema."""
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado")
+
+    prev_role = user.role.name if user.role else None
+    prev_state = {"name": user.name, "last_name": user.last_name, "role": prev_role, "orcid": user.orcid, "is_active": user.is_active}
+
+    if payload.name is not None and payload.name.strip():
+        user.name = payload.name.strip()
+    if payload.last_name is not None:
+        user.last_name = payload.last_name.strip()
+    if payload.orcid is not None:
+        user.orcid = payload.orcid.strip() or None
+    if payload.dspace_person_id is not None:
+        user.dspace_person_id = payload.dspace_person_id.strip() or None
+    if payload.is_active is not None:
+        user.is_active = payload.is_active
+
+    if payload.role_name is not None:
+        role_record = db.query(Role).filter(Role.name == payload.role_name).first()
+        if not role_record:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Rol '{payload.role_name}' inválido. Roles válidos: 'Admin', 'Curador_VRIIC', 'Academico'."
+            )
+        user.id_role = role_record.id
+
+    db.commit()
+    db.refresh(user)
+
+    new_role = user.role.name if user.role else None
+    try:
+        actor_id = uuid.UUID(payload.admin_user_id) if payload.admin_user_id else user.id
+        audit_worker.record_action(
+            db=db,
+            user_id=actor_id,
+            item_id=None,
+            action="Modificar Usuario",
+            previous_value=prev_state,
+            new_value={
+                "email": user.email,
+                "name": user.name,
+                "last_name": user.last_name,
+                "role": new_role,
+                "orcid": user.orcid,
+                "is_active": user.is_active
+            }
+        )
+    except Exception as e_aud:
+        print(f"[AuthRouter] Advertencia registrando auditoría de modificación de usuario: {e_aud}")
+
+    return UserDTO(
+        id=user.id,
+        name=user.name,
+        last_name=user.last_name,
+        email=user.email,
+        role_name=new_role or "Academico",
+        sub=user.sub,
+        orcid=user.orcid,
+        dspace_person_id=user.dspace_person_id,
+        is_active=user.is_active,
+        approval_status=getattr(user, "approval_status", "APPROVED") or "APPROVED",
+        last_login=user.last_login
+    )
+
+
+@router.post("/users/{user_id}/approve", response_model=UserDTO)
+def approve_user_request(
+    user_id: uuid.UUID,
+    payload: Optional[ApproveUserRequest] = None,
+    db: Session = Depends(get_db)
+):
+    """Aprueba una solicitud de acceso pendiente, activando al usuario en el sistema."""
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="Solicitud de usuario no encontrada")
+
+    target_role = (payload.role_name if payload and payload.role_name else None) or (user.role.name if user.role else "Academico")
+    role_record = db.query(Role).filter(Role.name == target_role).first()
+    if not role_record:
+        raise HTTPException(status_code=400, detail=f"Rol '{target_role}' inválido.")
+
+    user.id_role = role_record.id
+    user.is_active = True
+    user.approval_status = "APPROVED"
+    db.commit()
+    db.refresh(user)
+
+    try:
+        actor_id = uuid.UUID(payload.admin_user_id) if payload and payload.admin_user_id else user.id
+        audit_worker.record_action(
+            db=db,
+            user_id=actor_id,
+            item_id=None,
+            action="Aprobar Solicitud de Acceso",
+            new_value={
+                "email": user.email,
+                "role": role_record.name,
+                "status": "APPROVED"
+            }
+        )
+    except Exception as e_aud:
+        print(f"[AuthRouter] Advertencia registrando auditoría de aprobación de acceso: {e_aud}")
+
+    return UserDTO(
+        id=user.id,
+        name=user.name,
+        last_name=user.last_name,
+        email=user.email,
+        role_name=role_record.name,
+        sub=user.sub,
+        orcid=user.orcid,
+        dspace_person_id=user.dspace_person_id,
+        is_active=user.is_active,
+        approval_status=user.approval_status,
+        last_login=user.last_login
+    )
+
+
+@router.post("/users/{user_id}/reject")
+def reject_user_request(
+    user_id: uuid.UUID,
+    payload: Optional[dict] = None,
+    db: Session = Depends(get_db)
+):
+    """Rechaza una solicitud de acceso pendiente."""
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="Solicitud de usuario no encontrada")
+
+    user.is_active = False
+    user.approval_status = "REJECTED"
+    db.commit()
+    db.refresh(user)
+
+    try:
+        admin_id = (payload or {}).get("admin_user_id")
+        actor_id = uuid.UUID(admin_id) if admin_id else user.id
+        audit_worker.record_action(
+            db=db,
+            user_id=actor_id,
+            item_id=None,
+            action="Rechazar Solicitud de Acceso",
+            new_value={"email": user.email, "status": "REJECTED"},
+            rejection_reason=(payload or {}).get("reason") or "Solicitud rechazada por el Administrador"
+        )
+    except Exception as e_aud:
+        print(f"[AuthRouter] Advertencia registrando auditoría de rechazo de acceso: {e_aud}")
+
+    return {"id": str(user.id), "email": user.email, "approval_status": "REJECTED"}
 
 
 @router.patch("/users/{user_id}/status")

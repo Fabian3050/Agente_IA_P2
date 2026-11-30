@@ -55,9 +55,22 @@ class EnrichmentService:
             except Exception:
                 item_uuid = uuid.uuid5(uuid.NAMESPACE_DNS, str(item.dspace_uuid or item.id))
 
+            # Extraer historial de exclusiones de rechazos previos (si existe)
+            prev_meta = item.metadatos_recuperados if isinstance(item.metadatos_recuperados, dict) else {}
+            excluded_dois = list(prev_meta.get("excluded_dois") or [])
+            excluded_titles = list(prev_meta.get("excluded_titles") or [])
+            excluded_sources = list(prev_meta.get("excluded_sources") or [])
+
             max_score = 0.0
             try:
-                res_ms1 = await self.ms1_client.retrieve(item_id=item_uuid, doi=item.doi, title=item.titulo)
+                res_ms1 = await self.ms1_client.retrieve(
+                    item_id=item_uuid,
+                    doi=item.doi,
+                    title=item.titulo,
+                    excluded_dois=excluded_dois,
+                    excluded_titles=excluded_titles,
+                    excluded_sources=excluded_sources
+                )
                 consolidated = res_ms1.get("consolidated", {})
                 best_source = res_ms1.get("best_source")
                 max_score = float(res_ms1.get("max_score", 0.0) or 0.0)
@@ -105,7 +118,14 @@ class EnrichmentService:
                         if resp_ss.status_code == 200:
                             data_ss = resp_ss.json()
                             item_ss = data_ss.get("data", [data_ss])[0] if isinstance(data_ss.get("data"), list) and data_ss.get("data") else data_ss
-                            if item_ss and item_ss.get("abstract"):
+                            ss_doi = str((item_ss or {}).get("externalIds", {}).get("DOI") or "").strip().lower()
+                            ss_title = str((item_ss or {}).get("title") or "").strip().lower()
+                            is_ss_excluded = (
+                                (ss_doi and ss_doi in {d.strip().lower() for d in excluded_dois})
+                                or (ss_title and ss_title in {t.strip().lower() for t in excluded_titles})
+                                or ("semanticscholar" in {s.strip().lower() for s in excluded_sources})
+                            )
+                            if item_ss and not is_ss_excluded and item_ss.get("abstract"):
                                 abstract_encontrado = str(item_ss["abstract"]).strip()
                                 fuentes_utilizadas.add("semanticscholar")
                                 if not item.doi and item_ss.get("externalIds", {}).get("DOI"):
@@ -180,6 +200,13 @@ class EnrichmentService:
                     metadatos_recuperados_payload["candidate_matches"] = res_ms1.get("candidate_matches")
                 elif res_ms1.get("consolidated"):
                     metadatos_recuperados_payload["consolidated"] = res_ms1.get("consolidated")
+
+            if excluded_dois:
+                metadatos_recuperados_payload["excluded_dois"] = excluded_dois
+            if excluded_titles:
+                metadatos_recuperados_payload["excluded_titles"] = excluded_titles
+            if excluded_sources:
+                metadatos_recuperados_payload["excluded_sources"] = excluded_sources
 
             item.metadatos_recuperados = metadatos_recuperados_payload
 

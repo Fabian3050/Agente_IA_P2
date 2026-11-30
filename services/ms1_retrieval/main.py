@@ -247,7 +247,10 @@ async def retrieve_metadata(payload: RetrievalRequest, db: Session = Depends(get
             item_id=payload.item_id,
             doi=payload.doi,
             title=payload.title,
-            db=db
+            db=db,
+            excluded_dois=payload.excluded_dois,
+            excluded_titles=payload.excluded_titles,
+            excluded_sources=payload.excluded_sources
         )
         return result
     except Exception as e:

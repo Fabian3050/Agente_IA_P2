@@ -268,11 +268,16 @@ class OIDCService:
     # -------------------------------------------------------------------------
     # 3. PROVISIÓN DE USUARIOS JUST-IN-TIME (JIT) Y GESTIÓN DE ROLES
     # -------------------------------------------------------------------------
-    def provision_user_from_claims(self, db: Session, claims: Dict[str, Any]) -> User:
+    def provision_user_from_claims(
+        self,
+        db: Session,
+        claims: Dict[str, Any],
+        require_approval_for_new: bool = False
+    ) -> User:
         """
         Localiza o aprovisiona el usuario en la BD de MS3 utilizando las claims de identidad OIDC.
-        Asigna el rol institucional correspondiente (Admin, Curador_VRIIC, Academico).
-        No almacena ni requiere contraseñas locales.
+        Si require_approval_for_new=True y el usuario no existe en el sistema, lo registra con
+        rol 'Academico', is_active=False y approval_status='PENDING' para aprobación del Administrador.
         """
         email = claims.get("email") or claims.get("preferred_username")
         if not email:
@@ -287,24 +292,31 @@ class OIDCService:
         orcid = claims.get("orcid")
         dspace_person_id = claims.get("dspace_person_id")
 
-        # Determinar rol a partir de grupos/roles OIDC o parámetro
-        requested_role = self._map_claims_to_role(claims)
-
         # Buscar usuario existente por email o sub
         user = db.query(User).filter((User.email == email) | (User.sub == sub)).first()
 
-        # Obtener o asegurar rol en DB
-        role_record = db.query(Role).filter(Role.name == requested_role).first()
-        if not role_record:
-            # Fallback a Academico si el rol no existe
-            role_record = db.query(Role).filter(Role.name == "Academico").first()
-            if not role_record:
-                role_record = Role(name="Academico", description="Rol Academico por defecto")
-                db.add(role_record)
-                db.commit()
-                db.refresh(role_record)
-
         if not user:
+            if require_approval_for_new:
+                # Todo usuario nuevo no registrado en el sistema solicita acceso con rol Perfil Académico
+                requested_role = "Academico"
+                is_active_val = False
+                approval_val = "PENDING"
+                last_login_val = None
+            else:
+                requested_role = self._map_claims_to_role(claims)
+                is_active_val = True
+                approval_val = "APPROVED"
+                last_login_val = datetime.utcnow()
+
+            role_record = db.query(Role).filter(Role.name == requested_role).first()
+            if not role_record:
+                role_record = db.query(Role).filter(Role.name == "Academico").first()
+                if not role_record:
+                    role_record = Role(name="Academico", description="Rol Academico por defecto")
+                    db.add(role_record)
+                    db.commit()
+                    db.refresh(role_record)
+
             user = User(
                 id_role=role_record.id,
                 name=name,
@@ -313,13 +325,16 @@ class OIDCService:
                 sub=sub,
                 orcid=orcid,
                 dspace_person_id=dspace_person_id,
-                is_active=True,
-                last_login=datetime.utcnow()
+                is_active=is_active_val,
+                approval_status=approval_val,
+                created_at=datetime.utcnow(),
+                last_login=last_login_val
             )
             db.add(user)
         else:
-            # Actualizar datos de perfil y timestamp de sesión
-            user.last_login = datetime.utcnow()
+            # Actualizar datos de perfil si está aprobado y activo
+            if user.is_active and getattr(user, "approval_status", "APPROVED") == "APPROVED":
+                user.last_login = datetime.utcnow()
             if sub and not user.sub:
                 user.sub = sub
             if orcid and not user.orcid:

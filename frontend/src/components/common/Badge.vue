@@ -28,6 +28,7 @@ const styles: Record<string, string> = {
   'En revisión': 'bg-indigo-50 text-indigo-700 border border-indigo-200',
   Aprobada: 'bg-green-50 text-green-700 border border-green-200',
   Rechazada: 'bg-rose-50 text-rose-700 border border-rose-200',
+  Rechazado: 'bg-rose-50 text-rose-700 border border-rose-200',
   Invalidada: 'bg-zinc-100 text-zinc-700 border border-zinc-200',
   Exportada: 'bg-cyan-50 text-cyan-700 border border-cyan-200',
   Cargada: 'bg-emerald-50 text-emerald-700 border border-emerald-200',

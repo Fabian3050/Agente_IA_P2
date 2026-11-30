@@ -11,7 +11,7 @@ try:
     from clients.unpaywall_client import get_metadata_by_doi_unpaywall
     from clients.europe_pmc_client import get_by_doi_europe_pmc, search_europe_pmc
     from clients.semantic_scholar_client import get_by_doi_semantic_scholar, search_semantic_scholar, get_by_exact_title_semantic_scholar
-    from services.matching_service import calculate_similarity, evaluate_doi_match, evaluate_no_doi_match
+    from services.matching_service import calculate_similarity, evaluate_doi_match, evaluate_no_doi_match, normalize_text
 except ImportError:
     from services.ms1_retrieval.models import CandidateMatch, ExternalAPISource, RetrievalResponse, CandidateMetadataDTO
     from services.ms1_retrieval.clients.crossref_client import get_by_doi_crossref, search_crossref
@@ -19,7 +19,7 @@ except ImportError:
     from services.ms1_retrieval.clients.unpaywall_client import get_metadata_by_doi_unpaywall
     from services.ms1_retrieval.clients.europe_pmc_client import get_by_doi_europe_pmc, search_europe_pmc
     from services.ms1_retrieval.clients.semantic_scholar_client import get_by_doi_semantic_scholar, search_semantic_scholar, get_by_exact_title_semantic_scholar
-    from services.ms1_retrieval.services.matching_service import calculate_similarity, evaluate_doi_match, evaluate_no_doi_match
+    from services.ms1_retrieval.services.matching_service import calculate_similarity, evaluate_doi_match, evaluate_no_doi_match, normalize_text
 
 
 class MS1RetrievalWorker:
@@ -45,11 +45,37 @@ class MS1RetrievalWorker:
         item_id: uuid.UUID,
         doi: Optional[str],
         title: Optional[str],
-        db: Session
+        db: Session,
+        excluded_dois: Optional[List[str]] = None,
+        excluded_titles: Optional[List[str]] = None,
+        excluded_sources: Optional[List[str]] = None
     ) -> Dict[str, Any]:
         results_by_source = {}
         query_statuses = {}
         match_scores = {}
+
+        excluded_dois_set = {str(d).strip().lower() for d in (excluded_dois or []) if d}
+        excluded_titles_set = {normalize_text(str(t)) for t in (excluded_titles or []) if t}
+        excluded_sources_set = {str(s).strip().lower() for s in (excluded_sources or []) if s}
+
+        def _is_excluded(meta_obj) -> bool:
+            if not meta_obj:
+                return False
+            c_doi = getattr(meta_obj, "doi", None)
+            if c_doi and str(c_doi).strip().lower() in excluded_dois_set:
+                return True
+            c_title = getattr(meta_obj, "title", None)
+            if c_title and normalize_text(str(c_title)) in excluded_titles_set:
+                return True
+            return False
+
+        def _pick_valid_candidate(cand_list: Optional[List[Any]]) -> Any:
+            if not cand_list:
+                return None
+            for cand in cand_list:
+                if not _is_excluded(cand):
+                    return cand
+            return None
 
         has_doi = bool(doi and doi.strip())
         doi_clean = doi.strip() if has_doi else None
@@ -63,6 +89,12 @@ class MS1RetrievalWorker:
             score = 0.0
             candidate_doi = doi_clean
 
+            if source_name.lower() in excluded_sources_set:
+                results_by_source[source_name] = None
+                query_statuses[source_name] = "excluida"
+                match_scores[source_name] = 0.0
+                continue
+
             try:
                 if has_doi:
                     if source_name == "Crossref":
@@ -75,25 +107,31 @@ class MS1RetrievalWorker:
                         meta = await get_by_doi_semantic_scholar(doi_clean)
                     elif source_name == "Europe PMC":
                         meta = await get_by_doi_europe_pmc(doi_clean)
+                    if _is_excluded(meta):
+                        meta = None
                 else:
                     if title:
+                        search_limit = 5 if (excluded_dois_set or excluded_titles_set) else 1
                         if source_name == "Crossref":
-                            res_list = await search_crossref(title, limit=1)
-                            meta = res_list[0] if res_list else None
+                            res_list = await search_crossref(title, limit=search_limit)
+                            meta = _pick_valid_candidate(res_list)
                         elif source_name == "OpenAlex":
-                            candidates = await self.openalex_client.search_candidates_by_title(title, limit=1)
+                            candidates = await self.openalex_client.search_candidates_by_title(title, limit=search_limit)
                             if candidates:
-                                meta = candidates[0].get("metadata")
+                                meta_list = [c.get("metadata") for c in candidates if c.get("metadata")]
+                                meta = _pick_valid_candidate(meta_list)
                                 candidate_doi = meta.doi if meta else None
                         elif source_name == "Semantic Scholar":
                             # Priorizar coincidencia exacta de título (/paper/search/match)
                             meta = await get_by_exact_title_semantic_scholar(title)
+                            if _is_excluded(meta):
+                                meta = None
                             if not meta:
-                                res_list = await search_semantic_scholar(title, limit=1)
-                                meta = res_list[0] if res_list else None
+                                res_list = await search_semantic_scholar(title, limit=search_limit)
+                                meta = _pick_valid_candidate(res_list)
                         elif source_name == "Europe PMC":
-                            res_list = await search_europe_pmc(title, limit=1)
-                            meta = res_list[0] if res_list else None
+                            res_list = await search_europe_pmc(title, limit=search_limit)
+                            meta = _pick_valid_candidate(res_list)
 
                 if meta:
                     query_result = "exitosa"

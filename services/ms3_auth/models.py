@@ -39,6 +39,8 @@ class User(Base):
     orcid = Column(String(50), nullable=True)
     dspace_person_id = Column(String(100), nullable=True)
     is_active = Column(Boolean, default=True, nullable=False)
+    approval_status = Column(String(30), default="APPROVED", nullable=False)  # 'APPROVED', 'PENDING', 'REJECTED'
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=True)
     last_login = Column(DateTime, nullable=True)
 
     role = relationship(lambda: Role, back_populates="users", overlaps="role,users")
@@ -99,6 +101,7 @@ class UserDTO(BaseModel):
     orcid: Optional[str] = None
     dspace_person_id: Optional[str] = None
     is_active: bool
+    approval_status: Optional[str] = "APPROVED"
     last_login: Optional[datetime] = None
 
 
@@ -152,6 +155,21 @@ class CreateUserRequest(BaseModel):
         if not clean.endswith("@usach.cl"):
             raise ValueError(f"Acceso denegado: El correo '{clean}' debe pertenecer al dominio institucional (@usach.cl).")
         return clean
+
+
+class UpdateUserRequest(BaseModel):
+    name: Optional[str] = None
+    last_name: Optional[str] = None
+    role_name: Optional[str] = None
+    orcid: Optional[str] = None
+    dspace_person_id: Optional[str] = None
+    is_active: Optional[bool] = None
+    admin_user_id: Optional[str] = None
+
+
+class ApproveUserRequest(BaseModel):
+    role_name: Optional[str] = Field(default=None, description="Rol a asignar al aprobar ('Academico', 'Curador_VRIIC', 'Admin')")
+    admin_user_id: Optional[str] = None
 
 
 class TokenIntrospectRequest(BaseModel):

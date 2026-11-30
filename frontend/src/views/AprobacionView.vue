@@ -19,12 +19,30 @@
 
     <!-- Registros Enriquecidos Card -->
     <Card>
-      <div class="p-4 border-b border-gray-50 flex items-center justify-between flex-wrap gap-2">
+      <div class="p-4 border-b border-gray-50 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div>
           <h3 class="text-sm font-semibold text-[#1a2332]">Registros enriquecidos completados (Pendientes de Aprobación)</h3>
           <p class="text-[11px] text-[#6b7a90] mt-0.5">Publicaciones con metadatos completos y clasificados por IA listas para su consolidación en DSpace-CRIS.</p>
         </div>
-        <div class="flex gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <!-- Buscador de filtrado -->
+          <div class="relative w-full sm:w-72">
+            <Search :size="14" class="absolute left-3 top-1/2 -translate-y-1/2 text-[#6b7a90]" />
+            <input
+              v-model="pendingSearch"
+              type="text"
+              placeholder="Buscar por ID, UUID, nombre o título..."
+              class="w-full pl-9 pr-8 py-1.5 text-xs border border-gray-200 rounded-lg bg-gray-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#00aea7]/20 focus:border-[#00aea7] transition-all"
+            />
+            <button
+              v-if="pendingSearch"
+              @click="pendingSearch = ''"
+              class="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 cursor-pointer"
+              title="Limpiar búsqueda"
+            >
+              <X :size="13" />
+            </button>
+          </div>
           <!-- Safe CSV Export Button -->
           <button
             @click="exportSafeCSV"
@@ -64,9 +82,11 @@
                 Cargando registros completados y enriquecidos para aprobación...
               </td>
             </tr>
-            <tr v-else-if="pendingList.length === 0">
+            <tr v-else-if="filteredPendingList.length === 0">
               <td colspan="7" class="text-center py-12 text-slate-500 text-xs">
-                No hay registros completados pendientes de aprobación en este momento.
+                {{ pendingSearch.trim()
+                  ? `No se encontraron registros completados que coincidan con "${pendingSearch}".`
+                  : 'No hay registros completados pendientes de aprobación en este momento.' }}
               </td>
             </tr>
             <tr
@@ -185,10 +205,10 @@
         </table>
       </div>
       <Pagination
-        v-if="pendingList.length > 0"
+        v-if="filteredPendingList.length > 0"
         v-model:current-page="pendingCurrentPage"
         v-model:page-size="pendingPageSize"
-        :total-items="pendingList.length"
+        :total-items="filteredPendingList.length"
       />
     </Card>
 
@@ -376,7 +396,7 @@
 
 <script setup lang="ts">
 import { ref, computed, watch, onMounted } from 'vue'
-import { Bot, RefreshCw, Download, X, ExternalLink } from 'lucide-vue-next'
+import { Bot, RefreshCw, Download, X, ExternalLink, Search } from 'lucide-vue-next'
 import Card from '../components/common/Card.vue'
 import SectionHeader from '../components/common/SectionHeader.vue'
 import Pagination from '../components/common/Pagination.vue'
@@ -386,6 +406,7 @@ import { authService } from '../services/authService'
 
 const decisions = ref<Record<string, string>>({})
 const comparingRow = ref<any | null>(null)
+const pendingSearch = ref('')
 const filterHistory = ref('Todos')
 const exporting = ref(false)
 const loading = ref(true)
@@ -395,6 +416,10 @@ const pendingPageSize = ref(15)
 
 const historyCurrentPage = ref(1)
 const historyPageSize = ref(15)
+
+watch(pendingSearch, () => {
+  pendingCurrentPage.value = 1
+})
 
 watch(filterHistory, () => {
   historyCurrentPage.value = 1
@@ -625,9 +650,34 @@ const filteredHistory = computed(() => {
   return history.value
 })
 
+const filteredPendingList = computed(() => {
+  const q = pendingSearch.value.trim().toLowerCase()
+  if (!q) return pendingList.value
+  return pendingList.value.filter((r) => {
+    const idStr = String(r.id || '').toLowerCase()
+    const fullIdStr = String(r.fullId || '').toLowerCase()
+    const regStr = String(r.registro || '').toLowerCase()
+    const uuidStr = String(r.uuid || '').toLowerCase()
+    const titleStr = String(r.title || '').toLowerCase()
+    const respStr = String(r.responsable || '').toLowerCase()
+    const fuenteStr = String(r.fuente || '').toLowerCase()
+    const doiStr = String(r.doi || '').toLowerCase()
+    return (
+      idStr.includes(q) ||
+      fullIdStr.includes(q) ||
+      regStr.includes(q) ||
+      uuidStr.includes(q) ||
+      titleStr.includes(q) ||
+      respStr.includes(q) ||
+      fuenteStr.includes(q) ||
+      doiStr.includes(q)
+    )
+  })
+})
+
 const paginatedPendingList = computed(() => {
   const start = (pendingCurrentPage.value - 1) * pendingPageSize.value
-  return pendingList.value.slice(start, start + pendingPageSize.value)
+  return filteredPendingList.value.slice(start, start + pendingPageSize.value)
 })
 
 const paginatedHistory = computed(() => {
@@ -649,10 +699,11 @@ const applyDecision = async (row: any, decision: 'aprobado' | 'rechazado') => {
 
   if (row?.id) {
     try {
+      const storedUser = authService.getStoredUser()
       if (decision === 'aprobado') {
         await proposalService.approveQueueItem(row.id)
       } else {
-        await proposalService.rejectQueueItem(row.id, 'Rechazado en sección de aprobación')
+        await proposalService.rejectQueueItem(row.id, 'Rechazado en sección de aprobación', storedUser?.id)
       }
 
       // Si tiene uuid distinto de id, asegurar también por uuid en la cola
@@ -661,7 +712,7 @@ const applyDecision = async (row: any, decision: 'aprobado' | 'rechazado') => {
           if (decision === 'aprobado') {
             await proposalService.approveQueueItem(row.uuid)
           } else {
-            await proposalService.rejectQueueItem(row.uuid, 'Rechazado en sección de aprobación')
+            await proposalService.rejectQueueItem(row.uuid, 'Rechazado en sección de aprobación', storedUser?.id)
           }
         } catch {}
       }

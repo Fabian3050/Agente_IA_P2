@@ -1,7 +1,7 @@
 import os
 import httpx
 import uuid
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List
 
 MS1_URL = os.getenv("MS1_RETRIEVAL_URL", "http://localhost:8001")
 MS2_URL = os.getenv("MS2_CLASSIFICATION_URL", "http://localhost:8002")
@@ -9,13 +9,27 @@ MS3_URL = os.getenv("MS3_AUTH_URL", "http://localhost:8003")
 
 
 class MS1Client:
-    async def retrieve(self, item_id: uuid.UUID, doi: Optional[str], title: Optional[str]) -> Dict[str, Any]:
+    async def retrieve(
+        self,
+        item_id: uuid.UUID,
+        doi: Optional[str],
+        title: Optional[str],
+        excluded_dois: Optional[List[str]] = None,
+        excluded_titles: Optional[List[str]] = None,
+        excluded_sources: Optional[List[str]] = None
+    ) -> Dict[str, Any]:
         url = f"{MS1_URL.rstrip('/')}/retrieve"
-        payload = {
+        payload: Dict[str, Any] = {
             "item_id": str(item_id),
             "doi": doi,
             "title": title
         }
+        if excluded_dois:
+            payload["excluded_dois"] = excluded_dois
+        if excluded_titles:
+            payload["excluded_titles"] = excluded_titles
+        if excluded_sources:
+            payload["excluded_sources"] = excluded_sources
         async with httpx.AsyncClient(timeout=45.0) as client:
             resp = await client.post(url, json=payload)
             resp.raise_for_status()

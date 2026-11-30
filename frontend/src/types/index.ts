@@ -32,9 +32,11 @@ export interface User {
   lastName?: string
   email: string
   role: 'Administrador' | 'Curador' | 'Auditor' | 'Admin' | 'Curador_VRIIC' | 'Academico' | string
+  rawRole?: string
   fullName: string
   avatarUrl?: string
   isActive: boolean
+  approvalStatus?: 'APPROVED' | 'PENDING' | 'REJECTED' | string
   orcid?: string
   dspacePersonId?: string
   createdAt?: string
@@ -64,6 +66,7 @@ export interface MonitoreoRecord {
   autor: string
   doi: string
   last_modified_dspace?: string
+  mensajeError?: string
   abstractEnriquecido?: string
   palabrasClave?: string[]
   fuente?: string
