@@ -566,15 +566,36 @@
               </div>
             </div>
 
-            <!-- Áreas OCDE y ODS -->
-            <div v-if="selectedRecord.areaOcde || selectedRecord.areaOds || selectedRecord.metadatosRecuperados?.area_ocde || selectedRecord.metadatosRecuperados?.area_ods" class="grid grid-cols-2 gap-2 pt-1 border-t border-emerald-100/60 text-[11px]">
-              <div v-if="selectedRecord.areaOcde || selectedRecord.metadatosRecuperados?.area_ocde">
-                <span class="text-[10px] uppercase font-bold text-slate-400 block">Área OCDE:</span>
-                <span class="text-slate-700 font-medium">{{ selectedRecord.areaOcde || selectedRecord.metadatosRecuperados?.area_ocde }}</span>
+            <!-- Áreas OCDE y ODS (Mismo diseño de Validación de Metadatos) -->
+            <div v-if="toArray(selectedRecord.areaOcde || selectedRecord.metadatosRecuperados?.area_ocde).length > 0 || toArray(selectedRecord.areaOds || selectedRecord.metadatosRecuperados?.area_ods).length > 0" class="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2">
+              <!-- Área OCDE -->
+              <div class="p-3.5 rounded-xl bg-purple-50/40 border border-purple-200/60 space-y-2">
+                <span class="text-[11px] font-bold text-purple-900 uppercase block">Clasificación OCDE</span>
+                <div v-if="toArray(selectedRecord.areaOcde || selectedRecord.metadatosRecuperados?.area_ocde).length > 0" class="flex flex-wrap gap-1.5">
+                  <span
+                    v-for="(ocde, idx) in toArray(selectedRecord.areaOcde || selectedRecord.metadatosRecuperados?.area_ocde)"
+                    :key="idx"
+                    class="px-2.5 py-1 bg-white text-purple-800 border border-purple-200 rounded-md text-xs font-medium"
+                  >
+                    {{ ocde }}
+                  </span>
+                </div>
+                <p v-else class="text-xs text-slate-400 italic">Sin clasificación OCDE asignada.</p>
               </div>
-              <div v-if="selectedRecord.areaOds || selectedRecord.metadatosRecuperados?.area_ods">
-                <span class="text-[10px] uppercase font-bold text-slate-400 block">Objetivo ODS:</span>
-                <span class="text-slate-700 font-medium">{{ selectedRecord.areaOds || selectedRecord.metadatosRecuperados?.area_ods }}</span>
+
+              <!-- Área ODS -->
+              <div class="p-3.5 rounded-xl bg-emerald-50/40 border border-emerald-200/60 space-y-2">
+                <span class="text-[11px] font-bold text-emerald-900 uppercase block">Objetivos ODS</span>
+                <div v-if="toArray(selectedRecord.areaOds || selectedRecord.metadatosRecuperados?.area_ods).length > 0" class="flex flex-wrap gap-1.5">
+                  <span
+                    v-for="(ods, idx) in toArray(selectedRecord.areaOds || selectedRecord.metadatosRecuperados?.area_ods)"
+                    :key="idx"
+                    class="px-2.5 py-1 bg-white text-emerald-800 border border-emerald-200 rounded-md text-xs font-medium"
+                  >
+                    {{ ods }}
+                  </span>
+                </div>
+                <p v-else class="text-xs text-slate-400 italic">Sin clasificación ODS asignada.</p>
               </div>
             </div>
           </div>
@@ -707,6 +728,21 @@ const stats = computed(() => [
 ])
 
 const records = ref<MonitoreoRecord[]>([])
+
+const toArray = (val: any): string[] => {
+  if (!val) return []
+  if (Array.isArray(val)) return val.filter(Boolean).map((v) => String(v).trim())
+  if (typeof val === 'string') {
+    const trimmed = val.trim()
+    if (!trimmed || trimmed === '[]' || trimmed === 'null') return []
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (Array.isArray(parsed)) return parsed.filter(Boolean).map((v) => String(v).trim())
+    } catch {}
+    return [trimmed]
+  }
+  return [String(val)]
+}
 
 const formatFalencias = (campo: string): string[] => {
   if (!campo) return ['Metadatos faltantes']
