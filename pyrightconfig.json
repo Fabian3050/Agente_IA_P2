@@ -1,0 +1,26 @@
+{
+  "venvPath": ".",
+  "venv": "venv",
+  "executionEnvironments": [
+    {
+      "root": "micro-services/ms1_retrieval",
+      "extraPaths": ["micro-services/ms1_retrieval", "micro-services"]
+    },
+    {
+      "root": "micro-services/ms2_classification",
+      "extraPaths": ["micro-services/ms2_classification", "micro-services"]
+    },
+    {
+      "root": "micro-services/ms3_auth",
+      "extraPaths": ["micro-services/ms3_auth", "micro-services"]
+    },
+    {
+      "root": "micro-services/ms4_orchestrator",
+      "extraPaths": ["micro-services/ms4_orchestrator", "micro-services"]
+    },
+    {
+      "root": "micro-services",
+      "extraPaths": ["micro-services"]
+    }
+  ]
+}

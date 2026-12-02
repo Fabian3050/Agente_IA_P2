@@ -1,9 +1,6 @@
 import httpx
 from typing import List, Optional
-try:
-    from models.metadata_model import MetadataResponse
-except (ImportError, AttributeError):
-    from services.ms1_retrieval.models.metadata_model import MetadataResponse
+from models.metadata_model import MetadataResponse
 
 UNPAYWALL_EMAIL = "agente_ia_vriic@usach.cl"
 

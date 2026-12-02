@@ -3,10 +3,7 @@ import json
 import logging
 from sqlalchemy.orm import Session
 
-try:
-    from services.ms3_auth.models import Role, User
-except ImportError:
-    from models import Role, User
+from models import Role, User
 
 logger = logging.getLogger(__name__)
 

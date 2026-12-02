@@ -2,10 +2,7 @@ import uuid
 from datetime import datetime
 from typing import Optional, Dict, Any, List
 from sqlalchemy.orm import Session
-try:
-    from models import AuditLog, User, Role
-except ImportError:
-    from services.ms3_auth.models import AuditLog, User, Role
+from models import AuditLog, User, Role
 
 
 class MS3AuditWorker:
@@ -22,7 +19,9 @@ class MS3AuditWorker:
         action: str = "Acción",
         previous_value: Optional[Dict[str, Any]] = None,
         new_value: Optional[Dict[str, Any]] = None,
-        rejection_reason: Optional[str] = None
+        rejection_reason: Optional[str] = None,
+        proposal_id: Optional[Any] = None,
+        field_proposal_id: Optional[Any] = None,
     ) -> AuditLog:
         # Resolver o normalizar user_id a UUID válido de usuario existente
         resolved_user_uuid: Optional[uuid.UUID] = None
@@ -43,7 +42,7 @@ class MS3AuditWorker:
                 # Crear usuario de sistema para auditoría si la BD estuviese vacía
                 resolved_user_uuid = uuid.uuid4()
 
-        # Normalizar acción
+        # Normalizar acción según ck_audit_log_action
         act_clean = str(action).strip()
         act_lower = act_clean.lower()
         if act_lower in ["login", "inicio_sesion", "inicio sesion", "inicio de sesion", "iniciar sesion"]:
@@ -52,10 +51,8 @@ class MS3AuditWorker:
             act_clean = "Cierre de sesión"
         elif act_lower in ["monitoreo", "monitoreo de registros", "monitorear", "escanear", "scan", "monitoreo_registros"]:
             act_clean = "Monitoreo de registros"
-        elif "programada" in act_lower and "campa" in act_lower:
-            act_clean = "Campaña Anual Programada"
-        elif "campa" in act_lower:
-            act_clean = "Campaña Anual Manual"
+        elif act_lower in ["abrir", "open"]:
+            act_clean = "Abrir"
         elif act_lower in ["aprobar", "aprobado", "approved", "aprobacion"]:
             act_clean = "Aprobar"
         elif act_lower in ["rechazar", "rechazado", "rejected", "rechazo"]:
@@ -64,14 +61,28 @@ class MS3AuditWorker:
             act_clean = "Editar"
         elif act_lower in ["validar", "validado", "validated", "validacion"]:
             act_clean = "Validar"
+        elif act_lower in ["invalidar", "invalidado", "invalidate"]:
+            act_clean = "Invalidar"
+        elif act_lower in ["exportar", "export", "exportado"]:
+            act_clean = "Exportar"
         elif act_lower in ["crear usuario", "create_user", "nuevo usuario"]:
             act_clean = "Crear Usuario"
 
-        resolved_item_id = str(item_id).strip() if item_id is not None else None
+        def _parse_uuid(val: Optional[Any]) -> Optional[uuid.UUID]:
+            if val is None or str(val).strip() == "":
+                return None
+            try:
+                return uuid.UUID(str(val).strip())
+            except (ValueError, TypeError):
+                return None
+
+        resolved_proposal_uuid = _parse_uuid(proposal_id if proposal_id is not None else item_id)
+        resolved_field_proposal_uuid = _parse_uuid(field_proposal_id)
 
         entry = AuditLog(
             id_user=resolved_user_uuid,
-            id_item_enrichment=resolved_item_id,
+            id_proposal=resolved_proposal_uuid,
+            id_field_proposal=resolved_field_proposal_uuid,
             action=act_clean,
             previous_value=previous_value,
             new_value=new_value,
@@ -85,36 +96,16 @@ class MS3AuditWorker:
             return entry
         except Exception as e:
             db.rollback()
-            print(f"[MS3AuditWorker] Advertencia guardando auditoría ({e}), aplicando rollback y reintento con fallback UUID...")
-            try:
-                fallback_uuid = None
-                if resolved_item_id:
-                    try:
-                        fallback_uuid = uuid.UUID(resolved_item_id)
-                    except Exception:
-                        fallback_uuid = None
-
-                fallback_entry = AuditLog(
-                    id_user=resolved_user_uuid,
-                    id_item_enrichment=fallback_uuid,
-                    action=act_clean,
-                    previous_value=previous_value,
-                    new_value=new_value,
-                    rejection_reason=rejection_reason,
-                    timestamp=datetime.utcnow()
-                )
-                db.add(fallback_entry)
-                db.commit()
-                db.refresh(fallback_entry)
-                return fallback_entry
-            except Exception as e_retry:
-                db.rollback()
-                print(f"[MS3AuditWorker] Reintento de auditoría omitido para no interrumpir la transacción del usuario: {e_retry}")
-                return entry
+            print(f"[MS3AuditWorker] Reintento de auditoría omitido para no interrumpir la transacción del usuario: {e}")
+            return entry
 
     def get_logs_for_item(self, db: Session, item_id: Any) -> List[AuditLog]:
+        try:
+            proposal_uuid = uuid.UUID(str(item_id).strip())
+        except (ValueError, TypeError):
+            return []
         return db.query(AuditLog).filter(
-            AuditLog.id_item_enrichment == str(item_id)
+            AuditLog.id_proposal == proposal_uuid
         ).order_by(AuditLog.timestamp.desc()).all()
 
     def verify_permission(self, db: Session, user_id: uuid.UUID, required_role: str) -> bool:

@@ -1,26 +1,27 @@
+import os
+import sys
 import uuid
 from datetime import datetime
-from typing import Optional, List, Dict, Any, Union
-from sqlalchemy import Column, String, Boolean, JSON, Text, DateTime, ForeignKey, Uuid
+from typing import Optional, Dict, Any, Union
+from sqlalchemy import Column, String, Boolean, JSON, Text, DateTime, ForeignKey, CheckConstraint, Uuid
 from sqlalchemy.orm import relationship
 from pydantic import BaseModel, Field, field_validator
 
 try:
     from common.database import Base
 except ImportError:
-    from services.common.database import Base
+    _micro_services_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    if _micro_services_dir not in sys.path:
+        sys.path.insert(0, _micro_services_dir)
+    from common.database import Base
 
-
-# =============================================================================
-# MODELOS SQLALCHEMY PROPIETARIOS DE MS3
-# =============================================================================
 
 class Role(Base):
     __tablename__ = "role"
-    __table_args__ = {'extend_existing': True}
+    __table_args__ = {"schema": "ms3_auth", "extend_existing": True}
 
     id = Column(Uuid, primary_key=True, default=uuid.uuid4)
-    name = Column(String(50), unique=True, nullable=False)       # 'Academico', 'Curador_VRIIC', 'Admin'
+    name = Column(String(50), unique=True, nullable=False)
     description = Column(String(255), nullable=True)
 
     users = relationship(lambda: User, back_populates="role", overlaps="role,users")
@@ -28,19 +29,19 @@ class Role(Base):
 
 class User(Base):
     __tablename__ = "user"
-    __table_args__ = {'extend_existing': True}
+    __table_args__ = {"schema": "ms3_auth", "extend_existing": True}
 
     id = Column(Uuid, primary_key=True, default=uuid.uuid4)
-    id_role = Column(Uuid, ForeignKey("role.id"), nullable=False, index=True)
+    id_role = Column(Uuid, ForeignKey("ms3_auth.role.id"), nullable=False, index=True)
     name = Column(String(100), nullable=False)
     last_name = Column(String(100), nullable=False)
     email = Column(String(255), unique=True, nullable=False, index=True)
-    sub = Column(String(255), unique=True, nullable=True, index=True)  # Subject OIDC / SSO USACH
+    sub = Column(String(255), unique=True, nullable=True, index=True)
     orcid = Column(String(50), nullable=True)
     dspace_person_id = Column(String(100), nullable=True)
     is_active = Column(Boolean, default=True, nullable=False)
-    approval_status = Column(String(30), default="APPROVED", nullable=False)  # 'APPROVED', 'PENDING', 'REJECTED'
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=True)
+    approval_status = Column(String(30), default="APPROVED", nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     last_login = Column(DateTime, nullable=True)
 
     role = relationship(lambda: Role, back_populates="users", overlaps="role,users")
@@ -48,17 +49,22 @@ class User(Base):
 
 
 class AuditLog(Base):
-    """
-    Bitácora inmutable de decisiones humanas de curaduría y eventos de sistema (INSERT-only).
-    Se revoca UPDATE y DELETE para garantizar inmutabilidad según Sección 2.5.
-    """
     __tablename__ = "audit_log"
-    __table_args__ = {'extend_existing': True}
+    __table_args__ = (
+        CheckConstraint(
+            "action IN ('Abrir', 'Aprobar', 'Rechazar', 'Editar', 'Validar', 'Invalidar', "
+            "'Exportar', 'Inicio de sesión', 'Cierre de sesión', 'Monitoreo de registros', 'Crear Usuario')",
+            name="ck_audit_log_action",
+        ),
+        {"schema": "ms3_auth", "extend_existing": True},
+    )
 
     id = Column(Uuid, primary_key=True, default=uuid.uuid4)
-    id_user = Column(Uuid, ForeignKey("user.id"), nullable=False, index=True)
-    id_item_enrichment = Column(String(100), nullable=True, index=True)
-    action = Column(String(100), nullable=False)                  # 'Aprobar', 'Rechazar', 'Editar', 'Validar', 'Inicio de sesión', etc.
+    id_user = Column(Uuid, ForeignKey("ms3_auth.user.id"), nullable=False, index=True)
+    # Referencias lógicas a ms4_orchestrator (FKs físicas en schema_v4.sql)
+    id_proposal = Column(Uuid, nullable=True, index=True)
+    id_field_proposal = Column(Uuid, nullable=True, index=True)
+    action = Column(String(50), nullable=False, index=True)
     previous_value = Column(JSON, nullable=True)
     new_value = Column(JSON, nullable=True)
     rejection_reason = Column(Text, nullable=True)
@@ -67,14 +73,12 @@ class AuditLog(Base):
     user = relationship(lambda: User, back_populates="audit_logs", overlaps="audit_logs,user")
 
 
-# =============================================================================
-# ESQUEMAS PYDANTIC (DTOs)
-# =============================================================================
-
 class AuditLogCreateRequest(BaseModel):
     user_id: Optional[Union[uuid.UUID, str]] = None
+    proposal_id: Optional[Union[uuid.UUID, str]] = None
+    field_proposal_id: Optional[Union[uuid.UUID, str]] = None
     item_id: Optional[Union[uuid.UUID, str]] = None
-    action: str = Field(description="Acción realizada ('Aprobar', 'Rechazar', 'Editar', 'Validar', 'Inicio de sesión', 'Crear Usuario', etc.)")
+    action: str = Field(description="Acción auditable ('Abrir', 'Aprobar', 'Rechazar', 'Editar', etc.)")
     previous_value: Optional[Dict[str, Any]] = None
     new_value: Optional[Dict[str, Any]] = None
     rejection_reason: Optional[str] = None
@@ -83,7 +87,8 @@ class AuditLogCreateRequest(BaseModel):
 class AuditLogDTO(BaseModel):
     id: uuid.UUID
     user_id: Optional[Union[uuid.UUID, str]] = None
-    item_id: Optional[str] = None
+    proposal_id: Optional[uuid.UUID] = None
+    field_proposal_id: Optional[uuid.UUID] = None
     action: str
     previous_value: Optional[Dict[str, Any]] = None
     new_value: Optional[Dict[str, Any]] = None
@@ -123,7 +128,7 @@ class OIDCTokenExchangeRequest(BaseModel):
 
 class MockLoginRequest(BaseModel):
     email: str
-    role_name: str = "Curador_VRIIC"  # 'Academico', 'Curador_VRIIC', 'Admin'
+    role_name: str = "Curador_VRIIC"
     name: str = "Usuario"
     last_name: str = "Institucional"
     orcid: Optional[str] = None

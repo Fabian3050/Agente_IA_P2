@@ -18,7 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
 from sqlalchemy import func, case
-from common.database import get_db, Base, engine, SessionLocal
+from common.database import get_db, Base, engine, SessionLocal, init_schemas
 from common.messaging import publish_event, start_background_consumer
 from models import RetrievalRequest, RetrievalResponse, ExternalAPISource, CandidateMatch
 from services.retrieval_service import MS1RetrievalWorker
@@ -88,6 +88,7 @@ def process_rabbitmq_request(payload: dict):
 
 @app.on_event("startup")
 def startup():
+    init_schemas(engine)
     Base.metadata.create_all(bind=engine)
     try:
         start_background_consumer("dspace.retrieval.requests", process_rabbitmq_request)

@@ -82,7 +82,7 @@ services:
   ms1-retrieval:
     build:
       context: .
-      dockerfile: services/ms1_retrieval/Dockerfile
+      dockerfile: micro-services/ms1_retrieval/Dockerfile
     container_name: agente_ms1_retrieval
     restart: unless-stopped
     environment:
@@ -105,7 +105,7 @@ services:
   ms2-classification:
     build:
       context: .
-      dockerfile: services/ms2_classification/Dockerfile
+      dockerfile: micro-services/ms2_classification/Dockerfile
     container_name: agente_ms2_classification
     restart: unless-stopped
     environment:
@@ -131,7 +131,7 @@ services:
   ms3-auth:
     build:
       context: .
-      dockerfile: services/ms3_auth/Dockerfile
+      dockerfile: micro-services/ms3_auth/Dockerfile
     container_name: agente_ms3_auth
     restart: unless-stopped
     environment:
@@ -156,7 +156,7 @@ services:
   ms4-orchestrator:
     build:
       context: .
-      dockerfile: services/ms4_orchestrator/Dockerfile
+      dockerfile: micro-services/ms4_orchestrator/Dockerfile
     container_name: agente_ms4_orchestrator
     restart: unless-stopped
     environment:

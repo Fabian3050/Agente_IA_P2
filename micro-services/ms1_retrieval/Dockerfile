@@ -8,11 +8,11 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential libpq-dev curl && rm -rf /var/lib/apt/lists/*
 
-COPY services/ms1_retrieval/requirements.txt /app/
+COPY micro-services/ms1_retrieval/requirements.txt /app/
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY services/common /app/common
-COPY services/ms1_retrieval /app/
+COPY micro-services/common /app/common
+COPY micro-services/ms1_retrieval /app/
 
 RUN useradd -u 1001 ms1user && chown -R ms1user:ms1user /app
 USER ms1user

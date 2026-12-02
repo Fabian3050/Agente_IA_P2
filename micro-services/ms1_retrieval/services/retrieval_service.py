@@ -4,22 +4,13 @@ from datetime import datetime
 from typing import Dict, Any, List, Optional
 from sqlalchemy.orm import Session
 
-try:
-    from models import CandidateMatch, ExternalAPISource, RetrievalResponse, CandidateMetadataDTO
-    from clients.crossref_client import get_by_doi_crossref, search_crossref
-    from clients.openalex_client import OpenAlexClient, get_by_doi_openalex
-    from clients.unpaywall_client import get_metadata_by_doi_unpaywall
-    from clients.europe_pmc_client import get_by_doi_europe_pmc, search_europe_pmc
-    from clients.semantic_scholar_client import get_by_doi_semantic_scholar, search_semantic_scholar, get_by_exact_title_semantic_scholar
-    from services.matching_service import calculate_similarity, evaluate_doi_match, evaluate_no_doi_match, normalize_text
-except ImportError:
-    from services.ms1_retrieval.models import CandidateMatch, ExternalAPISource, RetrievalResponse, CandidateMetadataDTO
-    from services.ms1_retrieval.clients.crossref_client import get_by_doi_crossref, search_crossref
-    from services.ms1_retrieval.clients.openalex_client import OpenAlexClient, get_by_doi_openalex
-    from services.ms1_retrieval.clients.unpaywall_client import get_metadata_by_doi_unpaywall
-    from services.ms1_retrieval.clients.europe_pmc_client import get_by_doi_europe_pmc, search_europe_pmc
-    from services.ms1_retrieval.clients.semantic_scholar_client import get_by_doi_semantic_scholar, search_semantic_scholar, get_by_exact_title_semantic_scholar
-    from services.ms1_retrieval.services.matching_service import calculate_similarity, evaluate_doi_match, evaluate_no_doi_match, normalize_text
+from models import CandidateMatch, ExternalAPISource, RetrievalResponse, CandidateMetadataDTO
+from clients.crossref_client import get_by_doi_crossref, search_crossref
+from clients.openalex_client import OpenAlexClient, get_by_doi_openalex
+from clients.unpaywall_client import get_metadata_by_doi_unpaywall
+from clients.europe_pmc_client import get_by_doi_europe_pmc, search_europe_pmc
+from clients.semantic_scholar_client import get_by_doi_semantic_scholar, search_semantic_scholar, get_by_exact_title_semantic_scholar
+from services.matching_service import calculate_similarity, evaluate_doi_match, evaluate_no_doi_match, normalize_text
 
 
 class MS1RetrievalWorker:

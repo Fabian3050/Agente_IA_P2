@@ -4,31 +4,16 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import RedirectResponse, HTMLResponse
 from sqlalchemy.orm import Session
 
-try:
-    from common.database import get_db
-except ImportError:
-    from services.common.database import get_db
-
-try:
-    from services.ms3_auth.models import (
-        User, Role, UserDTO, TokenResponseDTO,
-        OIDCTokenExchangeRequest, MockLoginRequest,
-        TokenIntrospectRequest, TokenIntrospectResponse,
-        CreateUserRequest, UpdateUserRequest, ApproveUserRequest
-    )
-    from services.ms3_auth.services.audit_service import MS3AuditWorker
-    from services.ms3_auth.services.oidc_service import oidc_service
-    from services.ms3_auth.security import get_current_user
-except ImportError:
-    from models import (
-        User, Role, UserDTO, TokenResponseDTO,
-        OIDCTokenExchangeRequest, MockLoginRequest,
-        TokenIntrospectRequest, TokenIntrospectResponse,
-        CreateUserRequest, UpdateUserRequest, ApproveUserRequest
-    )
-    from services.audit_service import MS3AuditWorker
-    from services.oidc_service import oidc_service
-    from security import get_current_user
+from common.database import get_db
+from models import (
+    User, Role, UserDTO, TokenResponseDTO,
+    OIDCTokenExchangeRequest, MockLoginRequest,
+    TokenIntrospectRequest, TokenIntrospectResponse,
+    CreateUserRequest, UpdateUserRequest, ApproveUserRequest
+)
+from services.audit_service import MS3AuditWorker
+from services.oidc_service import oidc_service
+from security import get_current_user
 
 router = APIRouter(prefix="/auth", tags=["Authentication & RBAC"])
 audit_worker = MS3AuditWorker()

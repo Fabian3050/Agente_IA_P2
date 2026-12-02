@@ -13,7 +13,7 @@ from fastapi import FastAPI, Depends, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
-from common.database import get_db, Base, engine
+from common.database import get_db, Base, engine, init_schemas
 from models import ClassificationRequest, ClassificationResultResponse, Category
 from services.classification_service import MS2ClassificationWorker
 from api.classification_router import router as classification_router
@@ -42,6 +42,7 @@ app.include_router(ollama_router)
 
 @app.on_event("startup")
 def startup():
+    init_schemas(engine)
     Base.metadata.create_all(bind=engine)
 
 
@@ -54,10 +55,7 @@ def health():
 async def get_model_info():
     """Retorna el modelo LLM real configurado en MS2 y los modelos detectados en Ollama."""
     import httpx
-    try:
-        from services.classification_service import MODEL_VERSION
-    except ImportError:
-        from services.ms2_classification.services.classification_service import MODEL_VERSION
+    from services.classification_service import MODEL_VERSION
 
     ollama_base = os.getenv("OLLAMA_BASE_URL", "http://ollama:11434").rstrip("/")
     installed_models = []

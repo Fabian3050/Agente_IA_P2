@@ -6,18 +6,11 @@ from datetime import datetime
 from typing import Optional, Dict, Any
 from sqlalchemy.orm import Session
 
-try:
-    from common.database import SessionLocal
-    from models import DSpaceEnrichmentQueue
-    from clients.ms_clients import MS3Client
-    from services.dspace_service import DSpaceService
-    from services.enrichment_service import EnrichmentService
-except ImportError:
-    from services.common.database import SessionLocal
-    from services.ms4_orchestrator.models import DSpaceEnrichmentQueue
-    from services.ms4_orchestrator.clients.ms_clients import MS3Client
-    from services.ms4_orchestrator.services.dspace_service import DSpaceService
-    from services.ms4_orchestrator.services.enrichment_service import EnrichmentService
+from common.database import SessionLocal
+from models import EnrichmentProposal, Status, ProposalStatus
+from clients.ms_clients import MS3Client
+from services.dspace_service import DSpaceService
+from services.enrichment_service import EnrichmentService
 
 logger = logging.getLogger("campaign_service")
 
@@ -223,8 +216,9 @@ class AnnualCampaignManager:
             # 1. Escaneo inicial de DSpace-CRIS SOLO si auto_harvest está habilitado y la cola está vacía
             if auto_harvest:
                 pending_count = (
-                    db.query(DSpaceEnrichmentQueue)
-                    .filter(DSpaceEnrichmentQueue.estado == "PENDIENTE")
+                    db.query(EnrichmentProposal)
+                    .join(Status)
+                    .filter(Status.name == ProposalStatus.DETECTADA)
                     .count()
                 )
                 if pending_count == 0:
@@ -244,14 +238,15 @@ class AnnualCampaignManager:
                 self.current_step = "Campaña detenida a solicitud del usuario."
                 return
 
-            # 2. Consultar registros PENDIENTES en la cola
+            # 2. Consultar registros PENDIENTES (Detectada) en la cola
             self.status = "ENRICHING"
             self.current_step = "Consultando registros pendientes en la cola..."
 
             pending_items = (
-                db.query(DSpaceEnrichmentQueue)
-                .filter(DSpaceEnrichmentQueue.estado == "PENDIENTE")
-                .order_by(DSpaceEnrichmentQueue.id.asc())
+                db.query(EnrichmentProposal)
+                .join(Status)
+                .filter(Status.name == ProposalStatus.DETECTADA)
+                .order_by(EnrichmentProposal.created_at.asc())
                 .all()
             )
 
@@ -272,7 +267,8 @@ class AnnualCampaignManager:
                     print(f"[CampaignManager] {self.current_step}", flush=True)
                     break
 
-                self.current_item_title = it.titulo or f"Publicación #{it.id}"
+                item_title = it.dspace_item.title if it.dspace_item else None
+                self.current_item_title = item_title or f"Publicación #{it.id}"
                 print(f"[CampaignManager] [{self.processed_items + 1}/{self.total_items}] Procesando #{it.id} ({self.current_item_title[:60]})...", flush=True)
 
                 try:

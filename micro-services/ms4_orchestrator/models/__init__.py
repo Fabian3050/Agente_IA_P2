@@ -1,36 +1,22 @@
+import os
+import sys
 import uuid
 from datetime import datetime
-from typing import Optional, List, Dict, Any
+from typing import Optional, Dict
+from pydantic import BaseModel, Field
 from sqlalchemy import (
-    Column, Integer, String, Text, DateTime, Float, Boolean, JSON, ForeignKey, Uuid
+    Column, Integer, String, Text, DateTime, Float, Boolean, JSON,
+    ForeignKey, Index, CheckConstraint, UniqueConstraint, Uuid
 )
 from sqlalchemy.orm import relationship
-from pydantic import BaseModel, Field
 
 try:
     from common.database import Base
 except ImportError:
-    from services.common.database import Base
-
-try:
-    from models.item_model import Item
-except ImportError:
-    from services.ms4_orchestrator.models.item_model import Item
-
-
-# =============================================================================
-# MODELOS SQLALCHEMY PROPIETARIOS DE MS4
-# =============================================================================
-
-class Status(Base):
-    __tablename__ = "status"
-    __table_args__ = {'extend_existing': True}
-
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    name = Column(String(50), unique=True, nullable=False, index=True)
-    description = Column(String(255), nullable=True)
-
-    items = relationship("ItemEnrichment", back_populates="status")
+    _micro_services_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    if _micro_services_dir not in sys.path:
+        sys.path.insert(0, _micro_services_dir)
+    from common.database import Base
 
 
 class ProposalStatus:
@@ -38,157 +24,259 @@ class ProposalStatus:
     EN_RECUPERACION = "En_recuperacion"
     COINCIDENCIA_DUDOSA = "Coincidencia_dudosa"
     EN_CLASIFICACION = "En_clasificacion"
-    EN_REINTENTO = "En_reintento"
     EN_REVISION = "En_revision"
     INVALIDADA = "Invalidada"
     RECHAZADA = "Rechazada"
     APROBADA = "Aprobada"
     EXPORTADA = "Exportada"
-    CARGADA = "Cargada"
     CERRADA = "Cerrada"
 
+    ACTIVE_STATES = [
+        DETECTADA,
+        EN_RECUPERACION,
+        COINCIDENCIA_DUDOSA,
+        EN_CLASIFICACION,
+        EN_REVISION,
+        APROBADA,
+        EXPORTADA,
+    ]
+    TERMINAL_STATES = [INVALIDADA, RECHAZADA, CERRADA]
+    ALL = ACTIVE_STATES + TERMINAL_STATES
 
-class ItemEnrichment(Base):
-    __tablename__ = "item_enrichment"
-    __table_args__ = {'extend_existing': True}
+
+class Status(Base):
+    __tablename__ = "status"
+    __table_args__ = {"schema": "ms4_orchestrator", "extend_existing": True}
 
     id = Column(Uuid, primary_key=True, default=uuid.uuid4)
-    id_status = Column(Integer, ForeignKey("status.id"), nullable=False, index=True)
+    name = Column(String(50), unique=True, nullable=False, index=True)
+    is_terminal = Column(Boolean, default=False, nullable=False)
+    description = Column(String(255), nullable=True)
+
+    proposals = relationship("EnrichmentProposal", back_populates="status")
+
+
+class DSpaceItem(Base):
+    __tablename__ = "dspace_item"
+    __table_args__ = {"schema": "ms4_orchestrator", "extend_existing": True}
+
+    id = Column(Uuid, primary_key=True, default=uuid.uuid4)
     uuid_dspace = Column(String(100), unique=True, nullable=False, index=True)
     doi = Column(String(150), nullable=True, index=True)
     title = Column(String(1000), nullable=True)
-    abstract = Column(Text, nullable=True)
-    author_keywords = Column(Text, nullable=True)
-    automated_concepts = Column(Text, nullable=True)
-    oa_status = Column(String(50), nullable=True)
-    license = Column(String(100), nullable=True)
-    version_type = Column(String(50), nullable=True)
-    funding_agency = Column(String(255), nullable=True)
-    funding_id = Column(String(100), nullable=True)
-    funding_grant_number = Column(String(100), nullable=True)
     last_modified_dspace = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 
-    status = relationship("Status", back_populates="items")
-    field_proposals = relationship("FieldProposal", back_populates="item_enrichment", cascade="all, delete-orphan")
-    categories = relationship("ItemCategory", back_populates="item_enrichment", cascade="all, delete-orphan")
-    jobs = relationship("Job", back_populates="item_enrichment", cascade="all, delete-orphan")
-    sync_logs = relationship("DSpaceSyncLog", back_populates="item_enrichment", cascade="all, delete-orphan")
+    proposals = relationship(
+        "EnrichmentProposal",
+        back_populates="dspace_item",
+        cascade="all, delete-orphan",
+        order_by="EnrichmentProposal.proposal_number",
+    )
+
+
+class EnrichmentProposal(Base):
+    __tablename__ = "enrichment_proposal"
+    __table_args__ = (
+        UniqueConstraint("id_dspace_item", "proposal_number", name="uq_item_proposal_number"),
+        Index(
+            "uq_one_active_proposal_per_item",
+            "id_dspace_item",
+            unique=True,
+            postgresql_where=(Column("is_active") == True),  # noqa: E712
+        ),
+        {"schema": "ms4_orchestrator", "extend_existing": True},
+    )
+
+    id = Column(Uuid, primary_key=True, default=uuid.uuid4)
+    id_dspace_item = Column(
+        Uuid,
+        ForeignKey("ms4_orchestrator.dspace_item.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    id_status = Column(
+        Uuid,
+        ForeignKey("ms4_orchestrator.status.id"),
+        nullable=False,
+        index=True,
+    )
+    proposal_number = Column(Integer, default=1, nullable=False)
+    is_active = Column(Boolean, default=True, nullable=False, index=True)
+    csv_expires_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+    dspace_item = relationship("DSpaceItem", back_populates="proposals")
+    status = relationship("Status", back_populates="proposals")
+    status_history = relationship(
+        "ProposalStatusHistory",
+        back_populates="proposal",
+        cascade="all, delete-orphan",
+        order_by="ProposalStatusHistory.changed_at",
+    )
+    field_proposals = relationship("FieldProposal", back_populates="proposal", cascade="all, delete-orphan")
+    fundings = relationship("ProposalFunding", back_populates="proposal", cascade="all, delete-orphan")
+    categories = relationship("ItemCategory", back_populates="proposal", cascade="all, delete-orphan")
+    jobs = relationship("Job", back_populates="proposal", cascade="all, delete-orphan")
+    sync_logs = relationship("DSpaceSyncLog", back_populates="proposal", cascade="all, delete-orphan")
+
+
+class ProposalStatusHistory(Base):
+    __tablename__ = "proposal_status_history"
+    __table_args__ = {"schema": "ms4_orchestrator", "extend_existing": True}
+
+    id = Column(Uuid, primary_key=True, default=uuid.uuid4)
+    id_proposal = Column(
+        Uuid,
+        ForeignKey("ms4_orchestrator.enrichment_proposal.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    from_status_id = Column(Uuid, ForeignKey("ms4_orchestrator.status.id"), nullable=True)
+    to_status_id = Column(Uuid, ForeignKey("ms4_orchestrator.status.id"), nullable=False, index=True)
+    trigger_event = Column(String(100), nullable=False)
+    changed_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+
+    proposal = relationship("EnrichmentProposal", back_populates="status_history")
+    from_status = relationship("Status", foreign_keys=[from_status_id])
+    to_status = relationship("Status", foreign_keys=[to_status_id])
 
 
 class FieldProposal(Base):
     __tablename__ = "field_proposal"
-    __table_args__ = {'extend_existing': True}
+    __table_args__ = (
+        UniqueConstraint("id_proposal", "field_name", name="uq_proposal_field_name"),
+        CheckConstraint(
+            "field_status IN ('Pendiente', 'Aprobado', 'Editado', 'Rechazado', 'Invalidado', 'Cargado')",
+            name="ck_field_proposal_status",
+        ),
+        {"schema": "ms4_orchestrator", "extend_existing": True},
+    )
 
     id = Column(Uuid, primary_key=True, default=uuid.uuid4)
-    id_item_enrichment = Column(Uuid, ForeignKey("item_enrichment.id"), nullable=False, index=True)
+    id_proposal = Column(
+        Uuid,
+        ForeignKey("ms4_orchestrator.enrichment_proposal.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
     field_name = Column(String(100), nullable=False)
     original_dspace_value = Column(Text, nullable=True)
     proposed_value = Column(Text, nullable=True)
+    final_value = Column(Text, nullable=True)
     source = Column(String(100), nullable=True)
     rule_applied = Column(String(255), nullable=True)
-    retrieved_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-    final_value = Column(Text, nullable=True)
+    field_status = Column(String(30), default="Pendiente", nullable=False, index=True)
     is_edited_by_curator = Column(Boolean, default=False, nullable=False)
+    retrieved_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 
-    item_enrichment = relationship("ItemEnrichment", back_populates="field_proposals")
+    proposal = relationship("EnrichmentProposal", back_populates="field_proposals")
+
+
+class ProposalFunding(Base):
+    __tablename__ = "proposal_funding"
+    __table_args__ = {"schema": "ms4_orchestrator", "extend_existing": True}
+
+    id = Column(Uuid, primary_key=True, default=uuid.uuid4)
+    id_proposal = Column(
+        Uuid,
+        ForeignKey("ms4_orchestrator.enrichment_proposal.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    funding_agency = Column(String(255), nullable=False)
+    funding_id = Column(String(100), nullable=True)
+    funding_grant_number = Column(String(100), nullable=True)
+    source = Column(String(100), nullable=False)
+    is_approved = Column(Boolean, default=False, nullable=False)
+    is_edited_by_curator = Column(Boolean, default=False, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+    proposal = relationship("EnrichmentProposal", back_populates="fundings")
 
 
 class ItemCategory(Base):
     __tablename__ = "item_category"
-    __table_args__ = {'extend_existing': True}
+    __table_args__ = (
+        CheckConstraint("origin IN ('LLM', 'Curador')", name="ck_item_category_origin"),
+        CheckConstraint("priority_order IN (1, 2)", name="ck_item_category_priority"),
+        {"schema": "ms4_orchestrator", "extend_existing": True},
+    )
 
     id = Column(Uuid, primary_key=True, default=uuid.uuid4)
-    id_item_enrichment = Column(Uuid, ForeignKey("item_enrichment.id"), nullable=False, index=True)
-    id_category = Column(Integer, nullable=False, index=True)
+    id_proposal = Column(
+        Uuid,
+        ForeignKey("ms4_orchestrator.enrichment_proposal.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    # Referencia lógica a ms2_classification.category.id (FK física en schema_v4.sql)
+    id_category = Column(Uuid, nullable=False, index=True)
     origin = Column(String(20), nullable=False)
     priority_order = Column(Integer, nullable=False)
     confidence_score = Column(Float, nullable=True)
+    is_approved = Column(Boolean, default=False, nullable=False)
 
-    item_enrichment = relationship("ItemEnrichment", back_populates="categories")
+    proposal = relationship("EnrichmentProposal", back_populates="categories")
 
 
 class Job(Base):
     __tablename__ = "job"
-    __table_args__ = {'extend_existing': True}
+    __table_args__ = (
+        CheckConstraint(
+            "stage IN ('Recuperacion', 'Clasificacion', 'Verificacion')",
+            name="ck_job_stage",
+        ),
+        CheckConstraint(
+            "status IN ('Pendiente', 'En_Progreso', 'Reintentando', 'Fallido', 'Completado')",
+            name="ck_job_status",
+        ),
+        {"schema": "ms4_orchestrator", "extend_existing": True},
+    )
 
     id = Column(Uuid, primary_key=True, default=uuid.uuid4)
-    id_item_enrichment = Column(Uuid, ForeignKey("item_enrichment.id"), nullable=False, index=True)
-    stage = Column(String(50), nullable=False)
-    status = Column(String(50), nullable=False, index=True)
+    id_proposal = Column(
+        Uuid,
+        ForeignKey("ms4_orchestrator.enrichment_proposal.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    stage = Column(String(50), nullable=False, index=True)
+    source = Column(String(100), nullable=True, index=True)
+    status = Column(String(30), default="Pendiente", nullable=False, index=True)
     retry_count = Column(Integer, default=0, nullable=False)
     max_retries = Column(Integer, default=3, nullable=False)
-    next_run_at = Column(DateTime, nullable=True)
     last_error = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 
-    item_enrichment = relationship("ItemEnrichment", back_populates="jobs")
+    proposal = relationship("EnrichmentProposal", back_populates="jobs")
 
 
 class DSpaceSyncLog(Base):
     __tablename__ = "dspace_sync_log"
-    __table_args__ = {'extend_existing': True}
+    __table_args__ = (
+        CheckConstraint("sync_type IN ('Export_CSV', 'Verification')", name="ck_sync_type"),
+        {"schema": "ms4_orchestrator", "extend_existing": True},
+    )
 
     id = Column(Uuid, primary_key=True, default=uuid.uuid4)
-    id_item_enrichment = Column(Uuid, ForeignKey("item_enrichment.id"), nullable=False, index=True)
+    id_proposal = Column(
+        Uuid,
+        ForeignKey("ms4_orchestrator.enrichment_proposal.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    batch_filename = Column(String(255), nullable=True)
     http_status_code = Column(Integer, nullable=True)
     sync_type = Column(String(50), nullable=False)
+    details_json = Column(JSON, nullable=True)
     synced_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
-    item_enrichment = relationship("ItemEnrichment", back_populates="sync_logs")
-
-
-# Modelos legacy para compatibilidad con dashboards de auditoría histórica
-class DSpaceMetricsHistory(Base):
-    __tablename__ = "dspace_metrics_history"
-    __table_args__ = {'extend_existing': True}
-
-    id = Column(Integer, primary_key=True, index=True)
-    fecha = Column(DateTime, default=datetime.utcnow, index=True)
-    total_revisados = Column(Integer, default=0)
-    total_valid_resource_types = Column(Integer, default=0)
-    total_sin_title = Column(Integer, default=0)
-    total_sin_abstract = Column(Integer, default=0)
-    total_no_abstract_disponible = Column(Integer, default=0)
-    total_missing_abs_org_art = Column(Integer, default=0)
-    total_sin_doi = Column(Integer, default=0)
-    total_sin_subjects = Column(Integer, default=0)
-    total_pub_sin_doi_sin_abs = Column(Integer, default=0)
-    total_sin_abstract_con_doi = Column(Integer, default=0)
-    total_sin_doi_ni_abstract = Column(Integer, default=0)
-
-
-class DSpaceEnrichmentQueue(Base):
-    __tablename__ = "dspace_enrichment_queue"
-    __table_args__ = {'extend_existing': True}
-
-    id = Column(Integer, primary_key=True, index=True)
-    dspace_uuid = Column(String, unique=True, index=True, nullable=False)
-    doi = Column(String, index=True, nullable=True)
-    titulo = Column(Text, nullable=True)
-    tipo_recurso = Column(String, nullable=True)
-    tipo_falencia = Column(String, nullable=True)
-    estado = Column(String, index=True, default="PENDIENTE")
-    fuente_enriquecimiento = Column(String, nullable=True)
-    abstract_enriquecido = Column(Text, nullable=True)
-    palabras_clave = Column(JSON, nullable=True)
-    fuente_financiamiento = Column(JSON, nullable=True)
-    derechos_acceso = Column(String, nullable=True)
-    licencia = Column(String, nullable=True)
-    area_ocde = Column(JSON, nullable=True)
-    area_ods = Column(JSON, nullable=True)
-    metadatos_recuperados = Column(JSON, nullable=True)
-    resumen_original = Column(Text, nullable=True)
-    intentos = Column(Integer, default=0)
-    mensaje_error = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
-
-
-
-
+    proposal = relationship("EnrichmentProposal", back_populates="sync_logs")
 
 
 # =============================================================================
@@ -209,4 +297,3 @@ class CurateDecisionRequest(BaseModel):
     edited_fields: Optional[Dict[str, str]] = None
     rejection_reason: Optional[str] = None
     dspace_live_last_modified: Optional[datetime] = None
-

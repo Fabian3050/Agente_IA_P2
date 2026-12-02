@@ -1,9 +1,6 @@
 from fastapi import APIRouter, Query, Depends, HTTPException
 from typing import List, Optional
-try:
-    from models.metadata_model import MetadataResponse
-except (ImportError, AttributeError):
-    from services.ms1_retrieval.models.metadata_model import MetadataResponse
+from models.metadata_model import MetadataResponse
 from services.metadata_service import MetadataService
 
 router = APIRouter(

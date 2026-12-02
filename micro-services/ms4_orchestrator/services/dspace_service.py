@@ -1,10 +1,7 @@
 import os
 import json
 import glob
-try:
-    from clients.dspace_auth_client import DSpaceAuthClient
-except ImportError:
-    from services.ms4_orchestrator.clients.dspace_auth_client import DSpaceAuthClient
+from clients.dspace_auth_client import DSpaceAuthClient
 import asyncio
 
 def normalize_license(raw_license: str = None) -> str | None:
@@ -667,78 +664,103 @@ class DSpaceService:
 
     def save_audit_and_queue(self, resultado_metricas: dict, candidatos: list, db):
         """
-        Persiste el snapshot histórico de métricas en DSpaceMetricsHistory
-        y registra los ítems candidatos a enriquecer en DSpaceEnrichmentQueue.
+        Persiste el snapshot histórico de métricas y registra los ítems candidatos
+        a enriquecer en DSpaceItem + EnrichmentProposal + FieldProposal (esquema v4).
         """
-        try:
-            from models import DSpaceMetricsHistory, DSpaceEnrichmentQueue
-        except ImportError:
-            from services.ms4_orchestrator.models import DSpaceMetricsHistory, DSpaceEnrichmentQueue
+        from sqlalchemy import func
+        from models import DSpaceItem, EnrichmentProposal, ProposalStatus, ProposalStatusHistory
+        from services.proposal_adapter import get_or_create_status, upsert_field_proposal, save_metrics_snapshot
 
         # 1. Guardar Snapshot histórico
-        snapshot = DSpaceMetricsHistory(
-            total_revisados=resultado_metricas.get("total_revisados", 0),
-            total_valid_resource_types=resultado_metricas.get("total_valid_resource_types", 0),
-            total_sin_title=resultado_metricas.get("total_sin_title", 0),
-            total_sin_abstract=resultado_metricas.get("total_sin_abstract", 0),
-            total_no_abstract_disponible=resultado_metricas.get("total_no_abstract_disponible", 0),
-            total_missing_abs_org_art=resultado_metricas.get("total_missing_abs_org_art", 0),
-            total_sin_doi=resultado_metricas.get("total_sin_doi", 0),
-            total_sin_subjects=resultado_metricas.get("total_sin_subjects", 0),
-            total_pub_sin_doi_sin_abs=resultado_metricas.get("total_pub_sin_doi_sin_abs", 0),
-            total_sin_abstract_con_doi=resultado_metricas.get("total_sin_abstract_con_doi", 0),
-            total_sin_doi_ni_abstract=resultado_metricas.get("total_sin_doi_ni_abstract", 0),
-        )
-        db.add(snapshot)
-        db.flush()
+        snapshot = save_metrics_snapshot(resultado_metricas)
 
-        # 2. Poblar cola de enriquecimiento evitando duplicados
+        # 2. Poblar DSpaceItem + EnrichmentProposal evitando duplicados activos
+        st_detectada = get_or_create_status(db, ProposalStatus.DETECTADA)
         candidate_uuids = [c["dspace_uuid"] for c in candidatos if c.get("dspace_uuid")]
-        existing_uuids = set()
+        existing_items = {}
         for i in range(0, len(candidate_uuids), 1000):
             batch = candidate_uuids[i:i+1000]
-            rows = db.query(DSpaceEnrichmentQueue.dspace_uuid).filter(DSpaceEnrichmentQueue.dspace_uuid.in_(batch)).all()
-            existing_uuids.update(r[0] for r in rows)
+            rows = db.query(DSpaceItem).filter(DSpaceItem.uuid_dspace.in_(batch)).all()
+            for r in rows:
+                existing_items[r.uuid_dspace] = r
 
-        new_items = []
+        nuevos_en_cola = 0
+        ya_existentes = 0
         seen_uuids = set()
-        for c in candidatos:
-            uuid = c.get("dspace_uuid")
-            if uuid and uuid not in existing_uuids and uuid not in seen_uuids:
-                seen_uuids.add(uuid)
-                new_items.append(DSpaceEnrichmentQueue(
-                    dspace_uuid=uuid,
-                    doi=c.get("doi"),
-                    titulo=c.get("titulo"),
-                    tipo_recurso=c.get("tipo_recurso"),
-                    tipo_falencia=c.get("tipo_falencia"),
-                    derechos_acceso=c.get("derechos_acceso"),
-                    licencia=c.get("licencia"),
-                    estado="PENDIENTE",
-                    resumen_original=c.get("resumen_original")
-                ))
-            elif uuid and uuid in existing_uuids and c.get("tipo_falencia"):
-                # Actualizar falencias completas en registros existentes que sigan pendientes
-                update_fields = {
-                    DSpaceEnrichmentQueue.tipo_falencia: c.get("tipo_falencia")
-                }
-                if c.get("derechos_acceso"):
-                    update_fields[DSpaceEnrichmentQueue.derechos_acceso] = c.get("derechos_acceso")
-                if c.get("licencia"):
-                    update_fields[DSpaceEnrichmentQueue.licencia] = c.get("licencia")
-                db.query(DSpaceEnrichmentQueue).filter(
-                    DSpaceEnrichmentQueue.dspace_uuid == uuid,
-                    DSpaceEnrichmentQueue.estado == "PENDIENTE"
-                ).update(update_fields, synchronize_session=False)
 
-        if new_items:
-            db.bulk_save_objects(new_items)
+        for c in candidatos:
+            uid_ds = c.get("dspace_uuid")
+            if not uid_ds or uid_ds in seen_uuids:
+                continue
+            seen_uuids.add(uid_ds)
+
+            dspace_item = existing_items.get(uid_ds)
+            if not dspace_item:
+                dspace_item = DSpaceItem(
+                    uuid_dspace=uid_ds,
+                    doi=c.get("doi"),
+                    title=c.get("titulo"),
+                )
+                db.add(dspace_item)
+                db.flush()
+                existing_items[uid_ds] = dspace_item
+            else:
+                if c.get("doi") and not dspace_item.doi:
+                    dspace_item.doi = c.get("doi")
+                if c.get("titulo") and not dspace_item.title:
+                    dspace_item.title = c.get("titulo")
+
+            active_prop = (
+                db.query(EnrichmentProposal)
+                .filter(
+                    EnrichmentProposal.id_dspace_item == dspace_item.id,
+                    EnrichmentProposal.is_active == True,  # noqa: E712
+                )
+                .first()
+            )
+
+            if not active_prop:
+                max_num = (
+                    db.query(func.max(EnrichmentProposal.proposal_number))
+                    .filter(EnrichmentProposal.id_dspace_item == dspace_item.id)
+                    .scalar()
+                ) or 0
+                active_prop = EnrichmentProposal(
+                    id_dspace_item=dspace_item.id,
+                    id_status=st_detectada.id,
+                    proposal_number=max_num + 1,
+                    is_active=True,
+                )
+                db.add(active_prop)
+                db.flush()
+                db.add(ProposalStatusHistory(
+                    id_proposal=active_prop.id,
+                    from_status_id=None,
+                    to_status_id=st_detectada.id,
+                    trigger_event="Escaneo_DSpace",
+                ))
+                nuevos_en_cola += 1
+            else:
+                ya_existentes += 1
+
+            # Registrar o actualizar metadatos base en FieldProposal si sigue en Detectada
+            if active_prop.id_status == st_detectada.id:
+                if c.get("tipo_recurso"):
+                    upsert_field_proposal(db, active_prop, "tipo_recurso", original_dspace_value=c.get("tipo_recurso"), proposed_value=c.get("tipo_recurso"), source="DSpace")
+                if c.get("tipo_falencia"):
+                    upsert_field_proposal(db, active_prop, "tipo_falencia", original_dspace_value=c.get("tipo_falencia"), proposed_value=c.get("tipo_falencia"), source="DSpace")
+                if c.get("resumen_original"):
+                    upsert_field_proposal(db, active_prop, "dc.description.abstract", original_dspace_value=c.get("resumen_original"), source="DSpace")
+                if c.get("derechos_acceso"):
+                    upsert_field_proposal(db, active_prop, "dc.rights.accessRights", original_dspace_value=c.get("derechos_acceso"), source="DSpace")
+                if c.get("licencia"):
+                    upsert_field_proposal(db, active_prop, "dc.rights.uri", original_dspace_value=c.get("licencia"), source="DSpace")
 
         db.commit()
 
         return {
-            "snapshot_id": snapshot.id,
+            "snapshot_id": snapshot.get("id"),
             "total_candidatos_detectados": len(candidatos),
-            "nuevos_en_cola": len(new_items),
-            "ya_existentes_en_cola": len(seen_uuids & existing_uuids) if seen_uuids else 0
+            "nuevos_en_cola": nuevos_en_cola,
+            "ya_existentes_en_cola": ya_existentes,
         }

@@ -6,14 +6,16 @@ from datetime import datetime
 from typing import Optional, List, Dict, Any
 from sqlalchemy.orm import Session
 
-try:
-    from models import DSpaceEnrichmentQueue
-    from clients.ms_clients import MS1Client, MS2Client
-    from services.dspace_service import normalize_license
-except ImportError:
-    from services.ms4_orchestrator.models import DSpaceEnrichmentQueue
-    from services.ms4_orchestrator.clients.ms_clients import MS1Client, MS2Client
-    from services.ms4_orchestrator.services.dspace_service import normalize_license
+from models import (
+    DSpaceItem, EnrichmentProposal, Status, ProposalStatus,
+    FieldProposal, ProposalFunding, ItemCategory, Job
+)
+from clients.ms_clients import MS1Client, MS2Client
+from services.dspace_service import normalize_license
+from services.proposal_adapter import (
+    set_proposal_status, upsert_field_proposal, get_field_proposal,
+    find_proposal_by_identifier, proposal_to_queue_dict
+)
 
 class EnrichmentService:
     """
@@ -27,46 +29,48 @@ class EnrichmentService:
         self.ms1_client = MS1Client()
         self.ms2_client = MS2Client()
 
-    async def enrich_item(self, item: DSpaceEnrichmentQueue, db: Session, classify_with_ai: bool = True) -> Dict[str, Any]:
+    async def enrich_item(self, item: EnrichmentProposal, db: Session, classify_with_ai: bool = True) -> Dict[str, Any]:
         """
-        Ejecuta el pipeline completo de enriquecimiento para un registro individual.
+        Ejecuta el pipeline completo de enriquecimiento para una propuesta EnrichmentProposal (esquema v4).
         """
-        item.estado = "EN_PROCESO"
-        item.intentos += 1
+        dspace_item = item.dspace_item
+        dspace_uuid = dspace_item.uuid_dspace if dspace_item else ""
+        titulo = dspace_item.title if dspace_item else None
+        doi = dspace_item.doi if dspace_item else None
+
+        set_proposal_status(db, item, ProposalStatus.EN_RECUPERACION, "Inicio_enriquecimiento")
+        job = Job(id_proposal=item.id, stage="Recuperacion", status="En_Progreso", retry_count=1)
+        db.add(job)
         item.updated_at = datetime.utcnow()
         db.commit()
 
+        existing_dict = proposal_to_queue_dict(item)
         fuentes_utilizadas = set()
         abstract_encontrado: Optional[str] = None
         keywords_acumuladas = set()
         financiamiento_acumulado = set()
-        derechos_acceso: Optional[str] = getattr(item, "derechos_acceso", None)
-        licencia_encontrada: Optional[str] = getattr(item, "licencia", None)
-        doi_encontrado: Optional[str] = item.doi
-        raw_responses: List[Dict[str, Any]] = []
+        derechos_acceso: Optional[str] = existing_dict.get("derechos_acceso")
+        licencia_encontrada: Optional[str] = existing_dict.get("licencia")
+        doi_encontrado: Optional[str] = doi
+        area_ocde_val = existing_dict.get("area_ocde")
+        area_ods_val = existing_dict.get("area_ods")
 
         t_start = datetime.utcnow()
         try:
-            # ----------------------------------------------------
-            # FASE 1: Búsqueda en Fuentes Académicas vía MS1
-            # ----------------------------------------------------
-            try:
-                item_uuid = uuid.UUID(str(item.dspace_uuid))
-            except Exception:
-                item_uuid = uuid.uuid5(uuid.NAMESPACE_DNS, str(item.dspace_uuid or item.id))
+            item_uuid = item.id
 
-            # Extraer historial de exclusiones de rechazos previos (si existe)
-            prev_meta = item.metadatos_recuperados if isinstance(item.metadatos_recuperados, dict) else {}
+            prev_meta = existing_dict.get("metadatos_recuperados") if isinstance(existing_dict.get("metadatos_recuperados"), dict) else {}
             excluded_dois = list(prev_meta.get("excluded_dois") or [])
             excluded_titles = list(prev_meta.get("excluded_titles") or [])
             excluded_sources = list(prev_meta.get("excluded_sources") or [])
 
             max_score = 0.0
+            res_ms1 = None
             try:
                 res_ms1 = await self.ms1_client.retrieve(
                     item_id=item_uuid,
-                    doi=item.doi,
-                    title=item.titulo,
+                    doi=doi,
+                    title=titulo,
                     excluded_dois=excluded_dois,
                     excluded_titles=excluded_titles,
                     excluded_sources=excluded_sources
@@ -90,7 +94,7 @@ class EnrichmentService:
                     licencia_encontrada = normalize_license(str(consolidated["license"]).strip())
                 elif res_ms1.get("license"):
                     licencia_encontrada = normalize_license(str(res_ms1["license"]).strip())
-                if consolidated.get("doi") and not item.doi:
+                if consolidated.get("doi") and not doi:
                     doi_encontrado = str(consolidated["doi"]).strip()
                 if best_source:
                     fuentes_utilizadas.add(best_source)
@@ -99,14 +103,10 @@ class EnrichmentService:
             except Exception as e_ms1:
                 print(f"[EnrichmentService] Error consultando MS1: {e_ms1}")
 
-            # -------------------------------------------------------------------------
-            # FASE 1.1: Coincidencia Exacta de Título en Semantic Scholar (Fallback/Boost)
-            # Si aún no tenemos abstract y se conoce el título completo de la publicación
-            # -------------------------------------------------------------------------
-            if not abstract_encontrado and item.titulo and len(item.titulo.strip()) > 5:
+            if not abstract_encontrado and titulo and len(titulo.strip()) > 5:
                 try:
                     import httpx
-                    clean_t = item.titulo.strip()
+                    clean_t = titulo.strip()
                     url_ss = "https://api.semanticscholar.org/graph/v1/paper/search/match"
                     async with httpx.AsyncClient() as http_c:
                         resp_ss = await http_c.get(
@@ -128,7 +128,7 @@ class EnrichmentService:
                             if item_ss and not is_ss_excluded and item_ss.get("abstract"):
                                 abstract_encontrado = str(item_ss["abstract"]).strip()
                                 fuentes_utilizadas.add("semanticscholar")
-                                if not item.doi and item_ss.get("externalIds", {}).get("DOI"):
+                                if not doi and item_ss.get("externalIds", {}).get("DOI"):
                                     doi_encontrado = item_ss["externalIds"]["DOI"]
                                 if item_ss.get("s2FieldsOfStudy"):
                                     for f in item_ss["s2FieldsOfStudy"]:
@@ -137,63 +137,68 @@ class EnrichmentService:
                 except Exception as e_ss_fb:
                     print(f"[EnrichmentService] Nota: Fallback coincidencia exacta Semantic Scholar no disponible: {e_ss_fb}")
 
-            # ----------------------------------------------------
-            # FASE 2: Clasificación Temática con IA vía MS2
-            # ----------------------------------------------------
             if classify_with_ai:
-                abstract_para_llm = abstract_encontrado or item.abstract_enriquecido or item.resumen_original
-                if item.titulo or abstract_para_llm:
+                abstract_para_llm = abstract_encontrado or existing_dict.get("abstract_enriquecido") or existing_dict.get("resumen_original")
+                if titulo or abstract_para_llm:
+                    set_proposal_status(db, item, ProposalStatus.EN_CLASIFICACION, "Inicio_clasificacion_MS2")
                     try:
                         res_ms2 = await self.ms2_client.classify(
                             item_id=item_uuid,
-                            title=item.titulo,
+                            title=titulo,
                             abstract=abstract_para_llm,
                             keywords=", ".join(keywords_acumuladas) if keywords_acumuladas else None
                         )
                         if res_ms2.get("area_ocde"):
-                            item.area_ocde = res_ms2["area_ocde"] if isinstance(res_ms2["area_ocde"], list) else [res_ms2["area_ocde"]]
+                            area_ocde_val = res_ms2["area_ocde"] if isinstance(res_ms2["area_ocde"], list) else [res_ms2["area_ocde"]]
                         if res_ms2.get("area_ods"):
-                            item.area_ods = res_ms2["area_ods"] if isinstance(res_ms2["area_ods"], list) else [res_ms2["area_ods"]]
+                            area_ods_val = res_ms2["area_ods"] if isinstance(res_ms2["area_ods"], list) else [res_ms2["area_ods"]]
                     except Exception as e_ms2:
                         print(f"[EnrichmentService] Error consultando MS2: {e_ms2}")
 
-            # Actualizar campos consolidados del registro
+            src_label = ", ".join(sorted(fuentes_utilizadas)) if fuentes_utilizadas else None
             if abstract_encontrado:
-                item.abstract_enriquecido = abstract_encontrado
+                upsert_field_proposal(db, item, "dc.description.abstract", proposed_value=abstract_encontrado, source=src_label or "MS1", rule_applied="prioridad_abstract")
             if keywords_acumuladas:
-                item.palabras_clave = list(sorted(keywords_acumuladas))
+                upsert_field_proposal(db, item, "dc.subject", proposed_value=list(sorted(keywords_acumuladas)), source=src_label or "MS1", rule_applied="palabras_clave_autor")
             if financiamiento_acumulado:
-                item.fuente_financiamiento = list(sorted(financiamiento_acumulado))
+                for ag in sorted(financiamiento_acumulado):
+                    db.add(ProposalFunding(
+                        id_proposal=item.id,
+                        funding_agency=ag[:255],
+                        source=(src_label or "Crossref/OpenAlex")[:100],
+                    ))
+                upsert_field_proposal(db, item, "dc.description.sponsorship", proposed_value=list(sorted(financiamiento_acumulado)), source=src_label or "Crossref/OpenAlex")
             if derechos_acceso:
-                item.derechos_acceso = derechos_acceso
+                upsert_field_proposal(db, item, "dc.rights.accessRights", proposed_value=derechos_acceso, source=src_label or "Unpaywall")
             if licencia_encontrada:
-                item.licencia = licencia_encontrada
-            if doi_encontrado and not item.doi:
-                item.doi = doi_encontrado
-            if fuentes_utilizadas:
-                item.fuente_enriquecimiento = ", ".join(sorted(fuentes_utilizadas))
+                upsert_field_proposal(db, item, "dc.rights.uri", proposed_value=licencia_encontrada, source=src_label or "Unpaywall")
+            if doi_encontrado and dspace_item and not dspace_item.doi:
+                dspace_item.doi = doi_encontrado
+            if area_ocde_val is not None:
+                upsert_field_proposal(db, item, "area_ocde", proposed_value=area_ocde_val, source="MS2_LLM")
+            if area_ods_val is not None:
+                upsert_field_proposal(db, item, "area_ods", proposed_value=area_ods_val, source="MS2_LLM")
 
-            # Calcular tiempo total de ejecución (MS1 + MS2)
             t_total_seconds = max(0.05, (datetime.utcnow() - t_start).total_seconds())
             t_total_ms = int(t_total_seconds * 1000)
 
-            # Incorporar metadatos enriquecidos en el campo 'metadatos_recuperados' de dspace_enrichment_queue
+            updated_dict = proposal_to_queue_dict(item)
             metadatos_recuperados_payload = {
-                "abstract": item.abstract_enriquecido,
-                "keywords": item.palabras_clave,
-                "funding": item.fuente_financiamiento,
-                "access_rights": item.derechos_acceso,
-                "license": getattr(item, "licencia", None) or licencia_encontrada,
-                "doi": item.doi,
+                "abstract": updated_dict.get("abstract_enriquecido"),
+                "keywords": updated_dict.get("palabras_clave"),
+                "funding": updated_dict.get("fuente_financiamiento"),
+                "access_rights": updated_dict.get("derechos_acceso"),
+                "license": updated_dict.get("licencia") or licencia_encontrada,
+                "doi": dspace_item.doi if dspace_item else doi_encontrado,
                 "sources": list(sorted(fuentes_utilizadas)) if fuentes_utilizadas else [],
-                "area_ocde": item.area_ocde,
-                "area_ods": item.area_ods,
+                "area_ocde": area_ocde_val,
+                "area_ods": area_ods_val,
                 "max_score": max_score,
                 "tiempo_ejecucion_ms": t_total_ms,
                 "tiempo_ejecucion_segundos": round(t_total_seconds, 2),
                 "recovered_at": datetime.utcnow().isoformat()
             }
-            if 'res_ms1' in locals() and isinstance(res_ms1, dict):
+            if isinstance(res_ms1, dict):
                 if res_ms1.get("best_source"):
                     metadatos_recuperados_payload["best_source"] = res_ms1.get("best_source")
                 if res_ms1.get("candidate_matches"):
@@ -208,74 +213,52 @@ class EnrichmentService:
             if excluded_sources:
                 metadatos_recuperados_payload["excluded_sources"] = excluded_sources
 
-            item.metadatos_recuperados = metadatos_recuperados_payload
+            upsert_field_proposal(db, item, "metadatos_recuperados", proposed_value=metadatos_recuperados_payload, source=src_label)
 
-            # Criterio de validación manual:
-            # Si tiene coincidencias pero el match score es menor al 80% (0.8), requiere validación manual
             if max_score > 0.0 and max_score < 0.8:
-                item.estado = "PENDIENTE_VALIDACION"
-            elif abstract_encontrado or keywords_acumuladas or item.area_ocde or item.area_ods or item.abstract_enriquecido:
-                item.estado = "ENRIQUECIDO"
+                set_proposal_status(db, item, ProposalStatus.COINCIDENCIA_DUDOSA, "Match_dudoso")
+                job.status = "Completado"
+            elif abstract_encontrado or keywords_acumuladas or area_ocde_val or area_ods_val or updated_dict.get("abstract_enriquecido"):
+                set_proposal_status(db, item, ProposalStatus.EN_REVISION, "Enriquecido_para_revision")
+                job.status = "Completado"
             else:
-                item.estado = "EN_PROCESO"
+                job.status = "Completado"
 
-            item.mensaje_error = None
+            job.last_error = None
 
         except Exception as e:
-            item.estado = "ERROR"
-            item.mensaje_error = str(e)
-            print(f"Error general enriqueciendo item {item.id} ({item.dspace_uuid}): {e}")
+            job.status = "Fallido"
+            job.last_error = str(e)
+            print(f"Error general enriqueciendo propuesta {item.id} ({dspace_uuid}): {e}")
 
         item.updated_at = datetime.utcnow()
         db.commit()
         db.refresh(item)
 
-        return {
-            "id": item.id,
-            "dspace_uuid": item.dspace_uuid,
-            "doi": item.doi,
-            "titulo": item.titulo,
-            "estado": item.estado,
-            "fuente_enriquecimiento": item.fuente_enriquecimiento,
-            "tiene_abstract": bool(item.abstract_enriquecido),
-            "abstract_enriquecido": item.abstract_enriquecido,
-            "palabras_clave": item.palabras_clave,
-            "fuente_financiamiento": item.fuente_financiamiento,
-            "derechos_acceso": item.derechos_acceso,
-            "licencia": getattr(item, "licencia", None),
-            "area_ocde": item.area_ocde,
-            "area_ods": item.area_ods,
-            "metadatos_recuperados": item.metadatos_recuperados,
-            "mensaje_error": item.mensaje_error
-        }
+        res_dict = proposal_to_queue_dict(item)
+        res_dict["tiene_abstract"] = bool(res_dict.get("abstract_enriquecido"))
+        return res_dict
 
-    async def enrich_item_by_id(self, item_id: int, db: Session, classify_with_ai: bool = True) -> Optional[Dict[str, Any]]:
-        """
-        Enriquece un ítem individual buscando por su ID de tabla.
-        """
-        item = db.query(DSpaceEnrichmentQueue).filter(DSpaceEnrichmentQueue.id == item_id).first()
+    async def enrich_item_by_id(self, item_id: Any, db: Session, classify_with_ai: bool = True) -> Optional[Dict[str, Any]]:
+        item = find_proposal_by_identifier(db, item_id)
         if not item:
             return None
         return await self.enrich_item(item, db, classify_with_ai=classify_with_ai)
 
     async def enrich_item_by_uuid(self, dspace_uuid: str, db: Session, classify_with_ai: bool = True) -> Optional[Dict[str, Any]]:
-        """
-        Enriquece un ítem individual buscando por su UUID de DSpace.
-        """
-        item = db.query(DSpaceEnrichmentQueue).filter(DSpaceEnrichmentQueue.dspace_uuid == dspace_uuid).first()
+        item = find_proposal_by_identifier(db, dspace_uuid)
         if not item:
             return None
         return await self.enrich_item(item, db, classify_with_ai=classify_with_ai)
 
     async def enrich_batch(self, limit: int = 5, estado_filtro: str = "PENDIENTE", classify_with_ai: bool = True, db: Session = None) -> Dict[str, Any]:
-        """
-        Toma un lote de registros pendientes en la cola y los procesa secuencialmente
-        para respetar las políticas de tasa (rate limits) de las fuentes externas.
-        """
+        from services.proposal_adapter import UI_TO_V4_ESTADOS
+        target_states = UI_TO_V4_ESTADOS.get(str(estado_filtro).upper(), [ProposalStatus.DETECTADA])
         items = (
-            db.query(DSpaceEnrichmentQueue)
-            .filter(DSpaceEnrichmentQueue.estado == estado_filtro)
-            .order_by(DSpaceEnrichmentQueue.id.asc())
+            db.query(EnrichmentProposal)
+            .join(Status)
+            .filter(Status.name.in_(target_states))
+            .order_by(EnrichmentProposal.created_at.asc())
             .limit(limit)
             .all()
         )
@@ -320,83 +303,62 @@ class EnrichmentService:
         Si force_reclassify=True, ignora clasificaciones previas y vuelve a clasificarlas desde cero con el LLM.
         """
         
-        # 1. Extraer publicaciones que tengan título y resumen original válido
-        tiene_clasificacion = and_(
-            DSpaceEnrichmentQueue.area_ocde.isnot(None),
-            DSpaceEnrichmentQueue.area_ods.isnot(None)
-        )
-        order_criteria = (
-            [DSpaceEnrichmentQueue.id.asc()]
-            if force_reclassify
-            else [
-                case((tiene_clasificacion, 0), else_=1),
-                case((tiene_clasificacion, DSpaceEnrichmentQueue.updated_at), else_=None).desc().nullslast(),
-                DSpaceEnrichmentQueue.id.asc(),
-            ]
-        )
-
         candidatos = (
-            db.query(DSpaceEnrichmentQueue)
+            db.query(EnrichmentProposal)
+            .join(DSpaceItem)
+            .join(FieldProposal)
             .filter(
-                DSpaceEnrichmentQueue.titulo.isnot(None),
-                func.length(DSpaceEnrichmentQueue.titulo) > 5,
-                DSpaceEnrichmentQueue.resumen_original.isnot(None),
-                func.length(DSpaceEnrichmentQueue.resumen_original) > 20,
-                ~DSpaceEnrichmentQueue.resumen_original.in_(["No disponible", "Sin resumen", "[No abstract available]"])
+                DSpaceItem.title.isnot(None),
+                func.length(DSpaceItem.title) > 5,
+                FieldProposal.field_name == "dc.description.abstract",
+                FieldProposal.original_dspace_value.isnot(None),
+                func.length(FieldProposal.original_dspace_value) > 20,
+                ~FieldProposal.original_dspace_value.in_(["No disponible", "Sin resumen", "[No abstract available]"]),
             )
-            # Si forzamos reclasificación, ordenamos por ID; si no, priorizamos las clasificadas más recientes
-            .order_by(*order_criteria)
+            .order_by(EnrichmentProposal.updated_at.desc())
             .limit(sample_size)
             .all()
         )
 
         if not candidatos:
-            raise Exception("No se encontraron publicaciones con título y resumen original en la tabla dspace_enrichment_queue.")
+            raise Exception("No se encontraron publicaciones con título y resumen original en las propuestas v4.")
 
-        # 2. Clasificar los que aún no tengan clasificación OCDE u ODS (o todos si force_reclassify=True)
         clasificados_nuevos = 0
         ya_clasificados = 0
 
         for item in candidatos:
-            necesita_clasificar_ocde = force_reclassify or not item.area_ocde
-            necesita_clasificar_ods = force_reclassify or not item.area_ods
+            item_dict = proposal_to_queue_dict(item)
+            necesita_clasificar_ocde = force_reclassify or not item_dict.get("area_ocde")
+            necesita_clasificar_ods = force_reclassify or not item_dict.get("area_ods")
 
             if necesita_clasificar_ocde or necesita_clasificar_ods:
-                abstract_para_llm = item.abstract_enriquecido or item.resumen_original
-                keywords_str = ", ".join(item.palabras_clave) if isinstance(item.palabras_clave, list) else (str(item.palabras_clave) if item.palabras_clave else None)
-
-                item_uuid = uuid.uuid4()
-                if item.dspace_uuid:
-                    try:
-                        item_uuid = uuid.UUID(str(item.dspace_uuid))
-                    except (ValueError, TypeError):
-                        pass
+                abstract_para_llm = item_dict.get("abstract_enriquecido") or item_dict.get("resumen_original")
+                kw_val = item_dict.get("palabras_clave")
+                keywords_str = ", ".join(kw_val) if isinstance(kw_val, list) else (str(kw_val) if kw_val else None)
 
                 try:
                     res_ms2 = await self.ms2_client.classify(
-                        item_id=item_uuid,
-                        title=item.titulo,
+                        item_id=item.id,
+                        title=item_dict.get("titulo"),
                         abstract=abstract_para_llm,
                         keywords=keywords_str
                     )
                     if necesita_clasificar_ocde:
                         if res_ms2.get("ocde_categories"):
-                            item.area_ocde = res_ms2["ocde_categories"]
+                            upsert_field_proposal(db, item, "area_ocde", proposed_value=res_ms2["ocde_categories"], source="MS2_LLM")
                         elif res_ms2.get("area_ocde"):
-                            item.area_ocde = res_ms2["area_ocde"] if isinstance(res_ms2["area_ocde"], list) else [res_ms2["area_ocde"]]
+                            val = res_ms2["area_ocde"] if isinstance(res_ms2["area_ocde"], list) else [res_ms2["area_ocde"]]
+                            upsert_field_proposal(db, item, "area_ocde", proposed_value=val, source="MS2_LLM")
                     if necesita_clasificar_ods:
                         if res_ms2.get("ods_categories"):
-                            item.area_ods = res_ms2["ods_categories"]
+                            upsert_field_proposal(db, item, "area_ods", proposed_value=res_ms2["ods_categories"], source="MS2_LLM")
                         elif res_ms2.get("area_ods"):
-                            item.area_ods = res_ms2["area_ods"] if isinstance(res_ms2["area_ods"], list) else [res_ms2["area_ods"]]
+                            val = res_ms2["area_ods"] if isinstance(res_ms2["area_ods"], list) else [res_ms2["area_ods"]]
+                            upsert_field_proposal(db, item, "area_ods", proposed_value=val, source="MS2_LLM")
                 except Exception as e_ms2:
-                    print(f"Error clasificando en MS2 para {item.dspace_uuid or item.id}: {e_ms2}")
+                    print(f"Error clasificando en MS2 para {item_dict.get('dspace_uuid') or item.id}: {e_ms2}")
 
-                if item.area_ocde and item.area_ods:
-                    item.estado = "COMPLETO"
-                elif item.area_ocde or item.area_ods:
-                    item.estado = "CLASIFICADO_LLM"
-
+                set_proposal_status(db, item, ProposalStatus.EN_REVISION, "Clasificacion_muestra_VRIIC")
                 item.updated_at = datetime.utcnow()
                 db.commit()
                 db.refresh(item)
@@ -485,9 +447,10 @@ class EnrichmentService:
 
         # Llenar datos de cada publicación
         for idx, item in enumerate(candidatos, 1):
+            item_dict = proposal_to_queue_dict(item)
             # Parsear OCDE de manera defensiva (soporta lista de dicts, lista de strings, dict único o string)
             cods, noms, justs = [], [], []
-            raw_ocde = item.area_ocde
+            raw_ocde = item_dict.get("area_ocde")
             if isinstance(raw_ocde, str):
                 try:
                     import json
@@ -530,7 +493,7 @@ class EnrichmentService:
 
             # Parsear ODS de manera defensiva (soporta lista de dicts, lista de strings, dict único o string)
             nums, noms_ods, justs_ods = [], [], []
-            raw_ods = item.area_ods
+            raw_ods = item_dict.get("area_ods")
             if isinstance(raw_ods, str):
                 try:
                     import json
@@ -579,10 +542,10 @@ class EnrichmentService:
 
             row_data = [
                 idx,
-                item.dspace_uuid,
-                item.doi or "No registrado",
-                item.titulo or "",
-                item.resumen_original or "",
+                item_dict.get("dspace_uuid") or "",
+                item_dict.get("doi") or "No registrado",
+                item_dict.get("titulo") or "",
+                item_dict.get("resumen_original") or "",
                 cod_ocde_str,
                 nom_ocde_str,
                 just_ocde_str,
@@ -675,15 +638,19 @@ class EnrichmentService:
         - Si se especifica item_id o dspace_uuid: resetea ese ítem en particular.
         - Si reset_all=True: resetea todos los registros que tengan áreas OCDE u ODS asignadas.
         """
-        query = db.query(DSpaceEnrichmentQueue)
+        query = db.query(EnrichmentProposal)
         if item_id:
-            query = query.filter(DSpaceEnrichmentQueue.id == item_id)
+            prop = find_proposal_by_identifier(db, item_id)
+            items = [prop] if prop else []
         elif dspace_uuid:
-            query = query.filter(DSpaceEnrichmentQueue.dspace_uuid == dspace_uuid)
+            prop = find_proposal_by_identifier(db, dspace_uuid)
+            items = [prop] if prop else []
         elif reset_all:
-            query = query.filter(
-                (DSpaceEnrichmentQueue.area_ocde.isnot(None)) | 
-                (DSpaceEnrichmentQueue.area_ods.isnot(None))
+            items = (
+                query.join(FieldProposal)
+                .filter(FieldProposal.field_name.in_(["area_ocde", "area_ods"]))
+                .distinct()
+                .all()
             )
         else:
             return {
@@ -691,7 +658,6 @@ class EnrichmentService:
                 "mensaje": "Debe especificar 'item_id', 'dspace_uuid' o indicar 'reset_all=True' para reiniciar las clasificaciones."
             }
 
-        items = query.all()
         if not items:
             return {
                 "status": "info",
@@ -700,12 +666,16 @@ class EnrichmentService:
             }
 
         for item in items:
-            item.area_ocde = None
-            item.area_ods = None
-            if item.abstract_enriquecido:
-                item.estado = "ENRIQUECIDO_FUENTES"
+            db.query(FieldProposal).filter(
+                FieldProposal.id_proposal == item.id,
+                FieldProposal.field_name.in_(["area_ocde", "area_ods"])
+            ).delete(synchronize_session=False)
+            db.query(ItemCategory).filter(ItemCategory.id_proposal == item.id).delete(synchronize_session=False)
+            has_abs = get_field_proposal(item, "dc.description.abstract")
+            if has_abs and (has_abs.final_value or has_abs.proposed_value):
+                set_proposal_status(db, item, ProposalStatus.EN_REVISION, "Reset_clasificacion")
             else:
-                item.estado = "PENDIENTE"
+                set_proposal_status(db, item, ProposalStatus.DETECTADA, "Reset_clasificacion")
             item.updated_at = datetime.utcnow()
 
         db.commit()

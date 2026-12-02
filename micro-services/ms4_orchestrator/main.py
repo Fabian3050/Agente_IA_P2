@@ -15,9 +15,9 @@ from fastapi import FastAPI, Depends, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
-from common.database import get_db, Base, engine, SessionLocal
+from common.database import get_db, Base, engine, SessionLocal, init_schemas
 from common.messaging import start_background_consumer
-from models import DetectItemRequest, CurateDecisionRequest, ItemEnrichment, Status
+from models import DetectItemRequest, CurateDecisionRequest, EnrichmentProposal, Status
 from services.orchestrator_service import MS4Orchestrator
 from services.seed_service import run_full_seeding
 from api.proposals_v3_router import router as proposals_v3_router
@@ -62,21 +62,8 @@ def process_rabbitmq_response(payload: dict):
 
 @app.on_event("startup")
 def startup():
+    init_schemas(engine)
     Base.metadata.create_all(bind=engine)
-    try:
-        from sqlalchemy import inspect, text
-        inspector = inspect(engine)
-        if "dspace_enrichment_queue" in inspector.get_table_names():
-            cols = [c["name"] for c in inspector.get_columns("dspace_enrichment_queue")]
-            with engine.connect() as conn:
-                if "licencia" not in cols:
-                    conn.execute(text("ALTER TABLE dspace_enrichment_queue ADD COLUMN licencia VARCHAR;"))
-                    conn.commit()
-                if "metadatos_recuperados" not in cols:
-                    conn.execute(text("ALTER TABLE dspace_enrichment_queue ADD COLUMN metadatos_recuperados JSON;"))
-                    conn.commit()
-    except Exception as e_col:
-        logger.info(f"[MS4] Chequeo de columnas en dspace_enrichment_queue: {e_col}")
 
     try:
         db = SessionLocal()
@@ -136,7 +123,7 @@ async def execute_pipeline(item_id: uuid.UUID, db: Session = Depends(get_db)):
     """
     Orquesta las llamadas a MS1 (Recuperación) y MS2 (Clasificación).
     """
-    item = db.query(ItemEnrichment).filter(ItemEnrichment.id == item_id).first()
+    item = db.query(EnrichmentProposal).filter(EnrichmentProposal.id == item_id).first()
     if not item:
         raise HTTPException(status_code=404, detail="Ítem no encontrado")
 
@@ -153,7 +140,7 @@ async def curate_publication(
     """
     Bloque 4: Decisión de curaduría humana con revalidación de concurrencia y registro en MS3.
     """
-    item = db.query(ItemEnrichment).filter(ItemEnrichment.id == item_id).first()
+    item = db.query(EnrichmentProposal).filter(EnrichmentProposal.id == item_id).first()
     if not item:
         raise HTTPException(status_code=404, detail="Ítem no encontrado")
 

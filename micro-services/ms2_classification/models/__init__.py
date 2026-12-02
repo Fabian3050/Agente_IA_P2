@@ -1,55 +1,54 @@
+import os
+import sys
 import uuid
 from datetime import datetime
-from typing import Optional, List, Dict, Any
-from sqlalchemy import Column, Integer, String, Float, Boolean, JSON, Text, DateTime, Uuid
+from typing import Optional, List
 from pydantic import BaseModel, Field
+from sqlalchemy import (
+    Column, Integer, String, Text, Float, Boolean, JSON,
+    DateTime, CheckConstraint, UniqueConstraint, Uuid
+)
 
 try:
     from common.database import Base
 except ImportError:
-    from services.common.database import Base
+    _micro_services_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    if _micro_services_dir not in sys.path:
+        sys.path.insert(0, _micro_services_dir)
+    from common.database import Base
 
-try:
-    from models.classification_model import (
-        OCDEClassificationItem, OCDEClassificationResult, OCDEClassificationResponse,
-        ODSClassificationItem, ODSClassificationResult, ODSClassificationResponse
-    )
-    from models.ollama_model import OllamaGenerateRequest, OllamaGenerateResponse
-except (ImportError, AttributeError):
-    from services.ms2_classification.models.classification_model import (
-        OCDEClassificationItem, OCDEClassificationResult, OCDEClassificationResponse,
-        ODSClassificationItem, ODSClassificationResult, ODSClassificationResponse
-    )
-    from services.ms2_classification.models.ollama_model import OllamaGenerateRequest, OllamaGenerateResponse
-
-
-# =============================================================================
-# MODELOS SQLALCHEMY PROPIETARIOS DE MS2
-# =============================================================================
 
 class Category(Base):
     __tablename__ = "category"
-    __table_args__ = {'extend_existing': True}
+    __table_args__ = (
+        UniqueConstraint("scheme", "code", name="uq_category_scheme_code"),
+        CheckConstraint("scheme IN ('OCDE', 'ODS')", name="ck_category_scheme"),
+        {"schema": "ms2_classification", "extend_existing": True},
+    )
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    code = Column(String(50), nullable=False, index=True)        # ej. 1.1, ODS 7
+    id = Column(Uuid, primary_key=True, default=uuid.uuid4)
+    code = Column(String(50), nullable=False, index=True)
     name = Column(String(255), nullable=False)
-    scheme = Column(String(20), nullable=False, index=True)      # 'OCDE' / 'ODS'
-    version = Column(String(20), nullable=False)                 # '2007' / '2015'
+    scheme = Column(String(20), nullable=False, index=True)
+    version = Column(String(20), nullable=False)
     description = Column(Text, nullable=True)
 
 
 class LLMClassificationLog(Base):
     __tablename__ = "llm_classification_log"
-    __table_args__ = {'extend_existing': True}
+    __table_args__ = (
+        CheckConstraint("classification_type IN ('OCDE', 'ODS')", name="ck_llm_classification_type"),
+        {"schema": "ms2_classification", "extend_existing": True},
+    )
 
     id = Column(Uuid, primary_key=True, default=uuid.uuid4)
-    id_item_enrichment = Column(Uuid, nullable=False, index=True)
-    classification_type = Column(String(20), nullable=False, index=True) # 'OCDE' / 'ODS'
+    # Referencia lógica a ms4_orchestrator.enrichment_proposal.id (FK física en schema_v4.sql)
+    id_proposal = Column(Uuid, nullable=False, index=True)
+    classification_type = Column(String(20), nullable=False, index=True)
     model_version = Column(String(100), nullable=False)
     prompt_template_version = Column(String(50), nullable=False)
     prompt = Column(Text, nullable=False)
-    temperature = Column(Float, default=0.0, nullable=False)
+    temperature = Column(Float, default=0.3, nullable=False)
     seed = Column(Integer, nullable=True)
     repetition_number = Column(Integer, default=1, nullable=False)
     result_json = Column(JSON, nullable=True)
@@ -64,7 +63,7 @@ class LLMClassificationLog(Base):
 # =============================================================================
 
 class ClassificationRequest(BaseModel):
-    item_id: uuid.UUID = Field(description="UUID del ItemEnrichment en MS4")
+    item_id: uuid.UUID = Field(description="UUID de la propuesta o item en MS4")
     title: Optional[str] = Field(default=None)
     abstract: Optional[str] = Field(default=None)
     keywords: Optional[str] = Field(default=None)
@@ -99,4 +98,3 @@ class ClassificationResultResponse(BaseModel):
     execution_time_total_ms: int
     area_ocde: Optional[List[str]] = None
     area_ods: Optional[List[str]] = None
-

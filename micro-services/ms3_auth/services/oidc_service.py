@@ -10,12 +10,8 @@ from typing import Dict, Any, Optional, Tuple
 import httpx
 from sqlalchemy.orm import Session
 
-try:
-    from services.ms3_auth.config import auth_config
-    from services.ms3_auth.models import User, Role
-except ImportError:
-    from config import auth_config
-    from models import User, Role
+from config import auth_config
+from models import User, Role
 
 logger = logging.getLogger(__name__)
 

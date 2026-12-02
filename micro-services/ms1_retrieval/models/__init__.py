@@ -1,3 +1,5 @@
+import os
+import sys
 import uuid
 from datetime import datetime
 from typing import Optional, List, Dict, Any
@@ -8,12 +10,18 @@ from pydantic import BaseModel, Field
 try:
     from common.database import Base
 except ImportError:
-    from services.common.database import Base
+    _micro_services_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    if _micro_services_dir not in sys.path:
+        sys.path.insert(0, _micro_services_dir)
+    from common.database import Base
 
 try:
     from models.metadata_model import MetadataResponse
 except ImportError:
-    from services.ms1_retrieval.models.metadata_model import MetadataResponse
+    _ms1_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    if _ms1_dir not in sys.path:
+        sys.path.insert(0, _ms1_dir)
+    from models.metadata_model import MetadataResponse
 
 
 # =============================================================================
@@ -22,7 +30,7 @@ except ImportError:
 
 class ExternalAPISource(Base):
     __tablename__ = "external_api_source"
-    __table_args__ = {'extend_existing': True}
+    __table_args__ = {"schema": "ms1_retrieval", "extend_existing": True}
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     name = Column(String(100), unique=True, nullable=False)
@@ -34,11 +42,11 @@ class ExternalAPISource(Base):
 
 class CandidateMatch(Base):
     __tablename__ = "candidate_match"
-    __table_args__ = {'extend_existing': True}
+    __table_args__ = {"schema": "ms1_retrieval", "extend_existing": True}
 
     id = Column(Uuid, primary_key=True, default=uuid.uuid4)
     id_item_enrichment = Column(Uuid, nullable=False)
-    id_external_source = Column(Integer, ForeignKey("external_api_source.id"), nullable=False)
+    id_external_source = Column(Integer, ForeignKey("ms1_retrieval.external_api_source.id"), nullable=False)
     candidate_doi = Column(String(150), nullable=True)
     match_score = Column(Float, nullable=True)
     query_result = Column(String(50), nullable=False)

@@ -4,17 +4,9 @@ from fastapi import Depends, HTTPException, Security, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 
-try:
-    from common.database import get_db
-except ImportError:
-    from services.common.database import get_db
-
-try:
-    from services.ms3_auth.models import User, Role
-    from services.ms3_auth.services.oidc_service import oidc_service
-except ImportError:
-    from models import User, Role
-    from services.oidc_service import oidc_service
+from common.database import get_db
+from models import User, Role
+from services.oidc_service import oidc_service
 
 http_bearer_scheme = HTTPBearer(auto_error=False)
 

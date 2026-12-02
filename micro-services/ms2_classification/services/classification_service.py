@@ -8,24 +8,14 @@ from typing import Dict, Any, List, Optional, Tuple
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-try:
-    from models import LLMClassificationLog, Category, OCDEItemDTO, ODSItemDTO, ClassificationResultResponse
-    from services.ollama_client import generate_text, OllamaRequest
-    from services.ocde_service import (
-        get_ocde_subareas_formatted,
-        get_ocde_disciplines_formatted,
-        get_ocde_discipline_by_code
-    )
-    from services.ods_service import get_ods_areas_formatted
-except ImportError:
-    from services.ms2_classification.models import LLMClassificationLog, Category, OCDEItemDTO, ODSItemDTO, ClassificationResultResponse
-    from services.ms2_classification.services.ollama_client import generate_text, OllamaRequest
-    from services.ms2_classification.services.ocde_service import (
-        get_ocde_subareas_formatted,
-        get_ocde_disciplines_formatted,
-        get_ocde_discipline_by_code
-    )
-    from services.ms2_classification.services.ods_service import get_ods_areas_formatted
+from models import LLMClassificationLog, Category, OCDEItemDTO, ODSItemDTO, ClassificationResultResponse
+from services.ollama_client import generate_text, OllamaRequest
+from services.ocde_service import (
+    get_ocde_subareas_formatted,
+    get_ocde_disciplines_formatted,
+    get_ocde_discipline_by_code
+)
+from services.ods_service import get_ods_areas_formatted
 
 MODEL_VERSION = os.getenv("OLLAMA_MODEL", "llama3.2")
 PROMPT_VERSION = "v3.0-hierarchical"
@@ -465,7 +455,7 @@ REGLAS:
         if not db or not item_id:
             return
         log = LLMClassificationLog(
-            id_item_enrichment=item_id,
+            id_proposal=item_id,
             classification_type=cls_type,
             model_version=MODEL_VERSION,
             prompt_template_version=PROMPT_VERSION,

@@ -2,10 +2,7 @@ import httpx
 import os
 import urllib.parse
 from typing import List, Optional
-try:
-    from models.metadata_model import MetadataResponse
-except (ImportError, AttributeError):
-    from services.ms1_retrieval.models.metadata_model import MetadataResponse
+from models.metadata_model import MetadataResponse
 
 SEMANTIC_SCHOLAR_FIELDS = "title,authors,year,externalIds,url,abstract,s2FieldsOfStudy,openAccessPdf"
 

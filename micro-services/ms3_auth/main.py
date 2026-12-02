@@ -12,7 +12,7 @@ if os.path.exists(COMMON_DIR) and COMMON_DIR not in sys.path:
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
-from common.database import Base, engine, SessionLocal
+from common.database import Base, engine, SessionLocal, init_schemas
 from api.audit_router import router as audit_router
 from api.auth_router import router as auth_router
 from services.seed_service import seed_roles, seed_initial_users
@@ -38,23 +38,20 @@ app.include_router(auth_router)
 
 @app.on_event("startup")
 def startup():
+    init_schemas(engine)
     Base.metadata.create_all(bind=engine)
 
-    # Migración idempotente para asegurar columnas OIDC en tabla 'user' y flexibilidad en 'audit_log'
+    # Migración idempotente para asegurar columnas OIDC en tabla 'ms3_auth.user'
     try:
         with engine.connect() as conn:
-            conn.execute(text('ALTER TABLE "user" ADD COLUMN IF NOT EXISTS sub VARCHAR(255);'))
-            conn.execute(text('ALTER TABLE "user" ADD COLUMN IF NOT EXISTS last_login TIMESTAMP;'))
-            conn.execute(text('ALTER TABLE "user" ADD COLUMN IF NOT EXISTS approval_status VARCHAR(30) DEFAULT \'APPROVED\' NOT NULL;'))
-            conn.execute(text('ALTER TABLE "user" ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;'))
-            conn.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS ix_user_sub ON "user" (sub);'))
-            # Migración defensiva para audit_log: permitir NULL en id_item_enrichment y DROP FK constraint si existiera
-            conn.execute(text('ALTER TABLE "audit_log" ALTER COLUMN id_item_enrichment DROP NOT NULL;'))
-            conn.execute(text('ALTER TABLE "audit_log" DROP CONSTRAINT IF EXISTS audit_log_id_item_enrichment_fkey;'))
-            conn.execute(text('ALTER TABLE "audit_log" ALTER COLUMN id_item_enrichment TYPE VARCHAR(100) USING id_item_enrichment::varchar;'))
+            conn.execute(text('ALTER TABLE ms3_auth."user" ADD COLUMN IF NOT EXISTS sub VARCHAR(255);'))
+            conn.execute(text('ALTER TABLE ms3_auth."user" ADD COLUMN IF NOT EXISTS last_login TIMESTAMP;'))
+            conn.execute(text('ALTER TABLE ms3_auth."user" ADD COLUMN IF NOT EXISTS approval_status VARCHAR(30) DEFAULT \'APPROVED\' NOT NULL;'))
+            conn.execute(text('ALTER TABLE ms3_auth."user" ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;'))
+            conn.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS ix_user_sub ON ms3_auth."user" (sub);'))
             conn.commit()
     except Exception as e:
-        print(f"[MS3] Esquema 'user' / 'audit_log' actualizado / advertencia: {e}")
+        print(f"[MS3] Esquema 'ms3_auth.user' actualizado / advertencia: {e}")
 
     try:
         db = SessionLocal()
