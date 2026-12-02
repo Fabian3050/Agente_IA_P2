@@ -50,6 +50,35 @@ def health():
     return {"service": "ms2_classification", "status": "healthy", "port": 8002}
 
 
+@app.get("/model-info")
+async def get_model_info():
+    """Retorna el modelo LLM real configurado en MS2 y los modelos detectados en Ollama."""
+    import httpx
+    try:
+        from services.classification_service import MODEL_VERSION
+    except ImportError:
+        from services.ms2_classification.services.classification_service import MODEL_VERSION
+
+    ollama_base = os.getenv("OLLAMA_BASE_URL", "http://ollama:11434").rstrip("/")
+    installed_models = []
+    for base in [ollama_base, "http://ollama:11434", "http://host.docker.internal:11434", "http://localhost:11434"]:
+        try:
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                r = await client.get(f"{base.rstrip('/')}/api/tags")
+                if r.status_code == 200:
+                    data = r.json()
+                    installed_models = [m.get("name") for m in data.get("models", []) if m.get("name")]
+                    break
+        except Exception:
+            continue
+
+    return {
+        "active_model": MODEL_VERSION,
+        "provider": "Ollama",
+        "installed_models": installed_models
+    }
+
+
 @app.get("/categories")
 def list_categories(
     scheme: str = Query("OCDE", description="'OCDE' o 'ODS'"),

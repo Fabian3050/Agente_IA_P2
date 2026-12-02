@@ -36,6 +36,15 @@ export const systemService = {
     }
 
     return results
+  },
+
+  async getLlmModelInfo(): Promise<{ active_model: string; provider: string; installed_models: string[] }> {
+    try {
+      const res = await axios.get(`${MS_ENDPOINTS.MS2_CLASSIFICATION}/model-info`, { timeout: 3000 })
+      return res.data
+    } catch {
+      return { active_model: 'llama3.2', provider: 'Ollama', installed_models: [] }
+    }
   }
 }
 

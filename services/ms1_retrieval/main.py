@@ -173,6 +173,36 @@ def list_sources(db: Session = Depends(get_db)):
     return results
 
 
+@app.patch("/sources/{source_id}/status")
+def update_source_status(
+    source_id: str,
+    payload: dict,
+    db: Session = Depends(get_db)
+):
+    """Habilita o deshabilita una fuente académica externa por ID o nombre."""
+    if "is_active" not in payload:
+        raise HTTPException(status_code=400, detail="El campo 'is_active' es requerido.")
+
+    src = None
+    if str(source_id).isdigit():
+        src = db.query(ExternalAPISource).filter(ExternalAPISource.id == int(source_id)).first()
+    if not src:
+        src = db.query(ExternalAPISource).filter(func.lower(ExternalAPISource.name) == str(source_id).strip().lower()).first()
+    if not src:
+        raise HTTPException(status_code=404, detail=f"Fuente '{source_id}' no encontrada.")
+
+    src.is_active = bool(payload["is_active"])
+    db.commit()
+    db.refresh(src)
+
+    return {
+        "id": src.id,
+        "name": src.name,
+        "is_active": src.is_active,
+        "status": "Conectado" if src.is_active else "Inactivo"
+    }
+
+
 @app.get("/sources/{source_name}/ping")
 async def ping_source(source_name: str, db: Session = Depends(get_db)):
     """Verifica en tiempo real la conectividad y latencia hacia la API científica externa."""

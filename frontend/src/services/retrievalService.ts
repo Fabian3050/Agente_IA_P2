@@ -9,6 +9,7 @@ export const retrievalService = {
         id: s.id,
         name: s.name || s.api_name || 'API',
         status: s.status || 'Conectado',
+        isActive: s.is_active !== undefined ? Boolean(s.is_active) : true,
         latency: s.latency ? `${s.latency}` : '120ms',
         queries: s.queries_total ?? s.queries ?? 0,
         recovered: s.success_total ?? s.recovered ?? 0,
@@ -20,6 +21,18 @@ export const retrievalService = {
     } catch {
       return []
     }
+  },
+
+  async updateSourceStatus(sourceIdOrName: number | string, isActive: boolean): Promise<{
+    id: number
+    name: string
+    is_active: boolean
+    status: string
+  }> {
+    const res = await ms1Client.patch(`/sources/${encodeURIComponent(String(sourceIdOrName))}/status`, {
+      is_active: isActive
+    })
+    return res.data
   },
 
   async pingSource(sourceName: string): Promise<{

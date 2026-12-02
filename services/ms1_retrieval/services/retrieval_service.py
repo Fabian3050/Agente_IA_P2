@@ -31,14 +31,17 @@ class MS1RetrievalWorker:
     def __init__(self):
         self.openalex_client = OpenAlexClient()
 
-    def _get_external_source_id(self, db: Session, source_name: str) -> int:
+    def _get_external_source(self, db: Session, source_name: str) -> ExternalAPISource:
         src = db.query(ExternalAPISource).filter(ExternalAPISource.name == source_name).first()
         if not src:
             src = ExternalAPISource(name=source_name, base_url="", is_active=True)
             db.add(src)
             db.commit()
             db.refresh(src)
-        return src.id
+        return src
+
+    def _get_external_source_id(self, db: Session, source_name: str) -> int:
+        return self._get_external_source(db, source_name).id
 
     async def execute_retrieval(
         self,
@@ -83,11 +86,18 @@ class MS1RetrievalWorker:
         sources = ["Crossref", "OpenAlex", "Unpaywall", "Semantic Scholar", "Europe PMC"]
 
         for source_name in sources:
-            source_id = self._get_external_source_id(db, source_name)
+            src_obj = self._get_external_source(db, source_name)
+            source_id = src_obj.id
             meta = None
             query_result = "sin_datos"
             score = 0.0
             candidate_doi = doi_clean
+
+            if getattr(src_obj, "is_active", True) is False:
+                results_by_source[source_name] = None
+                query_statuses[source_name] = "deshabilitada"
+                match_scores[source_name] = 0.0
+                continue
 
             if source_name.lower() in excluded_sources_set:
                 results_by_source[source_name] = None

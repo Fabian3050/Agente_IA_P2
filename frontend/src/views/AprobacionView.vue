@@ -312,21 +312,21 @@
       v-if="comparingRow"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4"
     >
-      <div class="bg-white rounded-2xl shadow-2xl border border-gray-100 w-full max-w-2xl overflow-hidden flex flex-col max-h-[85vh]">
-        <div class="px-6 py-4 border-b border-gray-100 bg-slate-50 flex items-center justify-between">
+      <div class="bg-white rounded-2xl shadow-2xl border border-gray-100 w-full max-w-[95vw] sm:max-w-3xl lg:max-w-4xl overflow-hidden flex flex-col max-h-[90vh]">
+        <div class="px-6 py-4 border-b border-gray-100 bg-slate-50 flex items-center justify-between shrink-0">
           <div class="flex items-center gap-2">
             <Bot :size="18" class="text-purple-600" />
-            <h3 class="text-sm font-bold text-slate-800">Comparación de Metadatos — Registro {{ comparingRow.registro }}</h3>
+            <h3 class="text-sm font-bold text-slate-800">Comparación y Metadatos Propuestos — Registro {{ comparingRow.registro }}</h3>
           </div>
           <button @click="comparingRow = null" class="p-1 rounded-lg text-slate-400 hover:text-slate-600 cursor-pointer">
             <X :size="18" />
           </button>
         </div>
 
-        <div class="p-6 space-y-4 overflow-y-auto flex-1">
+        <div class="p-5 sm:p-6 space-y-5 overflow-y-auto flex-1 min-h-0">
           <div>
-            <h4 class="text-xs font-bold text-slate-900 leading-snug">{{ comparingRow.title || 'Publicación Científica' }}</h4>
-            <div class="flex items-center gap-2 mt-1.5 text-[11px] font-mono text-slate-500">
+            <h4 class="text-xs sm:text-sm font-bold text-slate-900 leading-snug">{{ comparingRow.title || 'Publicación Científica' }}</h4>
+            <div class="flex items-center flex-wrap gap-2 mt-1.5 text-[11px] font-mono text-slate-500">
               <span v-if="comparingRow.doi" class="inline-flex items-center">
                 <a
                   :href="formatDoiUrl(comparingRow.doi)"
@@ -341,41 +341,116 @@
               </span>
               <span v-else class="text-slate-400">Sin DOI</span>
               <span v-if="comparingRow.uuid" class="text-slate-400">· UUID: {{ comparingRow.uuid }}</span>
+              <span class="px-2 py-0.5 rounded bg-teal-50 text-teal-700 border border-teal-200 font-sans font-semibold text-[10px]">
+                Fuente: {{ comparingRow.fuente }}
+              </span>
             </div>
           </div>
 
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div class="p-4 rounded-xl border border-gray-200 bg-gray-50/70">
-              <span class="text-xs font-semibold text-gray-500 uppercase block mb-1">Valor Original en DSpace-CRIS</span>
-              <p class="text-xs text-slate-600 bg-white p-3 rounded-lg border border-gray-200 leading-relaxed font-sans">
-                {{ comparingRow.resumenOriginal || '[Sin resumen original en DSpace-CRIS]' }}
-              </p>
+          <!-- 1. Comparación Directa de Resumen (Original DSpace vs Propuesta Recuperada) -->
+          <div class="space-y-2">
+            <h5 class="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+              1. Comparación de Resumen (Original vs. Propuesto)
+            </h5>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div class="p-4 rounded-xl border border-gray-200 bg-gray-50/70 flex flex-col">
+                <span class="text-[11px] font-bold text-gray-600 uppercase block mb-2">Resumen Original en DSpace-CRIS</span>
+                <div class="text-xs text-slate-600 bg-white p-3 rounded-lg border border-gray-200 leading-relaxed font-sans max-h-48 overflow-y-auto flex-1">
+                  {{ comparingRow.resumenOriginal || '[Sin resumen original en DSpace-CRIS]' }}
+                </div>
+              </div>
+              <div class="p-4 rounded-xl border border-teal-200 bg-teal-50/50 flex flex-col">
+                <span class="text-[11px] font-bold text-teal-800 uppercase block mb-2">Resumen Propuesto / Recuperado</span>
+                <div class="text-xs text-slate-800 bg-white p-3 rounded-lg border border-teal-200 leading-relaxed font-sans max-h-48 overflow-y-auto flex-1">
+                  <span v-if="comparingRow.abstractEnriquecido">{{ comparingRow.abstractEnriquecido }}</span>
+                  <span v-else class="text-slate-400 italic">No se recuperó un resumen adicional.</span>
+                </div>
+              </div>
             </div>
-            <div class="p-4 rounded-xl border border-teal-200 bg-teal-50/50">
-              <span class="text-xs font-semibold text-teal-800 uppercase block mb-1">Propuesta IA (Fuente: {{ comparingRow.fuente }})</span>
-              <div class="bg-white p-3 rounded-lg border border-teal-200 shadow-2xs space-y-2 text-xs">
-                <div>
-                  <span class="text-[10px] uppercase font-bold text-teal-700 block">Resumen Enriquecido:</span>
-                  <p class="text-slate-800 leading-relaxed max-h-36 overflow-y-auto text-[11px]">{{ comparingRow.abstractEnriquecido || comparingRow.valor }}</p>
+          </div>
+
+          <!-- 2. Metadatos Adicionales Recuperados (Separados por campo) -->
+          <div class="space-y-3 pt-1">
+            <h5 class="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+              2. Metadatos Adicionales Recuperados
+            </h5>
+
+            <!-- Palabras clave -->
+            <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200/70 space-y-2">
+              <span class="text-[11px] font-bold text-slate-600 uppercase block">Palabras Clave (dc.subject)</span>
+              <div v-if="toArray(comparingRow.palabrasClave).length > 0" class="flex flex-wrap gap-1.5">
+                <span
+                  v-for="(kw, kIdx) in toArray(comparingRow.palabrasClave)"
+                  :key="kIdx"
+                  class="px-2.5 py-1 bg-white text-teal-800 border border-teal-200 rounded-md text-xs font-medium shadow-2xs"
+                >
+                  {{ kw }}
+                </span>
+              </div>
+              <p v-else class="text-xs text-slate-400 italic">Sin palabras clave recuperadas.</p>
+            </div>
+
+            <!-- Clasificación OCDE y ODS -->
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div class="p-3.5 rounded-xl bg-purple-50/40 border border-purple-200/60 space-y-2">
+                <span class="text-[11px] font-bold text-purple-900 uppercase block">Clasificación OCDE (IA)</span>
+                <div v-if="toArray(comparingRow.areaOcde).length > 0" class="flex flex-wrap gap-1.5">
+                  <span
+                    v-for="(ocde, oIdx) in toArray(comparingRow.areaOcde)"
+                    :key="oIdx"
+                    class="px-2.5 py-1 bg-white text-purple-800 border border-purple-200 rounded-md text-xs font-medium"
+                  >
+                    {{ ocde }}
+                  </span>
                 </div>
-                <div v-if="comparingRow.palabrasClave && comparingRow.palabrasClave.length" class="pt-2 border-t border-teal-50">
-                  <span class="text-[10px] uppercase font-bold text-teal-700 block mb-1">Palabras clave:</span>
-                  <div class="flex flex-wrap gap-1">
-                    <span v-for="kw in (Array.isArray(comparingRow.palabrasClave) ? comparingRow.palabrasClave : [comparingRow.palabrasClave])" :key="kw" class="text-[10px] bg-teal-50 text-teal-800 px-1.5 py-0.5 rounded border border-teal-100 font-medium">
-                      {{ kw }}
-                    </span>
-                  </div>
+                <p v-else class="text-xs text-slate-400 italic">Sin clasificación OCDE asignada.</p>
+              </div>
+
+              <div class="p-3.5 rounded-xl bg-emerald-50/40 border border-emerald-200/60 space-y-2">
+                <span class="text-[11px] font-bold text-emerald-900 uppercase block">Objetivos ODS (IA)</span>
+                <div v-if="toArray(comparingRow.areaOds).length > 0" class="flex flex-wrap gap-1.5">
+                  <span
+                    v-for="(ods, sIdx) in toArray(comparingRow.areaOds)"
+                    :key="sIdx"
+                    class="px-2.5 py-1 bg-white text-emerald-800 border border-emerald-200 rounded-md text-xs font-medium"
+                  >
+                    {{ ods }}
+                  </span>
                 </div>
-                <div v-if="comparingRow.areaOcde || comparingRow.areaOds" class="grid grid-cols-2 gap-2 pt-2 border-t border-teal-50 text-[11px]">
-                  <div v-if="comparingRow.areaOcde">
-                    <span class="text-[10px] uppercase font-bold text-teal-700 block">Área OCDE:</span>
-                    <span class="text-slate-700 font-semibold">{{ typeof comparingRow.areaOcde === 'object' ? JSON.stringify(comparingRow.areaOcde) : comparingRow.areaOcde }}</span>
-                  </div>
-                  <div v-if="comparingRow.areaOds">
-                    <span class="text-[10px] uppercase font-bold text-teal-700 block">Objetivo ODS:</span>
-                    <span class="text-slate-700 font-semibold">{{ typeof comparingRow.areaOds === 'object' ? JSON.stringify(comparingRow.areaOds) : comparingRow.areaOds }}</span>
-                  </div>
+                <p v-else class="text-xs text-slate-400 italic">Sin clasificación ODS asignada.</p>
+              </div>
+            </div>
+
+            <!-- Derechos de Acceso, Licencia y Financiamiento -->
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div class="p-3 rounded-xl bg-slate-50 border border-slate-200/70">
+                <span class="text-[10px] font-bold text-slate-500 uppercase block mb-1">Derechos de Acceso (OA)</span>
+                <span v-if="comparingRow.derechosAcceso" class="text-xs font-semibold text-slate-800 bg-white px-2 py-0.5 rounded border border-slate-200 inline-block">
+                  {{ comparingRow.derechosAcceso }}
+                </span>
+                <span v-else class="text-xs text-slate-400 italic">No especificado</span>
+              </div>
+
+              <div class="p-3 rounded-xl bg-slate-50 border border-slate-200/70">
+                <span class="text-[10px] font-bold text-slate-500 uppercase block mb-1">Licencia de Uso</span>
+                <span v-if="comparingRow.licencia" class="text-xs font-mono font-medium text-indigo-700 break-all">
+                  {{ comparingRow.licencia }}
+                </span>
+                <span v-else class="text-xs text-slate-400 italic">No especificada</span>
+              </div>
+
+              <div class="p-3 rounded-xl bg-slate-50 border border-slate-200/70">
+                <span class="text-[10px] font-bold text-slate-500 uppercase block mb-1">Financiamiento</span>
+                <div v-if="toArray(comparingRow.financiamiento).length > 0" class="space-y-1">
+                  <span
+                    v-for="(f, fIdx) in toArray(comparingRow.financiamiento)"
+                    :key="fIdx"
+                    class="text-xs font-medium text-slate-700 block break-words"
+                  >
+                    {{ f }}
+                  </span>
                 </div>
+                <span v-else class="text-xs text-slate-400 italic">No especificado</span>
               </div>
             </div>
           </div>
@@ -512,12 +587,186 @@
         </div>
       </div>
     </div>
+    <!-- Modal de Edición de Metadatos Recuperados -->
+    <div
+      v-if="editingRow"
+      @click.self="editingRow = null"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 backdrop-blur-xs p-3 sm:p-6"
+    >
+      <div class="bg-white rounded-2xl shadow-2xl border border-gray-100 w-full max-w-[95vw] sm:max-w-2xl lg:max-w-3xl max-h-[90vh] flex flex-col overflow-hidden">
+        <!-- Header -->
+        <div class="px-6 py-4 border-b border-gray-100 bg-slate-50/80 flex items-center justify-between shrink-0 gap-3">
+          <div class="flex items-center gap-3 min-w-0">
+            <div class="w-9 h-9 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+              <Edit3 :size="18" />
+            </div>
+            <div class="min-w-0">
+              <h3 class="text-sm font-bold text-slate-800">Editar Metadatos Recuperados</h3>
+              <p class="text-[11px] text-slate-500 truncate">{{ editingRow.registro }} · {{ editingRow.title }}</p>
+            </div>
+          </div>
+          <button
+            @click="editingRow = null"
+            class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 transition-colors cursor-pointer shrink-0"
+          >
+            <X :size="18" />
+          </button>
+        </div>
+
+        <!-- Formulario -->
+        <form @submit.prevent="saveEditedMetadata" class="flex-1 overflow-y-auto min-h-0 p-5 sm:p-6 space-y-4">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label class="text-xs font-semibold text-slate-700 block mb-1">DOI de la Publicación</label>
+              <input
+                type="text"
+                v-model="editForm.doi"
+                placeholder="Ej: 10.1016/j.example.2024.01.001"
+                class="w-full px-3 py-2 text-xs font-mono border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#00aea7]/20 focus:border-[#00aea7]"
+              />
+            </div>
+            <div>
+              <label class="text-xs font-semibold text-slate-700 block mb-1">Derechos de Acceso (OA)</label>
+              <input
+                type="text"
+                list="oa-status-options"
+                v-model="editForm.derechos_acceso"
+                placeholder="Ej: Gold, Green, Hybrid, Bronze, Closed"
+                class="w-full px-3 py-2 text-xs border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#00aea7]/20 focus:border-[#00aea7]"
+              />
+              <datalist id="oa-status-options">
+                <option value="Gold" />
+                <option value="Green" />
+                <option value="Hybrid" />
+                <option value="Bronze" />
+                <option value="Closed" />
+              </datalist>
+            </div>
+          </div>
+
+          <div>
+            <label class="text-xs font-semibold text-slate-700 block mb-1">Resumen / Abstract Recuperado (dc.description.abstract)</label>
+            <textarea
+              v-model="editForm.abstract_enriquecido"
+              rows="4"
+              placeholder="Ingrese o corrija el resumen recuperado..."
+              class="w-full px-3 py-2 text-xs border border-gray-200 rounded-lg leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#00aea7]/20 focus:border-[#00aea7]"
+            />
+          </div>
+
+          <div>
+            <label class="text-xs font-semibold text-slate-700 block mb-1">
+              Palabras Clave (dc.subject)
+              <span class="text-[10px] font-normal text-slate-400 ml-1">(separadas por coma)</span>
+            </label>
+            <textarea
+              v-model="editForm.palabras_clave"
+              rows="2"
+              placeholder="Ej: Inteligencia Artificial, Repositorios Institucionales, Ciencia Abierta"
+              class="w-full px-3 py-2 text-xs border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#00aea7]/20 focus:border-[#00aea7]"
+            />
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label class="text-xs font-semibold text-slate-700 block mb-1">Licencia de Uso</label>
+              <input
+                type="text"
+                v-model="editForm.licencia"
+                placeholder="Ej: CC-BY o URL de licencia"
+                class="w-full px-3 py-2 text-xs font-mono border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#00aea7]/20 focus:border-[#00aea7]"
+              />
+            </div>
+            <div>
+              <label class="text-xs font-semibold text-slate-700 block mb-1">
+                Fuente de Financiamiento
+                <span class="text-[10px] font-normal text-slate-400 ml-1">(separadas por coma)</span>
+              </label>
+              <input
+                type="text"
+                v-model="editForm.fuente_financiamiento"
+                placeholder="Ej: ANID, FONDECYT"
+                class="w-full px-3 py-2 text-xs border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#00aea7]/20 focus:border-[#00aea7]"
+              />
+            </div>
+          </div>
+
+          <!-- Clasificaciones del Modelo IA (Bloqueadas / Solo Lectura) -->
+          <div class="p-4 rounded-xl bg-slate-100/80 border border-slate-200 space-y-3">
+            <div class="flex items-center justify-between flex-wrap gap-2">
+              <div class="flex items-center gap-2">
+                <Lock :size="14" class="text-slate-600" />
+                <span class="text-xs font-bold text-slate-700">Clasificaciones Temáticas(Solo Lectura)</span>
+              </div>
+              <span class="px-2 py-0.5 text-[10px] font-semibold rounded bg-slate-200 text-slate-600">
+                Bloqueado para edición
+              </span>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3 cursor-not-allowed select-none">
+              <!-- Área OCDE Bloqueada -->
+              <div class="p-3 rounded-lg bg-purple-50/50 border border-purple-200/70 opacity-85 space-y-1.5">
+                <span class="text-[10px] font-bold text-purple-900 uppercase flex items-center gap-1">
+                  <Lock :size="10" /> Clasificación OCDE (IA)
+                </span>
+                <div v-if="toArray(editingRow.areaOcde).length > 0" class="flex flex-wrap gap-1.5">
+                  <span
+                    v-for="(ocde, idx) in toArray(editingRow.areaOcde)"
+                    :key="idx"
+                    class="px-2 py-0.5 bg-white/80 text-purple-800 border border-purple-200 rounded text-[11px] font-medium"
+                  >
+                    {{ ocde }}
+                  </span>
+                </div>
+                <p v-else class="text-[11px] text-slate-400 italic">Sin clasificación OCDE asignada.</p>
+              </div>
+
+              <!-- Área ODS Bloqueada -->
+              <div class="p-3 rounded-lg bg-emerald-50/50 border border-emerald-200/70 opacity-85 space-y-1.5">
+                <span class="text-[10px] font-bold text-emerald-900 uppercase flex items-center gap-1">
+                  <Lock :size="10" /> Objetivos ODS (IA)
+                </span>
+                <div v-if="toArray(editingRow.areaOds).length > 0" class="flex flex-wrap gap-1.5">
+                  <span
+                    v-for="(ods, idx) in toArray(editingRow.areaOds)"
+                    :key="idx"
+                    class="px-2 py-0.5 bg-white/80 text-emerald-800 border border-emerald-200 rounded text-[11px] font-medium"
+                  >
+                    {{ ods }}
+                  </span>
+                </div>
+                <p v-else class="text-[11px] text-slate-400 italic">Sin clasificación ODS asignada.</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- Footer dentro del form -->
+          <div class="pt-4 border-t border-gray-100 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              @click="editingRow = null"
+              class="px-4 py-2 text-xs font-semibold text-gray-600 bg-white border border-gray-200 rounded-xl hover:bg-gray-50 cursor-pointer"
+            >
+              Cancelar
+            </button>
+            <button
+              type="submit"
+              :disabled="savingEdit"
+              class="flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#00aea7] hover:bg-[#009b95] rounded-xl shadow-sm transition-all cursor-pointer disabled:opacity-50"
+            >
+              <Check :size="14" />
+              <span>{{ savingEdit ? 'Guardando...' : 'Guardar Cambios y Aprobar' }}</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
 import { ref, computed, watch, onMounted } from 'vue'
-import { Bot, RefreshCw, Download, X, ExternalLink, Search } from 'lucide-vue-next'
+import { Bot, RefreshCw, Download, X, ExternalLink, Search, Lock, Edit3, Check } from 'lucide-vue-next'
 import Card from '../components/common/Card.vue'
 import SectionHeader from '../components/common/SectionHeader.vue'
 import Pagination from '../components/common/Pagination.vue'
@@ -527,6 +776,16 @@ import { authService } from '../services/authService'
 
 const decisions = ref<Record<string, string>>({})
 const comparingRow = ref<any | null>(null)
+const editingRow = ref<any | null>(null)
+const savingEdit = ref(false)
+const editForm = ref({
+  doi: '',
+  abstract_enriquecido: '',
+  palabras_clave: '',
+  derechos_acceso: '',
+  licencia: '',
+  fuente_financiamiento: ''
+})
 const pendingSearch = ref('')
 const filterHistory = ref('Todos')
 const exporting = ref(false)
@@ -667,6 +926,7 @@ const loadRealData = async () => {
           areaOds: it.area_ods,
           financiamiento: it.fuente_financiamiento,
           derechosAcceso: it.derechos_acceso,
+          licencia: it.licencia || recMeta.license || '',
           estadoActual: it.estado
         }
 
@@ -905,13 +1165,61 @@ const applyDecision = async (row: any, decision: 'aprobado' | 'rechazado') => {
   }, 400)
 }
 
-const openEditModal = async (row: any) => {
-  const newVal = prompt('Modificar valor del metadato antes de aprobar:', row.valor)
-  if (newVal !== null) {
-    row.valor = newVal
-    const recordKey = String(row.id || row.uuid || '')
+const toArray = (val: any): string[] => {
+  if (!val) return []
+  if (Array.isArray(val)) return val.filter(Boolean).map((v) => String(v).trim())
+  if (typeof val === 'string') {
+    const trimmed = val.trim()
+    if (!trimmed || trimmed === '[]' || trimmed === 'null') return []
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (Array.isArray(parsed)) return parsed.filter(Boolean).map((v) => String(v).trim())
+    } catch {}
+    return [trimmed]
+  }
+  return [String(val)]
+}
 
-    // Inmunidad inmediata ante refresco
+const openEditModal = (row: any) => {
+  editingRow.value = row
+  editForm.value = {
+    doi: row.doi || '',
+    abstract_enriquecido: row.abstractEnriquecido || '',
+    palabras_clave: toArray(row.palabrasClave).join(', '),
+    derechos_acceso: row.derechosAcceso || '',
+    licencia: row.licencia || '',
+    fuente_financiamiento: toArray(row.financiamiento).join(', ')
+  }
+}
+
+const saveEditedMetadata = async () => {
+  if (!editingRow.value) return
+  const row = editingRow.value
+  savingEdit.value = true
+  const recordKey = String(row.id || row.uuid || '')
+
+  try {
+    const storedUser = authService.getStoredUser()
+    await proposalService.editQueueItem(row.id, {
+      doi: editForm.value.doi,
+      abstract_enriquecido: editForm.value.abstract_enriquecido,
+      palabras_clave: editForm.value.palabras_clave,
+      derechos_acceso: editForm.value.derechos_acceso,
+      licencia: editForm.value.licencia,
+      fuente_financiamiento: editForm.value.fuente_financiamiento,
+      approve: true,
+      user_id: storedUser?.id
+    })
+
+    // Actualizar objeto local
+    row.doi = editForm.value.doi
+    row.abstractEnriquecido = editForm.value.abstract_enriquecido
+    row.palabrasClave = toArray(editForm.value.palabras_clave.split(',').map(s => s.trim()).filter(Boolean))
+    row.derechosAcceso = editForm.value.derechos_acceso
+    row.licencia = editForm.value.licencia
+    row.financiamiento = toArray(editForm.value.fuente_financiamiento.split(',').map(s => s.trim()).filter(Boolean))
+    row.valor = editForm.value.abstract_enriquecido || (row.palabrasClave.length ? `Keywords: ${row.palabrasClave.join(', ')}` : row.valor)
+
     try {
       const local = JSON.parse(localStorage.getItem('curator_resolved_records') || '{}')
       if (row.id) local[String(row.id)] = 'editado'
@@ -919,35 +1227,10 @@ const openEditModal = async (row: any) => {
       localStorage.setItem('curator_resolved_records', JSON.stringify(local))
     } catch {}
 
-    if (row?.id) {
-      try {
-        await proposalService.editQueueItem(row.id, { valor: newVal })
-        try {
-          const storedUser = authService.getStoredUser()
-          if (storedUser?.id) {
-            await auditService.recordAction({
-              user_id: storedUser.id,
-              item_id: row.uuid || String(row.id),
-              action: 'Editar',
-              new_value: {
-                titulo: row.title,
-                doi: row.doi,
-                campo: row.campo,
-                valor_anterior: row.valor,
-                valor_nuevo: newVal,
-                uuid: row.uuid,
-                resumen: `Edición curatorial de metadato (${row.campo}) antes de aprobación para la publicación '${row.title}'.`
-              }
-            })
-          }
-        } catch {}
-      } catch (err) {
-        console.warn('Error editando propuesta en backend:', err)
-      }
-    }
     decisions.value[recordKey] = 'editado'
     countEditados.value++
     countPendientes.value = Math.max(0, countPendientes.value - 1)
+    editingRow.value = null
 
     setTimeout(() => {
       const currentIdx = pendingList.value.findIndex(p => p.id === row.id)
@@ -959,13 +1242,17 @@ const openEditModal = async (row: any) => {
           campo: edited.campo,
           valor: edited.valor,
           fuente: edited.fuente,
-          responsable: 'Curador VRIIC',
-          rol: 'Curador',
+          responsable: storedUser?.fullName || 'Curador VRIIC',
+          rol: storedUser?.role || 'Curador',
           estado: 'editado',
           fecha: 'Justo ahora'
         })
       }
-    }, 400)
+    }, 300)
+  } catch (err: any) {
+    alert(`Error al guardar los cambios del registro #${row.id}: ${err?.response?.data?.detail || err.message || err}`)
+  } finally {
+    savingEdit.value = false
   }
 }
 

@@ -1208,9 +1208,14 @@ def edit_queue_item(
     db: Session = Depends(get_db)
 ):
     """
-    Edita metadatos de un ítem enriquecido antes de aprobarlo.
+    Edita los metadatos recuperados de un ítem enriquecido antes de aprobarlo.
+    Las clasificaciones del modelo de IA (area_ocde, area_ods) están bloqueadas y no pueden modificarse.
     """
-    from models import DSpaceEnrichmentQueue
+    try:
+        from models import DSpaceEnrichmentQueue
+    except ImportError:
+        from services.ms4_orchestrator.models import DSpaceEnrichmentQueue
+
     item = None
     if str(item_id).isdigit():
         item = db.query(DSpaceEnrichmentQueue).filter(DSpaceEnrichmentQueue.id == int(item_id)).first()
@@ -1218,12 +1223,73 @@ def edit_queue_item(
         item = db.query(DSpaceEnrichmentQueue).filter(DSpaceEnrichmentQueue.dspace_uuid == str(item_id)).first()
     if not item:
         raise HTTPException(status_code=404, detail=f"No se encontró el registro #{item_id}")
-    if "valor" in payload and payload["valor"]:
-        item.abstract_enriquecido = str(payload["valor"])
-    item.estado = "SINCRONIZADO_DSPACE"
+
+    prev_values = {
+        "doi": item.doi,
+        "abstract_enriquecido": item.abstract_enriquecido,
+        "palabras_clave": item.palabras_clave,
+        "derechos_acceso": item.derechos_acceso,
+        "licencia": item.licencia,
+        "fuente_financiamiento": item.fuente_financiamiento,
+    }
+
+    def _parse_list_input(val) -> Optional[list]:
+        if val is None:
+            return None
+        if isinstance(val, list):
+            return [str(v).strip() for v in val if str(v).strip()]
+        if isinstance(val, str):
+            parts = [p.strip() for p in val.split(",") if p.strip()]
+            return parts
+        return [str(val)]
+
+    edited_fields = {}
+
+    if "doi" in payload:
+        item.doi = str(payload["doi"]).strip() or None
+        edited_fields["doi"] = item.doi
+
+    if "abstract_enriquecido" in payload:
+        item.abstract_enriquecido = str(payload["abstract_enriquecido"]).strip() or None
+        edited_fields["abstract_enriquecido"] = item.abstract_enriquecido
+    elif "valor" in payload and payload["valor"]:
+        item.abstract_enriquecido = str(payload["valor"]).strip()
+        edited_fields["abstract_enriquecido"] = item.abstract_enriquecido
+
+    if "palabras_clave" in payload:
+        item.palabras_clave = _parse_list_input(payload["palabras_clave"])
+        edited_fields["palabras_clave"] = item.palabras_clave
+
+    if "derechos_acceso" in payload:
+        item.derechos_acceso = str(payload["derechos_acceso"]).strip() or None
+        edited_fields["derechos_acceso"] = item.derechos_acceso
+
+    if "licencia" in payload:
+        item.licencia = str(payload["licencia"]).strip() or None
+        edited_fields["licencia"] = item.licencia
+
+    if "fuente_financiamiento" in payload:
+        item.fuente_financiamiento = _parse_list_input(payload["fuente_financiamiento"])
+        edited_fields["fuente_financiamiento"] = item.fuente_financiamiento
+
+    # Sincronizar cambios dentro de metadatos_recuperados manteniendo intactos area_ocde y area_ods
+    rec = dict(item.metadatos_recuperados) if isinstance(item.metadatos_recuperados, dict) else {}
+    rec["doi"] = item.doi
+    rec["abstract"] = item.abstract_enriquecido
+    rec["keywords"] = item.palabras_clave
+    rec["access_rights"] = item.derechos_acceso
+    rec["license"] = item.licencia
+    rec["funding"] = item.fuente_financiamiento
+    item.metadatos_recuperados = rec
+
+    approve_after = payload.get("approve", True)
+    if approve_after:
+        item.estado = "SINCRONIZADO_DSPACE"
     item.updated_at = datetime.utcnow()
     db.commit()
     db.refresh(item)
+
+    user_id = payload.get("user_id")
 
     # Registro de auditoría vía MS3 (Microservicio propietario de AuditLog)
     try:
@@ -1233,14 +1299,21 @@ def edit_queue_item(
             from services.ms4_orchestrator.clients.ms_clients import MS3Client
         ms3_client = MS3Client()
         ms3_client.record_audit_sync(
+            user_id=user_id,
             item_id=str(item.dspace_uuid or item.id),
             action="Editar",
-            new_value={"valor": payload.get("valor"), "titulo": item.titulo, "estado": "SINCRONIZADO_DSPACE"}
+            previous_value=prev_values,
+            new_value={
+                **edited_fields,
+                "titulo": item.titulo,
+                "estado": item.estado,
+                "resumen": f"Edición curatorial de metadatos recuperados para '{item.titulo}'."
+            }
         )
     except Exception as e_aud:
         print(f"[DSpaceRouter MS4] Advertencia registrando auditoría de edición en MS3: {e_aud}")
 
-    return {"status": "EDITED_AND_APPROVED", "id": item.id, "estado": item.estado}
+    return {"status": "EDITED_AND_APPROVED" if approve_after else "EDITED", "id": item.id, "estado": item.estado}
 
 @router.post("/enrich/{item_id}")
 async def enrich_item(
