@@ -1,5 +1,5 @@
-from pydantic import BaseModel
-from typing import List, Optional
+from pydantic import BaseModel, Field
+from typing import Dict, List, Optional
 
 class MetadataResponse(BaseModel):
     title: str
@@ -17,6 +17,7 @@ class MetadataResponse(BaseModel):
     funding_agency: Optional[str] = None
     funding_id: Optional[str] = None
     funding_grant_number: Optional[str] = None
+    funders: List[Dict[str, Optional[str]]] = Field(default_factory=list)
     ods: Optional[List[str]] = None
     derechos_acceso: Optional[str] = None            # Legacy
     oa_status: Optional[str] = None                  # Gold, Green, Bronze, Hybrid, Closed

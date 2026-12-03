@@ -24,13 +24,14 @@ def _parse_semantic_scholar_item(item: dict) -> MetadataResponse:
     abstract = item.get("abstract")
     
     s2FieldsOfStudy = item.get("s2FieldsOfStudy") or []
-    keywords = []
+    concepts = []
     for f in s2FieldsOfStudy:
         if isinstance(f, dict) and f.get("category"):
-            keywords.append(f.get("category"))
+            concepts.append(f.get("category"))
         elif isinstance(f, str):
-            keywords.append(f)
-            
+            concepts.append(f)
+    concepts = list(dict.fromkeys(concepts))
+
     open_access = item.get("openAccessPdf") or {}
     oa_status = open_access.get("status") if isinstance(open_access, dict) else None
 
@@ -42,8 +43,9 @@ def _parse_semantic_scholar_item(item: dict) -> MetadataResponse:
         source="semanticscholar",
         url=item_url,
         abstract=abstract,
-        keywords=keywords if keywords else None,
-        author_keywords=keywords if keywords else None,
+        keywords=None,
+        author_keywords=None,
+        automated_concepts=concepts if concepts else None,
         s2FieldsOfStudy=s2FieldsOfStudy,
         oa_status=oa_status
     )
@@ -170,9 +172,10 @@ async def get_doi_by_title_and_abstract_semantic_scholar(title: Optional[str] = 
         "limit": 1,
         "fields": "externalIds"
     }
+    headers = _get_headers()
     async with httpx.AsyncClient() as client:
         try:
-            response = await client.get(url, params=params, timeout=10.0)
+            response = await client.get(url, params=params, headers=headers, timeout=10.0)
             response.raise_for_status()
             data = response.json()
             items = data.get("data", [])

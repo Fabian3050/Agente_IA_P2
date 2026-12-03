@@ -45,7 +45,7 @@ class CandidateMatch(Base):
     __table_args__ = {"schema": "ms1_retrieval", "extend_existing": True}
 
     id = Column(Uuid, primary_key=True, default=uuid.uuid4)
-    id_item_enrichment = Column(Uuid, nullable=False)
+    id_proposal = Column(Uuid, nullable=False, index=True)
     id_external_source = Column(Integer, ForeignKey("ms1_retrieval.external_api_source.id"), nullable=False)
     candidate_doi = Column(String(150), nullable=True)
     match_score = Column(Float, nullable=True)
@@ -61,7 +61,8 @@ class CandidateMatch(Base):
 # =============================================================================
 
 class RetrievalRequest(BaseModel):
-    item_id: uuid.UUID = Field(description="UUID del ItemEnrichment en MS4")
+    proposal_id: Optional[uuid.UUID] = Field(default=None, description="UUID de EnrichmentProposal en MS4")
+    item_id: Optional[uuid.UUID] = Field(default=None, description="Alias legacy de proposal_id")
     doi: Optional[str] = Field(default=None, description="DOI registrado si existe")
     title: Optional[str] = Field(default=None, description="Título del documento")
     author: Optional[str] = Field(default=None, description="Primer autor")
@@ -69,6 +70,13 @@ class RetrievalRequest(BaseModel):
     excluded_dois: List[str] = Field(default_factory=list, description="DOIs rechazados previamente")
     excluded_titles: List[str] = Field(default_factory=list, description="Títulos candidatos rechazados previamente")
     excluded_sources: List[str] = Field(default_factory=list, description="Fuentes rechazadas previamente")
+
+    @property
+    def resolved_proposal_id(self) -> uuid.UUID:
+        val = self.proposal_id or self.item_id
+        if not val:
+            raise ValueError("Debe proporcionar proposal_id o item_id")
+        return val
 
 
 class CandidateMetadataDTO(BaseModel):
@@ -86,6 +94,7 @@ class CandidateMetadataDTO(BaseModel):
     funding_agency: Optional[str] = None
     funding_id: Optional[str] = None
     funding_grant_number: Optional[str] = None
+    funders: List[Dict[str, Optional[str]]] = Field(default_factory=list)
     oa_status: Optional[str] = None
     license: Optional[str] = None
     version_type: Optional[str] = None

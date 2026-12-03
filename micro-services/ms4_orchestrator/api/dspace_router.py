@@ -12,7 +12,7 @@ from models import (
 from services.proposal_adapter import (
     V4_TO_UI_ESTADO, UI_TO_V4_ESTADOS, set_proposal_status, set_proposal_ui_estado,
     upsert_field_proposal, find_proposal_by_identifier, proposal_to_queue_dict,
-    load_metrics_history
+    load_metrics_history, transition_proposal, expire_stale_exported_proposals, CSV_EXPIRATION_DAYS
 )
 
 router = APIRouter(
@@ -263,7 +263,7 @@ def get_dashboard_stats(
         candidate_uuid_set = set()
         try:
             low_candidates_raw = db.execute(text(
-                "SELECT id_item_enrichment FROM ms1_retrieval.candidate_match WHERE match_score > 0.0 AND match_score < 0.8"
+                "SELECT id_proposal FROM ms1_retrieval.candidate_match WHERE match_score > 0.0 AND match_score < 0.8"
             )).fetchall()
             candidate_uuid_set = {str(r[0]) for r in low_candidates_raw if r[0]}
         except Exception as e_cm:
@@ -607,7 +607,7 @@ def get_validation_records(
     scores_by_uuid = {}
     try:
         low_candidates_raw = db.execute(text(
-            "SELECT id_item_enrichment, match_score FROM ms1_retrieval.candidate_match WHERE match_score > 0.0 AND match_score < 0.8"
+            "SELECT id_proposal, match_score FROM ms1_retrieval.candidate_match WHERE match_score > 0.0 AND match_score < 0.8"
         )).fetchall()
 
         for r in low_candidates_raw:
@@ -796,6 +796,7 @@ def _build_approved_csv_rows(db: Session):
     """
     import json
 
+    expire_stale_exported_proposals(db)
     approved_items = (
         db.query(EnrichmentProposal)
         .join(Status)
@@ -902,6 +903,26 @@ def export_approved_queue_csv(
     total_exported = len(rows)
     filename = f"publicaciones_aprobadas_dspace_{datetime.utcnow().strftime('%Y-%m-%d_%H%M')}.csv"
 
+    from datetime import timedelta
+    expires_at = datetime.utcnow() + timedelta(days=CSV_EXPIRATION_DAYS)
+    approved_props = (
+        db.query(EnrichmentProposal)
+        .join(Status)
+        .filter(Status.name == ProposalStatus.APROBADA)
+        .all()
+    )
+    for prop in approved_props:
+        transition_proposal(db, prop, ProposalStatus.EXPORTADA, "Exportacion_CSV_UI")
+        prop.csv_expires_at = expires_at
+        db.add(DSpaceSyncLog(
+            id_proposal=prop.id,
+            batch_filename=filename,
+            sync_type="Export_CSV",
+            http_status_code=200,
+        ))
+    if approved_props:
+        db.commit()
+
     user_id = (payload or {}).get("user_id")
     user_name = (payload or {}).get("user_name") or "Curador VRIIC"
     user_email = (payload or {}).get("user_email") or ""
@@ -974,7 +995,7 @@ def reject_queue_item(
                     SELECT cm.candidate_doi, cm.raw_metadata_json, eas.name
                     FROM ms1_retrieval.candidate_match cm
                     LEFT JOIN ms1_retrieval.external_api_source eas ON cm.id_external_source = eas.id
-                    WHERE cm.id_item_enrichment IN (:uid, :pid) AND cm.query_result = 'exitosa'
+                    WHERE cm.id_proposal IN (:uid, :pid) AND cm.query_result = 'exitosa'
                 """),
                 {"uid": str(dspace_uuid), "pid": str(item.id)}
             ).fetchall()
@@ -1025,7 +1046,7 @@ def reject_queue_item(
         try:
             uuid_lib.UUID(str(dspace_uuid))
             db.execute(
-                text("DELETE FROM ms1_retrieval.candidate_match WHERE id_item_enrichment IN (:uid, :pid)"),
+                text("DELETE FROM ms1_retrieval.candidate_match WHERE id_proposal IN (:uid, :pid)"),
                 {"uid": str(dspace_uuid), "pid": str(item.id)}
             )
         except Exception as e_cm:

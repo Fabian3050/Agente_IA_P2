@@ -42,6 +42,7 @@ def _parse_crossref_item(item: dict) -> MetadataResponse:
     funding_agency = None
     funding_id = None
     funding_grant_number = None
+    parsed_funders = []
 
     funders = item.get("funder", [])
     if funders:
@@ -53,8 +54,24 @@ def _parse_crossref_item(item: dict) -> MetadataResponse:
             funding_grant_number = str(awards[0])
 
         for funder in funders:
-            if funder.get("name"):
-                funding_sources.append(funder.get("name"))
+            f_name = funder.get("name")
+            f_doi = funder.get("DOI")
+            f_awards = funder.get("award", []) or []
+            if f_name:
+                funding_sources.append(f_name)
+                if f_awards:
+                    for aw in f_awards:
+                        parsed_funders.append({
+                            "agency": str(f_name),
+                            "funding_id": str(f_doi) if f_doi else None,
+                            "grant_number": str(aw),
+                        })
+                else:
+                    parsed_funders.append({
+                        "agency": str(f_name),
+                        "funding_id": str(f_doi) if f_doi else None,
+                        "grant_number": None,
+                    })
 
     funding_sources = list(dict.fromkeys(funding_sources)) if funding_sources else None
     keywords = item.get("subject", []) if item.get("subject") else None
@@ -77,6 +94,7 @@ def _parse_crossref_item(item: dict) -> MetadataResponse:
         funding_agency=funding_agency,
         funding_id=funding_id,
         funding_grant_number=funding_grant_number,
+        funders=parsed_funders,
         license=license_url,
         keywords=keywords,
         author_keywords=keywords

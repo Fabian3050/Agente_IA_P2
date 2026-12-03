@@ -1,8 +1,8 @@
 import json
 import os
 import uuid
-from datetime import datetime
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timedelta
+from typing import Any, Callable, Dict, List, Optional
 from sqlalchemy.orm import Session
 
 from models import (
@@ -56,25 +56,91 @@ def get_or_create_status(db: Session, name: str) -> Status:
     return st
 
 
-def set_proposal_status(
+CSV_EXPIRATION_DAYS = int(os.getenv("CSV_EXPIRATION_DAYS", "7"))
+
+
+def transition_proposal(
     db: Session,
     proposal: EnrichmentProposal,
-    v4_status_name: str,
+    target_status_name: str,
     trigger_event: str = "Actualizacion",
 ) -> Status:
+    """
+    Método único de transición de estado para EnrichmentProposal.
+    Garantiza proposal.is_active = not target_status.is_terminal dentro de la misma transacción.
+    """
     old_id = proposal.id_status
-    new_st = get_or_create_status(db, v4_status_name)
-    if old_id != new_st.id:
-        proposal.status = new_st
-        proposal.id_status = new_st.id
-        proposal.is_active = v4_status_name not in ProposalStatus.TERMINAL_STATES
+    target_status = get_or_create_status(db, target_status_name)
+    proposal.is_active = not target_status.is_terminal
+    if old_id != target_status.id:
+        proposal.status = target_status
+        proposal.id_status = target_status.id
         db.add(ProposalStatusHistory(
             id_proposal=proposal.id,
             from_status_id=old_id,
-            to_status_id=new_st.id,
+            to_status_id=target_status.id,
             trigger_event=trigger_event,
         ))
-    return new_st
+    return target_status
+
+
+# Alias de compatibilidad
+set_proposal_status = transition_proposal
+
+
+def expire_stale_exported_proposals(
+    db: Session,
+    dspace_live_checker: Optional[Callable[[str], Optional[datetime]]] = None,
+) -> int:
+    """
+    Regla Opción A para csv_expires_at:
+    Si una propuesta en estado 'Exportada' supera csv_expires_at sin haberse cargado en DSpace,
+    revalida last_modified_dspace y regresa automáticamente a 'Aprobada' para reexportación
+    (o pasa a 'Invalidada' si el registro en DSpace fue modificado externamente).
+    """
+    now = datetime.utcnow()
+    st_exportada = get_or_create_status(db, ProposalStatus.EXPORTADA)
+    expired = (
+        db.query(EnrichmentProposal)
+        .filter(
+            EnrichmentProposal.id_status == st_exportada.id,
+            EnrichmentProposal.csv_expires_at.isnot(None),
+            EnrichmentProposal.csv_expires_at <= now,
+        )
+        .all()
+    )
+    if not expired:
+        return 0
+
+    count = 0
+    for prop in expired:
+        dspace_item = prop.dspace_item
+        invalidated = False
+        if dspace_live_checker and dspace_item:
+            live_mod = dspace_live_checker(dspace_item.uuid_dspace)
+            if live_mod and dspace_item.last_modified_dspace and live_mod != dspace_item.last_modified_dspace:
+                transition_proposal(db, prop, ProposalStatus.INVALIDADA, "Expiracion_CSV_invalidada_DSpace")
+                prop.csv_expires_at = None
+                db.add(DSpaceSyncLog(
+                    id_proposal=prop.id,
+                    sync_type="Verification",
+                    http_status_code=409,
+                    details_json={"reason": "CSV_Expired_Invalidated_DSpace"},
+                ))
+                invalidated = True
+        if not invalidated:
+            transition_proposal(db, prop, ProposalStatus.APROBADA, "Expiracion_CSV_reapertura_Aprobada")
+            prop.csv_expires_at = None
+            db.add(DSpaceSyncLog(
+                id_proposal=prop.id,
+                sync_type="Verification",
+                http_status_code=200,
+                details_json={"reason": "CSV_Expired_Returned_To_Aprobada"},
+            ))
+        count += 1
+
+    db.commit()
+    return count
 
 
 def set_proposal_ui_estado(

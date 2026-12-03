@@ -50,7 +50,7 @@ app.include_router(unpaywall_router)
 
 def process_rabbitmq_request(payload: dict):
     """Callback de RabbitMQ para procesar solicitudes asíncronas de recuperación desde MS4."""
-    item_id_raw = payload.get("item_id")
+    item_id_raw = payload.get("proposal_id") or payload.get("item_id")
     if not item_id_raw:
         return
     item_id = uuid.UUID(item_id_raw) if isinstance(item_id_raw, str) else item_id_raw
@@ -275,7 +275,7 @@ async def retrieve_metadata(payload: RetrievalRequest, db: Session = Depends(get
     """
     try:
         result = await worker.execute_retrieval(
-            item_id=payload.item_id,
+            item_id=payload.resolved_proposal_id,
             doi=payload.doi,
             title=payload.title,
             db=db,

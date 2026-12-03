@@ -2,7 +2,7 @@ import csv
 import io
 import uuid
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional, Tuple, Callable
 from collections import defaultdict
 from sqlalchemy import func
@@ -15,6 +15,11 @@ from models import (
 )
 from clients.ms_clients import MS1Client, MS2Client, MS3Client
 from common.messaging import publish_event
+from services.proposal_adapter import (
+    CSV_EXPIRATION_DAYS,
+    transition_proposal,
+    expire_stale_exported_proposals,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,19 +55,7 @@ class MS4Orchestrator:
         new_status_name: str,
         trigger_event: str,
     ) -> Status:
-        old_status_id = proposal.id_status
-        new_status = self.get_status_by_name(db, new_status_name)
-        if old_status_id != new_status.id:
-            proposal.status = new_status
-            proposal.id_status = new_status.id
-            proposal.is_active = new_status_name not in ProposalStatus.TERMINAL_STATES
-            db.add(ProposalStatusHistory(
-                id_proposal=proposal.id,
-                from_status_id=old_status_id,
-                to_status_id=new_status.id,
-                trigger_event=trigger_event,
-            ))
-        return new_status
+        return transition_proposal(db, proposal, new_status_name, trigger_event=trigger_event)
 
     def _get_field_map(self, proposal: EnrichmentProposal) -> Dict[str, str]:
         out: Dict[str, str] = {}
@@ -284,7 +277,19 @@ class MS4Orchestrator:
         for f_name, val, src, rule in fields_to_save:
             self._upsert_field_proposal(db, proposal.id, f_name, val, src, rule)
 
-        if consolidated.get("funding_agency"):
+        funders_list = consolidated.get("funders") or []
+        if funders_list:
+            for f in funders_list:
+                ag = f.get("agency") if isinstance(f, dict) else None
+                if ag:
+                    db.add(ProposalFunding(
+                        id_proposal=proposal.id,
+                        funding_agency=str(ag)[:255],
+                        funding_id=str(f.get("funding_id"))[:100] if f.get("funding_id") else None,
+                        funding_grant_number=str(f.get("grant_number"))[:100] if f.get("grant_number") else None,
+                        source=str(consolidated.get("funding_source") or "Crossref/OpenAlex")[:100],
+                    ))
+        elif consolidated.get("funding_agency"):
             db.add(ProposalFunding(
                 id_proposal=proposal.id,
                 funding_agency=str(consolidated["funding_agency"])[:255],
@@ -477,6 +482,7 @@ class MS4Orchestrator:
         db: Session,
         dspace_live_checker: Optional[Callable[[str], Optional[datetime]]] = None
     ) -> List[Dict[str, Any]]:
+        expire_stale_exported_proposals(db, dspace_live_checker=dspace_live_checker)
         st_aprobada = self.get_status_by_name(db, ProposalStatus.APROBADA)
         proposals = db.query(EnrichmentProposal).filter(EnrichmentProposal.id_status == st_aprobada.id).all()
         if not proposals:
@@ -526,6 +532,7 @@ class MS4Orchestrator:
                 assert all(row.get(c) for c in cols), f"Error de gobierno: Celda vacía detectada en lote para propuesta {prop.id}"
                 writer.writerow(row)
                 self._transition_status(db, prop, ProposalStatus.EXPORTADA, "Exportacion_CSV")
+                prop.csv_expires_at = datetime.utcnow() + timedelta(days=CSV_EXPIRATION_DAYS)
                 db.add(DSpaceSyncLog(
                     id_proposal=prop.id,
                     sync_type="Export_CSV",
@@ -562,6 +569,7 @@ class MS4Orchestrator:
             details_json={"event": "DSpace_Import_Verified"},
         ))
         self._transition_status(db, proposal, ProposalStatus.CERRADA, "Verificacion_DSpace_exitosa")
+        proposal.csv_expires_at = None
         db.commit()
         return {"result": "CERRADA", "item_id": str(proposal.id)}
 

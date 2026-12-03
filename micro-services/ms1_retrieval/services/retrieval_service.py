@@ -147,7 +147,7 @@ class MS1RetrievalWorker:
 
             raw_json = meta.model_dump() if meta else {"error": query_result}
             cm = CandidateMatch(
-                id_item_enrichment=item_id,
+                id_proposal=item_id,
                 id_external_source=source_id,
                 candidate_doi=candidate_doi,
                 match_score=score,
@@ -293,6 +293,7 @@ class MS1RetrievalWorker:
         funding_agency = None
         funding_id = None
         funding_grant = None
+        funders_list = []
         ranked_funding_sources = self._rank_sources(
             results_by_source,
             scores,
@@ -300,10 +301,17 @@ class MS1RetrievalWorker:
         )
         for s in ranked_funding_sources:
             meta = results_by_source.get(s)
-            if meta and (getattr(meta, "funding_agency", None) or getattr(meta, "funding_grant_number", None) or getattr(meta, "funding_id", None)):
+            if meta and (getattr(meta, "funders", None) or getattr(meta, "funding_agency", None) or getattr(meta, "funding_grant_number", None) or getattr(meta, "funding_id", None)):
                 funding_agency = getattr(meta, "funding_agency", None)
                 funding_id = getattr(meta, "funding_id", None)
                 funding_grant = getattr(meta, "funding_grant_number", None)
+                funders_list = list(getattr(meta, "funders", None) or [])
+                if not funders_list and funding_agency:
+                    funders_list = [{
+                        "agency": funding_agency,
+                        "funding_id": funding_id,
+                        "grant_number": funding_grant,
+                    }]
                 break
 
         # Acceso abierto, Licencia y Versión
@@ -345,6 +353,7 @@ class MS1RetrievalWorker:
             "funding_agency": funding_agency,
             "funding_id": funding_id,
             "funding_grant_number": funding_grant,
+            "funders": funders_list,
             "oa_status": oa_status,
             "license": license_val,
             "version_type": version_type

@@ -160,14 +160,28 @@ class EnrichmentService:
                 upsert_field_proposal(db, item, "dc.description.abstract", proposed_value=abstract_encontrado, source=src_label or "MS1", rule_applied="prioridad_abstract")
             if keywords_acumuladas:
                 upsert_field_proposal(db, item, "dc.subject", proposed_value=list(sorted(keywords_acumuladas)), source=src_label or "MS1", rule_applied="palabras_clave_autor")
-            if financiamiento_acumulado:
-                for ag in sorted(financiamiento_acumulado):
-                    db.add(ProposalFunding(
-                        id_proposal=item.id,
-                        funding_agency=ag[:255],
-                        source=(src_label or "Crossref/OpenAlex")[:100],
-                    ))
-                upsert_field_proposal(db, item, "dc.description.sponsorship", proposed_value=list(sorted(financiamiento_acumulado)), source=src_label or "Crossref/OpenAlex")
+            if financiamiento_acumulado or (isinstance(res_ms1, dict) and (res_ms1.get("consolidated") or {}).get("funders")):
+                cons_funders = (res_ms1.get("consolidated") or {}).get("funders") or [] if isinstance(res_ms1, dict) else []
+                if cons_funders:
+                    for f in cons_funders:
+                        ag = f.get("agency") if isinstance(f, dict) else None
+                        if ag:
+                            db.add(ProposalFunding(
+                                id_proposal=item.id,
+                                funding_agency=str(ag)[:255],
+                                funding_id=str(f.get("funding_id"))[:100] if f.get("funding_id") else None,
+                                funding_grant_number=str(f.get("grant_number"))[:100] if f.get("grant_number") else None,
+                                source=(src_label or "Crossref/OpenAlex")[:100],
+                            ))
+                else:
+                    for ag in sorted(financiamiento_acumulado):
+                        db.add(ProposalFunding(
+                            id_proposal=item.id,
+                            funding_agency=ag[:255],
+                            source=(src_label or "Crossref/OpenAlex")[:100],
+                        ))
+                if financiamiento_acumulado:
+                    upsert_field_proposal(db, item, "dc.description.sponsorship", proposed_value=list(sorted(financiamiento_acumulado)), source=src_label or "Crossref/OpenAlex")
             if derechos_acceso:
                 upsert_field_proposal(db, item, "dc.rights.accessRights", proposed_value=derechos_acceso, source=src_label or "Unpaywall")
             if licencia_encontrada:
