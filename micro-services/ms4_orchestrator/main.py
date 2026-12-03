@@ -167,6 +167,18 @@ def export_csv(db: Session = Depends(get_db)):
     return {"total_batches": len(batches), "batches": batches}
 
 
+@app.post("/batches/{batch_filename}/pre-import-check")
+async def pre_import_check(batch_filename: str, db: Session = Depends(get_db)):
+    """
+    Verificación previa a la carga por el Administrador:
+    Reconcilia los ítems del lote contra DSpace-CRIS y regenera el CSV limpio si hubo cambios.
+    """
+    res = orchestrator.pre_import_check_batch(db, batch_filename=batch_filename)
+    if "error" in res:
+        raise HTTPException(status_code=404, detail=res["error"])
+    return res
+
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)

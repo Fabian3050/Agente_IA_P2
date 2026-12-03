@@ -19,6 +19,7 @@ import csv
 import io
 from datetime import datetime, timedelta
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
@@ -49,7 +50,11 @@ ExternalAPISource = _ms1_models.ExternalAPISource
 class TestIntegrationV3(unittest.TestCase):
 
     def setUp(self):
-        self.engine = create_sqlite_test_engine("sqlite:///:memory:")
+        self.engine = create_sqlite_test_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
         TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=self.engine)
         Base.metadata.create_all(bind=self.engine)
         self.db = TestingSessionLocal()
@@ -435,6 +440,86 @@ class TestIntegrationV3(unittest.TestCase):
         self.assertEqual(res2["reconciliation"]["status"], "CLOSED_VERIFIED")
         self.assertEqual(prop.status.name, ProposalStatus.CERRADA)
         self.assertEqual(fp_kw.field_status, "Cargado")
+
+    def test_csv_multivalue_delimiter_and_proposal_funding(self):
+        ProposalFunding = _ms4_models.ProposalFunding
+        _, prop = self._create_proposal("uuid-csv-mv", ProposalStatus.APROBADA, title="Multivalue & Funding")
+        self.db.add(FieldProposal(
+            id_proposal=prop.id,
+            field_name="dc.subject",
+            proposed_value="IA, CRIS, DSpace",
+            final_value="IA, CRIS, DSpace",
+            field_status="Aprobado",
+        ))
+        self.db.add(ProposalFunding(
+            id_proposal=prop.id,
+            funding_agency="ANID",
+            source="Crossref",
+        ))
+        self.db.add(ProposalFunding(
+            id_proposal=prop.id,
+            funding_agency="USACH",
+            source="Crossref",
+        ))
+        self.db.commit()
+
+        batches = self.orchestrator.export_csv_zero_empty_cells(self.db)
+        self.assertEqual(len(batches), 1)
+        self.assertTrue(batches[0]["batch_filename"].endswith(".csv"))
+        reader = list(csv.DictReader(io.StringIO(batches[0]["csv_content"])))
+        self.assertEqual(reader[0]["dc.subject"], "IA || CRIS || DSpace")
+        self.assertEqual(reader[0]["dc.description.sponsorship"], "ANID || USACH")
+
+    def test_pre_import_check_batch_and_endpoint(self):
+        t0 = datetime.utcnow() - timedelta(hours=2)
+        t1 = datetime.utcnow() - timedelta(minutes=30)
+        _, prop = self._create_proposal("uuid-preimport", ProposalStatus.APROBADA, title="Preimport", last_modified_dspace=t0)
+        self.db.add(FieldProposal(
+            id_proposal=prop.id,
+            field_name="dc.description.abstract",
+            original_dspace_value=None,
+            proposed_value="Abstract IA",
+            final_value="Abstract IA",
+            field_status="Aprobado",
+        ))
+        self.db.add(FieldProposal(
+            id_proposal=prop.id,
+            field_name="dc.subject",
+            original_dspace_value=None,
+            proposed_value="IA, OpenAccess",
+            final_value="IA, OpenAccess",
+            field_status="Aprobado",
+        ))
+        self.db.commit()
+
+        batches = self.orchestrator.export_csv_zero_empty_cells(self.db)
+        batch_filename = batches[0]["batch_filename"]
+
+        # Simular que abstract fue completado externamente antes de subir el CSV
+        check_res = self.orchestrator.pre_import_check_batch(
+            self.db,
+            batch_filename=batch_filename,
+            dspace_live_checker=lambda uid: (t1, {
+                "dc.description.abstract": "Abstract manual en DSpace",
+                "dc.subject": None,
+            }),
+        )
+        self.assertTrue(check_res["regenerated"])
+        self.assertEqual(check_res["results"][0]["invalidated_fields"], ["dc.description.abstract"])
+        self.assertEqual(len(check_res["clean_batches"]), 1)
+        self.assertEqual(check_res["clean_batches"][0]["columns"], ["dc.subject", "id"])
+        self.assertIn("IA || OpenAccess", check_res["clean_batches"][0]["csv_content"])
+
+        # Verificar endpoint FastAPI POST /batches/{batch_filename}/pre-import-check
+        from fastapi.testclient import TestClient
+        ms4_main = import_service_module("ms4_orchestrator", "main")
+        get_db = import_service_module("ms4_orchestrator", "common.database").get_db
+        ms4_main.app.dependency_overrides[get_db] = lambda: self.db
+        client = TestClient(ms4_main.app)
+        resp = client.post(f"/batches/{batch_filename}/pre-import-check")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["batch_filename"], batch_filename)
+        ms4_main.app.dependency_overrides.clear()
 
 
 if __name__ == "__main__":

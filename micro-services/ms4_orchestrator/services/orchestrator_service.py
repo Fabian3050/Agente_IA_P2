@@ -558,22 +558,75 @@ class MS4Orchestrator:
         if not valid_proposals:
             return []
 
+        import json as _json
+
+        MULTIVALUE_CSV_FIELDS = {
+            "dc.subject",
+            "dc.description.sponsorship",
+            "cris.concept",
+            "area_ocde",
+            "area_ods",
+        }
+        INTERNAL_EXCLUDED_FIELDS = {"tipo_recurso", "tipo_falencia", "metadatos_recuperados"}
+
+        def _format_csv_val(field_name: str, raw_val: Any) -> str:
+            if raw_val is None:
+                return ""
+            s = str(raw_val).strip()
+            if not s or s in ("[]", "null", "None"):
+                return ""
+            if field_name in MULTIVALUE_CSV_FIELDS:
+                if s.startswith("["):
+                    try:
+                        parsed = _json.loads(s)
+                        if isinstance(parsed, list):
+                            items = []
+                            for x in parsed:
+                                if isinstance(x, dict):
+                                    lbl = x.get("codigo_disciplina") or x.get("numero_ods") or x.get("nombre_disciplina") or x.get("nombre_ods") or str(x)
+                                    items.append(str(lbl).strip())
+                                elif str(x).strip():
+                                    items.append(str(x).strip())
+                            return " || ".join(items)
+                    except Exception:
+                        pass
+                if " || " in s:
+                    return " || ".join(p.strip() for p in s.split("||") if p.strip())
+                if ", " in s:
+                    return " || ".join(p.strip() for p in s.split(",") if p.strip())
+            return s
+
         batches = defaultdict(list)
         for prop in valid_proposals:
             dspace_uuid = prop.dspace_item.uuid_dspace if prop.dspace_item else str(prop.id)
             row: Dict[str, str] = {"id": dspace_uuid}
             for fp in prop.field_proposals:
-                if fp.field_status in ("Rechazado", "Invalidado"):
+                if fp.field_status in ("Rechazado", "Invalidado") or fp.field_name in INTERNAL_EXCLUDED_FIELDS:
                     continue
                 val = fp.final_value if fp.final_value is not None else fp.proposed_value
-                if val and str(val).strip():
-                    row[fp.field_name] = str(val).strip()
+                formatted = _format_csv_val(fp.field_name, val)
+                if formatted:
+                    row[fp.field_name] = formatted
+
+            # Incluir entidades 1:N de ProposalFunding si aún no está dc.description.sponsorship
+            if "dc.description.sponsorship" not in row and prop.fundings:
+                agencies = []
+                for f in prop.fundings:
+                    if f.funding_agency and f.funding_agency.strip() and f.funding_agency.strip() not in agencies:
+                        agencies.append(f.funding_agency.strip())
+                if agencies:
+                    row["dc.description.sponsorship"] = " || ".join(agencies)
+
+            if len(row) <= 1:
+                continue
 
             cols = tuple(sorted(row.keys()))
             batches[cols].append((prop, row))
 
+        stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
         out_batches = []
-        for cols, item_rows in batches.items():
+        for idx, (cols, item_rows) in enumerate(batches.items(), start=1):
+            batch_filename = f"batch_{stamp}_{idx}.csv"
             buf = io.StringIO()
             writer = csv.DictWriter(buf, fieldnames=list(cols), quoting=csv.QUOTE_ALL)
             writer.writeheader()
@@ -585,12 +638,14 @@ class MS4Orchestrator:
                 prop.csv_expires_at = datetime.utcnow() + timedelta(days=CSV_EXPIRATION_DAYS)
                 db.add(DSpaceSyncLog(
                     id_proposal=prop.id,
+                    batch_filename=batch_filename,
                     sync_type="Export_CSV",
                     http_status_code=200,
                 ))
 
             db.commit()
             out_batches.append({
+                "batch_filename": batch_filename,
                 "columns": list(cols),
                 "total_rows": len(item_rows),
                 "csv_content": buf.getvalue(),
@@ -599,6 +654,105 @@ class MS4Orchestrator:
         return out_batches
 
     export_approved_proposals_csv = export_csv_zero_empty_cells
+
+    def pre_import_check_batch(
+        self,
+        db: Session,
+        batch_filename: str,
+        dspace_live_checker: Optional[Callable[[str], Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Verificación previa a la carga por el Administrador:
+        Ejecuta reconcile_proposal_with_dspace sobre las propuestas del lote indicado
+        y regenera un CSV limpio excluyendo campos invalidados en el intertanto.
+        """
+        logs = (
+            db.query(DSpaceSyncLog)
+            .filter(
+                DSpaceSyncLog.batch_filename == batch_filename,
+                DSpaceSyncLog.sync_type == "Export_CSV",
+            )
+            .all()
+        )
+        if not logs:
+            return {"error": f"Lote '{batch_filename}' no encontrado"}
+
+        proposal_ids = list(dict.fromkeys(l.id_proposal for l in logs))
+        proposals = db.query(EnrichmentProposal).filter(EnrichmentProposal.id.in_(proposal_ids)).all()
+
+        results = []
+        valid_proposals: List[EnrichmentProposal] = []
+        regenerated_needed = False
+
+        for prop in proposals:
+            dspace_item = prop.dspace_item
+            rec_res = {"status": "UNCHANGED", "invalidated_fields": [], "loaded_fields": []}
+            if dspace_live_checker and dspace_item:
+                live_mod, live_fields = parse_dspace_live_result(dspace_live_checker(dspace_item.uuid_dspace))
+                rec_res = reconcile_proposal_with_dspace(db, prop, live_mod, live_fields=live_fields)
+                if rec_res["invalidated_fields"] or rec_res["status"] in ("INVALIDATED_ALL", "PARTIAL_INVALIDATED"):
+                    regenerated_needed = True
+                    db.add(DSpaceSyncLog(
+                        id_proposal=prop.id,
+                        batch_filename=batch_filename,
+                        sync_type="Verification",
+                        http_status_code=409 if rec_res["status"] == "INVALIDATED_ALL" else 200,
+                        details_json={"event": "Pre_Import_Check", **rec_res},
+                    ))
+            results.append({
+                "proposal_id": str(prop.id),
+                "uuid_dspace": dspace_item.uuid_dspace if dspace_item else None,
+                "status": prop.status.name if prop.status else None,
+                **rec_res,
+            })
+            if rec_res["status"] not in ("INVALIDATED_ALL", "CLOSED_VERIFIED"):
+                valid_proposals.append(prop)
+
+        db.commit()
+
+        # Regenerar CSV limpio con los campos válidos restantes
+        clean_batches = defaultdict(list)
+        for prop in valid_proposals:
+            dspace_uuid = prop.dspace_item.uuid_dspace if prop.dspace_item else str(prop.id)
+            row: Dict[str, str] = {"id": dspace_uuid}
+            for fp in prop.field_proposals:
+                if fp.field_status in ("Rechazado", "Invalidado", "Cargado"):
+                    continue
+                if fp.field_name in {"tipo_recurso", "tipo_falencia", "metadatos_recuperados"}:
+                    continue
+                val = fp.final_value if fp.final_value is not None else fp.proposed_value
+                if val and str(val).strip():
+                    s = str(val).strip()
+                    if fp.field_name in {"dc.subject", "dc.description.sponsorship", "cris.concept", "area_ocde", "area_ods"} and ", " in s and " || " not in s:
+                        s = " || ".join(p.strip() for p in s.split(",") if p.strip())
+                    row[fp.field_name] = s
+            if "dc.description.sponsorship" not in row and prop.fundings:
+                agencies = list(dict.fromkeys(f.funding_agency.strip() for f in prop.fundings if f.funding_agency and f.funding_agency.strip()))
+                if agencies:
+                    row["dc.description.sponsorship"] = " || ".join(agencies)
+            if len(row) > 1:
+                clean_batches[tuple(sorted(row.keys()))].append(row)
+
+        regenerated_csvs = []
+        for cols, rows_list in clean_batches.items():
+            buf = io.StringIO()
+            writer = csv.DictWriter(buf, fieldnames=list(cols), quoting=csv.QUOTE_ALL)
+            writer.writeheader()
+            for r in rows_list:
+                writer.writerow(r)
+            regenerated_csvs.append({
+                "columns": list(cols),
+                "total_rows": len(rows_list),
+                "csv_content": buf.getvalue(),
+            })
+
+        return {
+            "batch_filename": batch_filename,
+            "checked_proposals": len(proposals),
+            "regenerated": regenerated_needed,
+            "results": results,
+            "clean_batches": regenerated_csvs,
+        }
 
     # -------------------------------------------------------------------------
     # 6. VERIFICACIÓN Y CIERRE DEL CICLO
