@@ -521,6 +521,53 @@ class TestIntegrationV3(unittest.TestCase):
         self.assertEqual(resp.json()["batch_filename"], batch_filename)
         ms4_main.app.dependency_overrides.clear()
 
+    def test_outbox_transactional_audit_and_per_source_jobs(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+        OutboxEvent = _ms4_models.OutboxEvent
+
+        _, prop = self._create_proposal("uuid-outbox-1", ProposalStatus.EN_REVISION, title="Outbox Test")
+        self.db.add(FieldProposal(
+            id_proposal=prop.id,
+            field_name="dc.description.abstract",
+            proposed_value="Abstract outbox",
+            final_value="Abstract outbox",
+        ))
+        self.db.commit()
+
+        # Simular MS3 caído: la curaduría persiste Aprobada + OutboxEvent Pendiente sin bloquearse
+        with patch.object(self.orchestrator.ms3, "record_audit", new_callable=AsyncMock, side_effect=RuntimeError("MS3 timeout")):
+            res = asyncio.run(self.orchestrator.apply_curation(
+                self.db, prop, user_id=uuid.uuid4(), decision="Aprobar"
+            ))
+        self.assertEqual(res["result"], "APROBADA")
+        ev = self.db.query(OutboxEvent).first()
+        self.assertIsNotNone(ev)
+        self.assertEqual(ev.status, "Pendiente")
+        self.assertEqual(ev.retry_count, 1)
+
+        # Cuando MS3 vuelve, process_outbox_events marca Enviado enviando event_id
+        with patch.object(self.orchestrator.ms3, "record_audit", new_callable=AsyncMock, return_value={"status": "recorded"}) as mock_aud:
+            flush_res = asyncio.run(self.orchestrator.process_outbox_events(self.db))
+        self.db.refresh(ev)
+        self.assertEqual(flush_res["sent"], 1)
+        self.assertEqual(ev.status, "Enviado")
+        self.assertEqual(mock_aud.call_args.kwargs["event_id"], str(ev.event_id))
+
+        # Verificar creación de Job por fuente y job_id en dispatch_retrieval_async
+        _, prop2 = self._create_proposal("uuid-jobs-src", ProposalStatus.DETECTADA, title="Jobs por fuente")
+        self.db.commit()
+        _orch_mod = import_service_module("ms4_orchestrator", "services.orchestrator_service")
+        with patch.object(_orch_mod, "publish_event", return_value=True) as mock_pub:
+            ok = self.orchestrator.dispatch_retrieval_async(self.db, prop2)
+        self.assertTrue(ok)
+        jobs = self.db.query(Job).filter(Job.id_proposal == prop2.id).all()
+        self.assertEqual(len(jobs), 5)
+        self.assertEqual({j.source for j in jobs}, set(self.orchestrator.ACTIVE_RETRIEVAL_SOURCES))
+        pub_payload = mock_pub.call_args.args[1]
+        self.assertIn("job_id", pub_payload)
+        self.assertEqual(len(pub_payload["source_jobs"]), 5)
+
 
 if __name__ == "__main__":
     unittest.main()

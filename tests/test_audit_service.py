@@ -170,6 +170,28 @@ class TestAuditSystem(unittest.TestCase):
         self.assertGreaterEqual(len(item_logs), 1)
         self.assertEqual(item_logs[0]["action"], "Aprobar")
 
+    def test_record_action_idempotent_by_event_id(self):
+        """Verifica que event_id evite duplicados en AuditLog ante reintentos del Outbox."""
+        ev_id = uuid.uuid4()
+        prop_id = uuid.uuid4()
+        first = self.worker.record_action(
+            db=self.db,
+            user_id=self.user.id,
+            proposal_id=prop_id,
+            event_id=ev_id,
+            action="Aprobar",
+        )
+        second = self.worker.record_action(
+            db=self.db,
+            user_id=self.user.id,
+            proposal_id=prop_id,
+            event_id=ev_id,
+            action="Aprobar",
+        )
+        self.assertEqual(first.id, second.id)
+        count = self.db.query(AuditLog).filter(AuditLog.event_id == ev_id).count()
+        self.assertEqual(count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

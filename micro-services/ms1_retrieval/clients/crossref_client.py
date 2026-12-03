@@ -2,6 +2,7 @@ import httpx
 import re
 from typing import List, Optional
 from models.metadata_model import MetadataResponse
+from clients.rate_limiter import rate_limiter
 
 CROSSREF_POLITE_USER_AGENT = "DSpaceCRIS-Agent/3.0 (mailto:agente_ia_vriic@usach.cl)"
 
@@ -109,7 +110,7 @@ async def search_crossref(query: str, limit: int = 5) -> List[MetadataResponse]:
     
     async with httpx.AsyncClient() as client:
         try:
-            response = await client.get(url, params=params, headers=headers, timeout=10.0)
+            response = await rate_limiter.get(client, url, "crossref", params=params, headers=headers, timeout=10.0)
             response.raise_for_status()
             data = response.json()
             items = data.get("message", {}).get("items", [])
@@ -128,7 +129,7 @@ async def get_by_doi_crossref(doi: str) -> Optional[MetadataResponse]:
     
     async with httpx.AsyncClient() as client:
         try:
-            response = await client.get(url, headers=headers, timeout=10.0)
+            response = await rate_limiter.get(client, url, "crossref", headers=headers, timeout=10.0)
             if response.status_code == 404:
                 return None
             response.raise_for_status()
@@ -157,7 +158,7 @@ async def get_doi_by_title_and_abstract_crossref(title: Optional[str] = None, ab
     headers = {"User-Agent": CROSSREF_POLITE_USER_AGENT}
     async with httpx.AsyncClient() as client:
         try:
-            response = await client.get(url, params=params, headers=headers, timeout=10.0)
+            response = await rate_limiter.get(client, url, "crossref", params=params, headers=headers, timeout=10.0)
             response.raise_for_status()
             data = response.json()
             items = data.get("message", {}).get("items", [])

@@ -3,6 +3,7 @@ import os
 import urllib.parse
 from typing import List, Optional
 from models.metadata_model import MetadataResponse
+from clients.rate_limiter import rate_limiter
 
 SEMANTIC_SCHOLAR_FIELDS = "title,authors,year,externalIds,url,abstract,s2FieldsOfStudy,openAccessPdf"
 
@@ -70,7 +71,7 @@ async def get_by_exact_title_semantic_scholar(title: str, client: Optional[httpx
                 "query": clean_title,
                 "fields": SEMANTIC_SCHOLAR_FIELDS
             }
-            response = await http_client.get(url_match, params=params, headers=headers, timeout=12.0)
+            response = await rate_limiter.get(http_client, url_match, "semanticscholar", params=params, headers=headers, timeout=12.0)
             if response.status_code == 200:
                 data = response.json()
                 item = None
@@ -92,7 +93,7 @@ async def get_by_exact_title_semantic_scholar(title: str, client: Optional[httpx
             encoded_title = urllib.parse.quote(clean_title)
             url_title = f"https://api.semanticscholar.org/graph/v1/paper/title:{encoded_title}"
             params = {"fields": SEMANTIC_SCHOLAR_FIELDS}
-            response = await http_client.get(url_title, params=params, headers=headers, timeout=12.0)
+            response = await rate_limiter.get(http_client, url_title, "semanticscholar", params=params, headers=headers, timeout=12.0)
             if response.status_code == 200:
                 item = response.json()
                 if item and item.get("title"):
@@ -123,7 +124,7 @@ async def search_semantic_scholar(query: str, limit: int = 5) -> List[MetadataRe
     
     async with httpx.AsyncClient() as client:
         try:
-            response = await client.get(url, params=params, headers=headers, timeout=10.0)
+            response = await rate_limiter.get(client, url, "semanticscholar", params=params, headers=headers, timeout=10.0)
             response.raise_for_status()
             data = response.json()
             items = data.get("data", [])
@@ -144,7 +145,7 @@ async def get_by_doi_semantic_scholar(doi: str) -> Optional[MetadataResponse]:
     
     async with httpx.AsyncClient() as client:
         try:
-            response = await client.get(url, params=params, headers=headers, timeout=10.0)
+            response = await rate_limiter.get(client, url, "semanticscholar", params=params, headers=headers, timeout=10.0)
             if response.status_code == 404:
                 return None
             response.raise_for_status()
@@ -175,7 +176,7 @@ async def get_doi_by_title_and_abstract_semantic_scholar(title: Optional[str] = 
     headers = _get_headers()
     async with httpx.AsyncClient() as client:
         try:
-            response = await client.get(url, params=params, headers=headers, timeout=10.0)
+            response = await rate_limiter.get(client, url, "semanticscholar", params=params, headers=headers, timeout=10.0)
             response.raise_for_status()
             data = response.json()
             items = data.get("data", [])

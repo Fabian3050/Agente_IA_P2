@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from models import (
     DSpaceItem, EnrichmentProposal, ProposalStatusHistory,
     Status, ProposalStatus, FieldProposal, ProposalFunding,
-    ItemCategory, Job, DSpaceSyncLog
+    ItemCategory, Job, DSpaceSyncLog, OutboxEvent
 )
 from clients.ms_clients import MS1Client, MS2Client, MS3Client
 from common.messaging import publish_event
@@ -164,14 +164,24 @@ class MS4Orchestrator:
     # -------------------------------------------------------------------------
     # 2. COMUNICACIÓN ASÍNCRONA VIA RABBITMQ (MS4 -> MS1)
     # -------------------------------------------------------------------------
+    ACTIVE_RETRIEVAL_SOURCES = ("Crossref", "OpenAlex", "Unpaywall", "Europe PMC", "Semantic Scholar")
+
     def dispatch_retrieval_async(self, db: Session, proposal: EnrichmentProposal) -> bool:
         self._transition_status(db, proposal, ProposalStatus.EN_RECUPERACION, "Despacho_RabbitMQ_MS1")
-        job = Job(id_proposal=proposal.id, stage="Recuperacion", status="En_Progreso")
-        db.add(job)
+        source_jobs: Dict[str, str] = {}
+        primary_job_id = uuid.uuid4()
+        for idx, src_name in enumerate(self.ACTIVE_RETRIEVAL_SOURCES):
+            j_id = primary_job_id if idx == 0 else uuid.uuid4()
+            job = Job(id=j_id, id_proposal=proposal.id, stage="Recuperacion", source=src_name, status="En_Progreso")
+            db.add(job)
+            source_jobs[src_name] = str(j_id)
         db.commit()
 
         dspace_item = proposal.dspace_item
         payload = {
+            "job_id": str(primary_job_id),
+            "source_jobs": source_jobs,
+            "proposal_id": str(proposal.id),
             "item_id": str(proposal.id),
             "uuid_dspace": dspace_item.uuid_dspace if dspace_item else "",
             "doi": dspace_item.doi if dspace_item else None,
@@ -184,7 +194,7 @@ class MS4Orchestrator:
         return published
 
     def handle_retrieval_response(self, db: Session, payload: Dict[str, Any]) -> None:
-        prop_id_raw = payload.get("item_id") or payload.get("proposal_id")
+        prop_id_raw = payload.get("proposal_id") or payload.get("item_id")
         if not prop_id_raw:
             return
 
@@ -194,12 +204,23 @@ class MS4Orchestrator:
             logger.warning(f"[MS4] Propuesta {prop_id} no encontrada para respuesta de recuperación.")
             return
 
-        job = (
+        jobs = (
             db.query(Job)
             .filter(Job.id_proposal == proposal.id, Job.stage == "Recuperacion")
             .order_by(Job.created_at.desc())
-            .first()
+            .all()
         )
+        job = jobs[0] if jobs else None
+        query_statuses = payload.get("query_statuses") or {}
+        for j in jobs:
+            if j.source and j.source in query_statuses:
+                st_q = query_statuses[j.source]
+                if st_q in ("exitosa", "sin_datos"):
+                    j.status = "Completado"
+                elif st_q == "fallida":
+                    j.retry_count += 1
+                    j.status = "Reintentando" if j.retry_count < j.max_retries else "Fallido"
+                    j.last_error = payload.get("error", f"Falla en fuente {j.source}")
 
         outcome = payload.get("outcome")
         consolidated = payload.get("consolidated") or {}
@@ -208,25 +229,28 @@ class MS4Orchestrator:
             if consolidated:
                 self._apply_consolidated_metadata(db, proposal, consolidated)
             self._transition_status(db, proposal, ProposalStatus.COINCIDENCIA_DUDOSA, "MS1_coincidencia_dudosa")
-            if job:
-                job.status = "Completado"
-                job.last_error = "Coincidencia dudosa: pendiente de validación humana"
+            for j in jobs:
+                if j.status == "En_Progreso":
+                    j.status = "Completado"
+                j.last_error = "Coincidencia dudosa: pendiente de validación humana"
             db.commit()
             return
 
         if outcome in ["DESCARTADA", "SIN_DATOS", "ERROR"]:
-            if job:
-                job.retry_count += 1
-                job.status = "Reintentando" if job.retry_count < job.max_retries else "Fallido"
-                job.last_error = payload.get("error", f"Resultado {outcome}")
+            for j in jobs:
+                if j.status == "En_Progreso":
+                    j.retry_count += 1
+                    j.status = "Reintentando" if j.retry_count < j.max_retries else "Fallido"
+                    j.last_error = payload.get("error", f"Resultado {outcome}")
             if not job or job.retry_count >= job.max_retries:
                 self._transition_status(db, proposal, ProposalStatus.EN_REVISION, f"MS1_{outcome}")
             db.commit()
             return
 
         self._apply_consolidated_metadata(db, proposal, consolidated)
-        if job:
-            job.status = "Completado"
+        for j in jobs:
+            if j.status == "En_Progreso":
+                j.status = "Completado"
         self._transition_status(db, proposal, ProposalStatus.EN_CLASIFICACION, "MS1_consolidado")
         db.commit()
 
@@ -414,6 +438,76 @@ class MS4Orchestrator:
     # -------------------------------------------------------------------------
     # 4. CURADURÍA HUMANA Y REVALIDACIÓN DE CONCURRENCIA
     # -------------------------------------------------------------------------
+    def _enqueue_audit_outbox(
+        self,
+        db: Session,
+        user_id: Optional[Any],
+        proposal_id: uuid.UUID,
+        action: str,
+        previous_value: Optional[Dict[str, Any]] = None,
+        new_value: Optional[Dict[str, Any]] = None,
+        rejection_reason: Optional[str] = None,
+        field_proposal_id: Optional[uuid.UUID] = None,
+    ) -> OutboxEvent:
+        ev_id = uuid.uuid4()
+        ev = OutboxEvent(
+            event_id=ev_id,
+            event_type="AUDIT_LOG",
+            status="Pendiente",
+            payload={
+                "event_id": str(ev_id),
+                "user_id": str(user_id) if user_id else None,
+                "proposal_id": str(proposal_id),
+                "field_proposal_id": str(field_proposal_id) if field_proposal_id else None,
+                "item_id": str(proposal_id),
+                "action": action,
+                "previous_value": previous_value,
+                "new_value": new_value,
+                "rejection_reason": rejection_reason,
+            },
+        )
+        db.add(ev)
+        return ev
+
+    async def process_outbox_events(self, db: Session, limit: int = 50) -> Dict[str, int]:
+        """Publica eventos Outbox pendientes hacia MS3 usando event_id idempotente."""
+        pending = (
+            db.query(OutboxEvent)
+            .filter(OutboxEvent.status == "Pendiente")
+            .order_by(OutboxEvent.created_at.asc())
+            .limit(limit)
+            .all()
+        )
+        sent = 0
+        failed = 0
+        for ev in pending:
+            p = ev.payload or {}
+            try:
+                await self.ms3.record_audit(
+                    user_id=p.get("user_id"),
+                    proposal_id=p.get("proposal_id"),
+                    field_proposal_id=p.get("field_proposal_id"),
+                    item_id=p.get("item_id"),
+                    action=p.get("action", "Acción"),
+                    previous_value=p.get("previous_value"),
+                    new_value=p.get("new_value"),
+                    rejection_reason=p.get("rejection_reason"),
+                    event_id=str(ev.event_id),
+                )
+                ev.status = "Enviado"
+                ev.processed_at = datetime.utcnow()
+                ev.last_error = None
+                sent += 1
+            except Exception as exc:
+                ev.retry_count += 1
+                ev.last_error = str(exc)
+                if ev.retry_count >= 5:
+                    ev.status = "Fallido"
+                failed += 1
+        if pending:
+            db.commit()
+        return {"sent": sent, "failed": failed}
+
     async def apply_curation(
         self,
         db: Session,
@@ -437,11 +531,11 @@ class MS4Orchestrator:
                     on_field_invalidated=lambda fp, live_v: invalidated_events.append((fp, live_v)),
                 )
                 for fp, live_v in invalidated_events:
-                    await self.ms3.record_audit(
+                    self._enqueue_audit_outbox(
+                        db,
                         user_id=user_id,
                         proposal_id=item.id,
                         field_proposal_id=fp.id,
-                        item_id=item.id,
                         action="Invalidar",
                         previous_value={"field": fp.field_name, "original": fp.original_dspace_value},
                         new_value={"field": fp.field_name, "live_dspace_value": live_v},
@@ -449,14 +543,15 @@ class MS4Orchestrator:
                     )
                 if rec_res["status"] == "INVALIDATED_ALL":
                     if not invalidated_events:
-                        await self.ms3.record_audit(
+                        self._enqueue_audit_outbox(
+                            db,
                             user_id=user_id,
                             proposal_id=item.id,
-                            item_id=item.id,
                             action="Invalidar",
                             rejection_reason="Registro modificado en DSpace antes de finalizar curaduría.",
                         )
                     db.commit()
+                    await self.process_outbox_events(db)
                     return {"result": "INVALIDADA", "message": "Registro invalidado por modificación en DSpace."}
                 db.commit()
 
@@ -466,14 +561,16 @@ class MS4Orchestrator:
             self._transition_status(db, item, ProposalStatus.RECHAZADA, "Decision_rechazo")
             for fp in item.field_proposals:
                 fp.field_status = "Rechazado"
-            await self.ms3.record_audit(
+            self._enqueue_audit_outbox(
+                db,
                 user_id=user_id,
-                item_id=item.id,
+                proposal_id=item.id,
                 action="Rechazar",
                 previous_value=prev_data,
                 rejection_reason=rejection_reason,
             )
             db.commit()
+            await self.process_outbox_events(db)
             return {"result": "RECHAZADA"}
 
         if edited_fields:
@@ -504,14 +601,16 @@ class MS4Orchestrator:
 
         self._transition_status(db, item, ProposalStatus.APROBADA, "Decision_aprobacion")
         new_data = self._get_field_map(item)
-        await self.ms3.record_audit(
+        self._enqueue_audit_outbox(
+            db,
             user_id=user_id,
-            item_id=item.id,
+            proposal_id=item.id,
             action="Editar" if edited_fields else "Aprobar",
             previous_value=prev_data,
             new_value=new_data,
         )
         db.commit()
+        await self.process_outbox_events(db)
         return {"result": "APROBADA"}
 
     apply_curator_decision = apply_curation

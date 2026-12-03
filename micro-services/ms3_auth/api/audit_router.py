@@ -19,6 +19,7 @@ def record_audit(payload: AuditLogCreateRequest, db: Session = Depends(get_db)):
             user_id=payload.user_id,
             proposal_id=payload.proposal_id or payload.item_id,
             field_proposal_id=payload.field_proposal_id,
+            event_id=payload.event_id,
             action=payload.action,
             previous_value=payload.previous_value,
             new_value=payload.new_value,

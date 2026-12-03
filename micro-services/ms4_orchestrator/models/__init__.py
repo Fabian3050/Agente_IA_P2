@@ -279,6 +279,27 @@ class DSpaceSyncLog(Base):
     proposal = relationship("EnrichmentProposal", back_populates="sync_logs")
 
 
+class OutboxEvent(Base):
+    __tablename__ = "outbox_event"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('Pendiente', 'Enviado', 'Fallido')",
+            name="ck_outbox_event_status",
+        ),
+        {"schema": "ms4_orchestrator", "extend_existing": True},
+    )
+
+    id = Column(Uuid, primary_key=True, default=uuid.uuid4)
+    event_id = Column(Uuid, unique=True, nullable=False, default=uuid.uuid4, index=True)
+    event_type = Column(String(50), nullable=False, default="AUDIT_LOG")
+    payload = Column(JSON, nullable=False)
+    status = Column(String(20), nullable=False, default="Pendiente", index=True)
+    retry_count = Column(Integer, nullable=False, default=0)
+    last_error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    processed_at = Column(DateTime, nullable=True)
+
+
 # =============================================================================
 # ESQUEMAS PYDANTIC (DTOs)
 # =============================================================================

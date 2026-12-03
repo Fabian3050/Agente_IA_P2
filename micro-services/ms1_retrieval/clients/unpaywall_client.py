@@ -1,6 +1,7 @@
 import httpx
 from typing import List, Optional
 from models.metadata_model import MetadataResponse
+from clients.rate_limiter import rate_limiter
 
 UNPAYWALL_EMAIL = "agente_ia_vriic@usach.cl"
 
@@ -41,7 +42,7 @@ async def get_by_doi_unpaywall(doi: str) -> Optional[dict]:
     
     async with httpx.AsyncClient() as client:
         try:
-            response = await client.get(url, params=params, timeout=10.0)
+            response = await rate_limiter.get(client, url, "unpaywall", params=params, timeout=10.0)
             if response.status_code == 404:
                 return None
             response.raise_for_status()

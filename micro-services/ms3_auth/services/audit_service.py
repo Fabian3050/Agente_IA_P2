@@ -22,7 +22,21 @@ class MS3AuditWorker:
         rejection_reason: Optional[str] = None,
         proposal_id: Optional[Any] = None,
         field_proposal_id: Optional[Any] = None,
+        event_id: Optional[Any] = None,
     ) -> AuditLog:
+        def _parse_uuid_early(val: Optional[Any]) -> Optional[uuid.UUID]:
+            if val is None or str(val).strip() == "":
+                return None
+            try:
+                return uuid.UUID(str(val).strip())
+            except (ValueError, TypeError):
+                return None
+
+        resolved_event_uuid = _parse_uuid_early(event_id)
+        if resolved_event_uuid is not None:
+            existing_event = db.query(AuditLog).filter(AuditLog.event_id == resolved_event_uuid).first()
+            if existing_event:
+                return existing_event
         # Resolver o normalizar user_id a UUID válido de usuario existente
         resolved_user_uuid: Optional[uuid.UUID] = None
         if user_id:
@@ -83,6 +97,7 @@ class MS3AuditWorker:
             id_user=resolved_user_uuid,
             id_proposal=resolved_proposal_uuid,
             id_field_proposal=resolved_field_proposal_uuid,
+            event_id=resolved_event_uuid,
             action=act_clean,
             previous_value=previous_value,
             new_value=new_value,

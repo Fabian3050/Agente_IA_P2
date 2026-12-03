@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func, case
 from common.database import get_db, Base, engine, SessionLocal, init_schemas
 from common.messaging import publish_event, start_background_consumer
-from models import RetrievalRequest, RetrievalResponse, ExternalAPISource, CandidateMatch
+from models import RetrievalRequest, RetrievalResponse, ExternalAPISource, CandidateMatch, ProcessedQueueMessage
 from services.retrieval_service import MS1RetrievalWorker
 from api.metadata_router import router as metadata_router
 from api.unpaywall_router import router as unpaywall_router
@@ -54,12 +54,28 @@ def process_rabbitmq_request(payload: dict):
     if not item_id_raw:
         return
     item_id = uuid.UUID(item_id_raw) if isinstance(item_id_raw, str) else item_id_raw
+    job_id_raw = payload.get("job_id")
+    job_uuid = None
+    if job_id_raw:
+        try:
+            job_uuid = uuid.UUID(job_id_raw) if isinstance(job_id_raw, str) else job_id_raw
+        except (ValueError, TypeError):
+            job_uuid = None
     doi = payload.get("doi")
     title = payload.get("title")
     reply_queue = payload.get("reply_queue", "dspace.retrieval.responses")
 
     db = SessionLocal()
     try:
+        if job_uuid is not None:
+            existing_msg = db.query(ProcessedQueueMessage).filter(ProcessedQueueMessage.job_id == job_uuid).first()
+            if existing_msg and existing_msg.status in ("En_Progreso", "Completado"):
+                logger.info(f"[MS1] Mensaje duplicado omitido por idempotencia (job_id={job_uuid}).")
+                return
+            if not existing_msg:
+                db.add(ProcessedQueueMessage(job_id=job_uuid, proposal_id=item_id, status="En_Progreso"))
+                db.commit()
+
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         res = loop.run_until_complete(
@@ -67,7 +83,15 @@ def process_rabbitmq_request(payload: dict):
         )
         loop.close()
 
+        if job_uuid is not None:
+            msg_row = db.query(ProcessedQueueMessage).filter(ProcessedQueueMessage.job_id == job_uuid).first()
+            if msg_row:
+                msg_row.status = "Completado"
+                db.commit()
+
         publish_event(reply_queue, {
+            "job_id": str(job_uuid) if job_uuid else None,
+            "proposal_id": str(item_id),
             "item_id": str(item_id),
             "outcome": res.get("outcome"),
             "max_score": res.get("max_score"),
@@ -76,8 +100,18 @@ def process_rabbitmq_request(payload: dict):
             "query_statuses": res.get("query_statuses")
         })
     except Exception as e:
+        if job_uuid is not None:
+            try:
+                msg_row = db.query(ProcessedQueueMessage).filter(ProcessedQueueMessage.job_id == job_uuid).first()
+                if msg_row:
+                    msg_row.status = "Fallido"
+                    db.commit()
+            except Exception:
+                db.rollback()
         logger.error(f"[MS1] Error procesando RabbitMQ request para ítem {item_id}: {e}")
         publish_event(reply_queue, {
+            "job_id": str(job_uuid) if job_uuid else None,
+            "proposal_id": str(item_id),
             "item_id": str(item_id),
             "outcome": "ERROR",
             "error": str(e)

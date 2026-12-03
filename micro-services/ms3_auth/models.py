@@ -64,6 +64,7 @@ class AuditLog(Base):
     # Referencias lógicas a ms4_orchestrator (FKs físicas en schema_v4.sql)
     id_proposal = Column(Uuid, nullable=True, index=True)
     id_field_proposal = Column(Uuid, nullable=True, index=True)
+    event_id = Column(Uuid, unique=True, nullable=True, index=True)
     action = Column(String(50), nullable=False, index=True)
     previous_value = Column(JSON, nullable=True)
     new_value = Column(JSON, nullable=True)
@@ -77,6 +78,7 @@ class AuditLogCreateRequest(BaseModel):
     user_id: Optional[Union[uuid.UUID, str]] = None
     proposal_id: Optional[Union[uuid.UUID, str]] = None
     field_proposal_id: Optional[Union[uuid.UUID, str]] = None
+    event_id: Optional[Union[uuid.UUID, str]] = None
     item_id: Optional[Union[uuid.UUID, str]] = None
     action: str = Field(description="Acción auditable ('Abrir', 'Aprobar', 'Rechazar', 'Editar', etc.)")
     previous_value: Optional[Dict[str, Any]] = None

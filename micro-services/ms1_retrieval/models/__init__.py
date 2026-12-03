@@ -56,6 +56,16 @@ class CandidateMatch(Base):
     external_source = relationship(lambda: ExternalAPISource, back_populates="matches", overlaps="external_source,matches")
 
 
+class ProcessedQueueMessage(Base):
+    __tablename__ = "processed_queue_message"
+    __table_args__ = {"schema": "ms1_retrieval", "extend_existing": True}
+
+    job_id = Column(Uuid, primary_key=True)
+    proposal_id = Column(Uuid, nullable=False, index=True)
+    status = Column(String(30), nullable=False, default="En_Progreso")
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
 # =============================================================================
 # ESQUEMAS PYDANTIC (DTOs)
 # =============================================================================

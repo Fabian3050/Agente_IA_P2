@@ -1,6 +1,7 @@
 import httpx
 from typing import List, Optional
 from models.metadata_model import MetadataResponse
+from clients.rate_limiter import rate_limiter
 
 async def search_europe_pmc(query: str, limit: int = 5) -> List[MetadataResponse]:
     url = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
@@ -14,7 +15,7 @@ async def search_europe_pmc(query: str, limit: int = 5) -> List[MetadataResponse
     
     async with httpx.AsyncClient() as client:
         try:
-            response = await client.get(url, params=params, timeout=10.0)
+            response = await rate_limiter.get(client, url, "europepmc", params=params, timeout=10.0)
             response.raise_for_status()
             data = response.json()
             items = data.get("resultList", {}).get("result", [])
@@ -81,7 +82,7 @@ async def get_by_doi_europe_pmc(doi: str) -> Optional[MetadataResponse]:
     
     async with httpx.AsyncClient() as client:
         try:
-            response = await client.get(url, params=params, timeout=10.0)
+            response = await rate_limiter.get(client, url, "europepmc", params=params, timeout=10.0)
             if response.status_code == 404:
                 return None
             response.raise_for_status()
@@ -163,7 +164,7 @@ async def get_doi_by_title_and_abstract_europe_pmc(title: Optional[str] = None, 
     }
     async with httpx.AsyncClient() as client:
         try:
-            response = await client.get(url, params=params, timeout=10.0)
+            response = await rate_limiter.get(client, url, "europepmc", params=params, timeout=10.0)
             response.raise_for_status()
             data = response.json()
             items = data.get("resultList", {}).get("result", [])

@@ -206,6 +206,18 @@ class TestSemanticScholarExactTitle(unittest.IsolatedAsyncioTestCase):
         self.assertIn("semanticscholar", result["fuente_enriquecimiento"])
         db.close()
 
+    async def test_rate_limiter_retries_on_429(self):
+        _rl_mod = import_service_module("ms1_retrieval", "clients.rate_limiter")
+        limiter = _rl_mod.ProviderRateLimiter({"semanticscholar": 0.01})
+        resp_429 = MagicMock(status_code=429, headers={"Retry-After": "0.01"})
+        resp_200 = MagicMock(status_code=200, headers={})
+        mock_client = MagicMock()
+        mock_client.get = AsyncMock(side_effect=[resp_429, resp_200])
+
+        res = await limiter.get(mock_client, "https://example.org", provider="semanticscholar", max_retries=1)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(mock_client.get.await_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
