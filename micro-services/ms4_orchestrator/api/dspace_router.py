@@ -235,31 +235,46 @@ def get_enrichment_queue_stats(
         "por_estado": por_estado
     }
 
+_DASHBOARD_STATS_CACHE = {"timestamp": 0.0, "data": None}
+_DASHBOARD_STATS_TTL_SECONDS = 15.0
+
+
 @router.get("/dashboard-stats")
 def get_dashboard_stats(
+    force_refresh: bool = Query(False, description="Omitir caché temporal y recalcular métricas en vivo"),
     db: Session = Depends(get_db)
 ):
     """
-    Retorna métricas consolidadas ultrarrápidas para el Dashboard consultando
-    las tablas de MS4 y consultando la actividad reciente de auditoría a través de MS3.
+    Retorna métricas consolidadas ultrarrápidas para el Dashboard mediante
+    agregaciones SQL directas sobre MS4 (evitando consultas N+1) y actividad reciente desde MS3.
     """
+    import json
+    import time
     import traceback
-    from sqlalchemy import func, text
+    from sqlalchemy import func, text, case
     from datetime import datetime, timedelta
 
+    now_ts = time.monotonic()
+    if (
+        not force_refresh
+        and _DASHBOARD_STATS_CACHE["data"] is not None
+        and (now_ts - _DASHBOARD_STATS_CACHE["timestamp"]) < _DASHBOARD_STATS_TTL_SECONDS
+    ):
+        return _DASHBOARD_STATS_CACHE["data"]
+
     try:
-        # 1. Total registros monitoreados
-        total_monitoreados = db.query(func.count(EnrichmentProposal.id)).scalar() or 0
-
-        # 2. Metadatos enriquecidos (estado ENRIQUECIDO -> En_revision)
-        enriquecidos_query = (
-            db.query(EnrichmentProposal)
-            .join(Status)
-            .filter(Status.name == ProposalStatus.EN_REVISION)
+        # 1 y 2. Conteos por estado en una sola consulta agregada
+        status_counts_rows = (
+            db.query(Status.name, func.count(EnrichmentProposal.id))
+            .join(EnrichmentProposal, EnrichmentProposal.id_status == Status.id)
+            .group_by(Status.name)
+            .all()
         )
-        metadatos_enriquecidos = enriquecidos_query.count()
+        status_counts = {st_name: count for st_name, count in status_counts_rows}
+        total_monitoreados = sum(status_counts.values())
+        metadatos_enriquecidos = status_counts.get(ProposalStatus.EN_REVISION, 0)
 
-        # 3. Pendientes de validación (confianza / match_score < 0.8 / 80%)
+        # 3. Pendientes de validación (confianza / match_score < 0.8 / 80%) sin N+1
         candidate_uuid_set = set()
         try:
             low_candidates_raw = db.execute(text(
@@ -267,29 +282,50 @@ def get_dashboard_stats(
             )).fetchall()
             candidate_uuid_set = {str(r[0]) for r in low_candidates_raw if r[0]}
         except Exception as e_cm:
+            db.rollback()
             print(f"[DashboardStats] Advertencia consultando ms1_retrieval.candidate_match: {e_cm}")
 
-        pendientes_val_ids = set()
-        all_non_terminal = (
-            db.query(EnrichmentProposal)
-            .join(Status)
-            .filter(Status.name.notin_([
-                ProposalStatus.EN_REVISION, ProposalStatus.APROBADA,
-                ProposalStatus.DETECTADA, ProposalStatus.RECHAZADA, ProposalStatus.INVALIDADA
-            ]))
+        excluded_val_statuses = [
+            ProposalStatus.EN_REVISION, ProposalStatus.APROBADA,
+            ProposalStatus.DETECTADA, ProposalStatus.RECHAZADA, ProposalStatus.INVALIDADA
+        ]
+        non_terminal_rows = (
+            db.query(
+                EnrichmentProposal.id,
+                Status.name,
+                DSpaceItem.uuid_dspace,
+                case(
+                    (FieldProposal.final_value.isnot(None), FieldProposal.final_value),
+                    else_=FieldProposal.proposed_value,
+                ),
+            )
+            .join(Status, EnrichmentProposal.id_status == Status.id)
+            .outerjoin(DSpaceItem, EnrichmentProposal.id_dspace_item == DSpaceItem.id)
+            .outerjoin(
+                FieldProposal,
+                (FieldProposal.id_proposal == EnrichmentProposal.id)
+                & (FieldProposal.field_name == "metadatos_recuperados"),
+            )
+            .filter(Status.name.notin_(excluded_val_statuses))
             .all()
         )
-        for prop in all_non_terminal:
-            st_name = prop.status.name if prop.status else ""
-            d = proposal_to_queue_dict(prop)
-            rec = d.get("metadatos_recuperados") if isinstance(d.get("metadatos_recuperados"), dict) else {}
-            ms = rec.get("max_score")
+
+        pendientes_val_ids = set()
+        for prop_id, st_name, dspace_uuid, meta_raw in non_terminal_rows:
             if st_name == ProposalStatus.COINCIDENCIA_DUDOSA:
-                pendientes_val_ids.add(prop.id)
-            elif str(prop.id) in candidate_uuid_set or d.get("dspace_uuid") in candidate_uuid_set:
-                pendientes_val_ids.add(prop.id)
-            elif ms is not None and 0.0 < float(ms) < 0.8:
-                pendientes_val_ids.add(prop.id)
+                pendientes_val_ids.add(prop_id)
+                continue
+            if str(prop_id) in candidate_uuid_set or (dspace_uuid and dspace_uuid in candidate_uuid_set):
+                pendientes_val_ids.add(prop_id)
+                continue
+            if meta_raw and "max_score" in meta_raw:
+                try:
+                    rec = json.loads(meta_raw)
+                    ms = rec.get("max_score") if isinstance(rec, dict) else None
+                    if ms is not None and 0.0 < float(ms) < 0.8:
+                        pendientes_val_ids.add(prop_id)
+                except Exception:
+                    pass
 
         pendientes_validacion = len(pendientes_val_ids)
 
@@ -302,14 +338,37 @@ def get_dashboard_stats(
         else:
             porcentaje_completitud = 100.0
 
-        # 6. Tiempo promedio de ejecución por registro enriquecido
-        enriched_items = enriquecidos_query.all()
+        # 6. Tiempo promedio de ejecución por registro enriquecido (1 sola consulta escalar)
+        enriched_time_rows = (
+            db.query(
+                EnrichmentProposal.created_at,
+                EnrichmentProposal.updated_at,
+                case(
+                    (FieldProposal.final_value.isnot(None), FieldProposal.final_value),
+                    else_=FieldProposal.proposed_value,
+                ),
+            )
+            .join(Status, EnrichmentProposal.id_status == Status.id)
+            .outerjoin(
+                FieldProposal,
+                (FieldProposal.id_proposal == EnrichmentProposal.id)
+                & (FieldProposal.field_name == "metadatos_recuperados"),
+            )
+            .filter(Status.name == ProposalStatus.EN_REVISION)
+            .all()
+        )
         suma_segundos = 0.0
         count_tiempos = 0
 
-        for it in enriched_items:
-            d = proposal_to_queue_dict(it)
-            rec = d.get("metadatos_recuperados") if isinstance(d.get("metadatos_recuperados"), dict) else {}
+        for created_at, updated_at, meta_raw in enriched_time_rows:
+            rec = {}
+            if meta_raw and "tiempo_ejecucion" in meta_raw:
+                try:
+                    parsed = json.loads(meta_raw)
+                    if isinstance(parsed, dict):
+                        rec = parsed
+                except Exception:
+                    pass
             t_sec = rec.get("tiempo_ejecucion_segundos")
             t_ms = rec.get("tiempo_ejecucion_ms")
             if t_sec is not None and float(t_sec) > 0:
@@ -318,8 +377,8 @@ def get_dashboard_stats(
             elif t_ms is not None and float(t_ms) > 0:
                 suma_segundos += float(t_ms) / 1000.0
                 count_tiempos += 1
-            elif it.updated_at and it.created_at:
-                diff = (it.updated_at - it.created_at).total_seconds()
+            elif updated_at and created_at:
+                diff = (updated_at - created_at).total_seconds()
                 if 0.5 <= diff <= 300.0:
                     suma_segundos += diff
                     count_tiempos += 1
@@ -336,27 +395,157 @@ def get_dashboard_stats(
             prom_sec = 0.0
             tiempo_promedio = "--"
 
-        # 7. Distribución de metadatos incompletos (Donut Chart)
-        sin_abstract = 0
-        sin_kw = 0
-        sin_ocde = 0
-        sin_ods = 0
-        sin_rights = 0
+        # 7. Distribución de metadatos incompletos (Donut Chart) en 1 sola agregación SQL
+        eff_val = case(
+            (FieldProposal.final_value.isnot(None), FieldProposal.final_value),
+            else_=FieldProposal.proposed_value,
+        )
+        eff_trimmed = func.trim(func.coalesce(eff_val, ""))
+        eff_or_orig_trimmed = func.trim(
+            func.coalesce(func.nullif(eff_trimmed, ""), FieldProposal.original_dspace_value, "")
+        )
+        empty_tokens = ["", "[]", "{}", "null"]
 
-        all_props = db.query(EnrichmentProposal).all()
-        for prop in all_props:
-            d = proposal_to_queue_dict(prop)
-            fal_str = str(d.get("tipo_falencia") or "").upper()
-            if not d.get("abstract_enriquecido") or "SIN_ABSTRACT" in fal_str:
-                sin_abstract += 1
-            if not d.get("palabras_clave") or "SIN_PALABRAS_CLAVE" in fal_str:
-                sin_kw += 1
-            if not d.get("area_ocde") or "SIN_AREA_OCDE" in fal_str:
-                sin_ocde += 1
-            if not d.get("area_ods") or "SIN_AREA_ODS" in fal_str:
-                sin_ods += 1
-            if (not d.get("derechos_acceso") and not d.get("licencia")) or "SIN_DERECHOS" in fal_str or "SIN_LICENCIA" in fal_str:
-                sin_rights += 1
+        fp_agg = (
+            db.query(
+                FieldProposal.id_proposal.label("id_proposal"),
+                func.max(
+                    case(
+                        (FieldProposal.field_name == "tipo_falencia", func.upper(func.coalesce(eff_val, ""))),
+                        else_="",
+                    )
+                ).label("fal_str"),
+                func.max(
+                    case(
+                        (
+                            (FieldProposal.field_name == "dc.description.abstract")
+                            & (
+                                func.coalesce(
+                                    func.nullif(FieldProposal.final_value, ""),
+                                    func.nullif(FieldProposal.proposed_value, ""),
+                                ).isnot(None)
+                            ),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ).label("has_abstract"),
+                func.max(
+                    case(
+                        (
+                            (FieldProposal.field_name == "dc.subject")
+                            & (eff_trimmed.notin_(empty_tokens)),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ).label("has_kw"),
+                func.max(
+                    case(
+                        (
+                            (FieldProposal.field_name == "area_ocde")
+                            & (eff_trimmed.notin_(empty_tokens)),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ).label("has_ocde"),
+                func.max(
+                    case(
+                        (
+                            (FieldProposal.field_name == "area_ods")
+                            & (eff_trimmed.notin_(empty_tokens)),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ).label("has_ods"),
+                func.max(
+                    case(
+                        (
+                            FieldProposal.field_name.in_(["dc.rights.accessRights", "dc.rights.uri"])
+                            & (eff_or_orig_trimmed.notin_(empty_tokens)),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ).label("has_rights"),
+            )
+            .filter(
+                FieldProposal.field_name.in_([
+                    "tipo_falencia",
+                    "dc.description.abstract",
+                    "dc.subject",
+                    "area_ocde",
+                    "area_ods",
+                    "dc.rights.accessRights",
+                    "dc.rights.uri",
+                ])
+            )
+            .group_by(FieldProposal.id_proposal)
+            .subquery()
+        )
+
+        fal_col = func.coalesce(fp_agg.c.fal_str, "")
+        donut_counts = (
+            db.query(
+                func.coalesce(
+                    func.sum(
+                        case(
+                            ((func.coalesce(fp_agg.c.has_abstract, 0) == 0) | fal_col.like("%SIN_ABSTRACT%"), 1),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            ((func.coalesce(fp_agg.c.has_kw, 0) == 0) | fal_col.like("%SIN_PALABRAS_CLAVE%"), 1),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            ((func.coalesce(fp_agg.c.has_ocde, 0) == 0) | fal_col.like("%SIN_AREA_OCDE%"), 1),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            ((func.coalesce(fp_agg.c.has_ods, 0) == 0) | fal_col.like("%SIN_AREA_ODS%"), 1),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                (func.coalesce(fp_agg.c.has_rights, 0) == 0)
+                                | fal_col.like("%SIN_DERECHOS%")
+                                | fal_col.like("%SIN_LICENCIA%"),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ),
+            )
+            .select_from(EnrichmentProposal)
+            .outerjoin(fp_agg, fp_agg.c.id_proposal == EnrichmentProposal.id)
+            .one()
+        )
+
+        sin_abstract, sin_kw, sin_ocde, sin_ods, sin_rights = (int(x or 0) for x in donut_counts)
 
         total_faltantes = sin_abstract + sin_kw + sin_ocde + sin_ods + sin_rights or 1
         donut_data = [
@@ -397,7 +586,7 @@ def get_dashboard_stats(
         except Exception as e_log:
             print(f"[DashboardStats] Advertencia consultando actividad reciente de auditoría en MS3: {e_log}")
 
-        return {
+        result = {
             "total_monitoreados": total_monitoreados,
             "registros_incompletos": registros_incompletos,
             "metadatos_enriquecidos": metadatos_enriquecidos,
@@ -409,6 +598,9 @@ def get_dashboard_stats(
             "bar_data": bar_data,
             "recent_activity": recent_activity
         }
+        _DASHBOARD_STATS_CACHE["timestamp"] = time.monotonic()
+        _DASHBOARD_STATS_CACHE["data"] = result
+        return result
     except Exception as err:
         print(f"[DashboardStats] Error crítico generando estadísticas del Dashboard:")
         traceback.print_exc()

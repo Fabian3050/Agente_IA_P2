@@ -38,8 +38,15 @@ def list_all_audit_logs(
     db: Session = Depends(get_db)
 ):
     """Retorna los registros globales de auditoría inmutable (INSERT-only)."""
-    from models import AuditLog
-    entries = db.query(AuditLog).order_by(AuditLog.timestamp.desc()).limit(limit).all()
+    from sqlalchemy.orm import joinedload
+    from models import AuditLog, User
+    entries = (
+        db.query(AuditLog)
+        .options(joinedload(AuditLog.user).joinedload(User.role))
+        .order_by(AuditLog.timestamp.desc())
+        .limit(limit)
+        .all()
+    )
     return [
         {
             "id": str(e.id),
