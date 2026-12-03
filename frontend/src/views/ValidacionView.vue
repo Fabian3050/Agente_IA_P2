@@ -114,12 +114,12 @@
                 </p>
               </td>
             </tr>
-            <tr
-              v-else
-              v-for="row in paginatedRecords"
-              :key="row.id"
-              class="border-b border-gray-50 hover:bg-gray-50/50 transition-colors"
-            >
+            <template v-else>
+              <tr
+                v-for="row in paginatedRecords"
+                :key="row.fullId || row.id"
+                class="border-b border-gray-50 hover:bg-gray-50/50 transition-colors"
+              >
               <td class="px-4 py-3.5 max-w-[240px]">
                 <span class="text-xs font-mono font-bold text-[#1565C0]">#{{ row.id }}</span>
                 <p class="text-xs font-medium text-[#1a2332] truncate mt-0.5" :title="row.title">{{ row.title }}</p>
@@ -197,6 +197,7 @@
                 </div>
               </td>
             </tr>
+            </template>
           </tbody>
         </table>
       </div>
@@ -556,9 +557,9 @@ const loadProposals = async () => {
         fullId: p.fullId || p.id,
         rawId: p.id,
         dspace_uuid: p.dspace_uuid || '',
-        title: p.title || 'Publicación Científica',
+        title: String(p.title || 'Publicación Científica'),
         doi: p.doi || p.candidate_doi || '',
-        campo: p.campo || 'Metadatos externos',
+        campo: String(p.campo || 'Metadatos externos'),
         camposLista: buildCamposLista(p),
         propuestaIA: p.propuestaIA || 'Valor propuesto por fuente externa',
         fuenteHerramienta: p.fuenteHerramienta || 'Fuente Académica',
@@ -581,9 +582,10 @@ const loadProposals = async () => {
     } else {
       validationRecords.value = []
     }
-  } catch (err) {
+  } catch (err: any) {
     console.error('Error cargando registros reales de validación:', err)
     validationRecords.value = []
+    showToast(`No se pudieron cargar los registros pendientes de validación: ${err?.response?.data?.detail || err?.message || 'Error de conexión con MS4'}`, 'error')
   } finally {
     loading.value = false
   }

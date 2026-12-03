@@ -62,15 +62,10 @@ export const proposalService = {
   },
 
   async getValidationRecords(orcid?: string): Promise<any[]> {
-    try {
-      const res = await ms4Client.get('/dspace/validation-records', {
-        params: orcid ? { orcid } : undefined
-      })
-      return Array.isArray(res.data) ? res.data : []
-    } catch (err) {
-      console.error('Error obteniendo validation-records desde BD:', err)
-      return []
-    }
+    const res = await ms4Client.get('/dspace/validation-records', {
+      params: orcid ? { orcid } : undefined
+    })
+    return Array.isArray(res.data) ? res.data : []
   },
 
   async validateRecord(itemId: string | number, userId?: string): Promise<any> {

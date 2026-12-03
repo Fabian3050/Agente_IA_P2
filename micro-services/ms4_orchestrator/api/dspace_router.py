@@ -287,6 +287,7 @@ def get_dashboard_stats(
 
         excluded_val_statuses = [
             ProposalStatus.EN_REVISION, ProposalStatus.APROBADA,
+            ProposalStatus.EXPORTADA, ProposalStatus.CERRADA,
             ProposalStatus.DETECTADA, ProposalStatus.RECHAZADA, ProposalStatus.INVALIDADA
         ]
         non_terminal_rows = (
@@ -790,11 +791,12 @@ def get_validation_records(
     db: Session = Depends(get_db)
 ):
     """
-    Retorna los registros que requieren validación manual debido a que el match_score
-    o puntaje de confianza en candidate_match es menor al 80% (0.8).
+    Retorna los registros que requieren validación manual debido a que están en
+    COINCIDENCIA_DUDOSA o su match_score en candidate_match es menor al 80% (0.8).
     Si se proporciona un ORCID (Perfil Académico), filtra exclusivamente las publicaciones asociadas.
     """
     from sqlalchemy import text
+    from sqlalchemy.orm import joinedload, selectinload
 
     scores_by_uuid = {}
     try:
@@ -808,13 +810,34 @@ def get_validation_records(
             if uid_str not in scores_by_uuid or score > scores_by_uuid[uid_str]:
                 scores_by_uuid[uid_str] = score
     except Exception as e_cm:
-        print(f"[ValidationRecords] Advertencia consultando ms1_retrieval.candidate_match: {e_cm}")
+        db.rollback()
+        print(f"[ValidationRecords] Advertencia consultando ms1_retrieval.candidate_match (id_proposal): {e_cm}")
+        try:
+            low_candidates_raw = db.execute(text(
+                "SELECT id_item_enrichment, match_score FROM ms1_retrieval.candidate_match WHERE match_score > 0.0 AND match_score < 0.8"
+            )).fetchall()
+            for r in low_candidates_raw:
+                uid_str = str(r[0])
+                score = float(r[1])
+                if uid_str not in scores_by_uuid or score > scores_by_uuid[uid_str]:
+                    scores_by_uuid[uid_str] = score
+        except Exception as e_cm2:
+            db.rollback()
+            print(f"[ValidationRecords] Advertencia fallback candidate_match (id_item_enrichment): {e_cm2}")
 
     items = (
         db.query(EnrichmentProposal)
+        .options(
+            joinedload(EnrichmentProposal.dspace_item),
+            joinedload(EnrichmentProposal.status),
+            selectinload(EnrichmentProposal.field_proposals),
+            selectinload(EnrichmentProposal.fundings),
+            selectinload(EnrichmentProposal.jobs),
+        )
         .join(Status)
         .filter(Status.name.notin_([
             ProposalStatus.EN_REVISION, ProposalStatus.APROBADA,
+            ProposalStatus.EXPORTADA, ProposalStatus.CERRADA,
             ProposalStatus.DETECTADA, ProposalStatus.RECHAZADA, ProposalStatus.INVALIDADA
         ]))
         .all()
@@ -829,10 +852,11 @@ def get_validation_records(
         rec = d.get("metadatos_recuperados") if isinstance(d.get("metadatos_recuperados"), dict) else {}
         if score is None and rec.get("max_score") is not None:
             ms = float(rec.get("max_score", 0.0) or 0.0)
-            if 0.0 < ms < 0.8:
+            if ms > 0.0:
                 score = ms
 
-        is_pending = (prop.status and prop.status.name == ProposalStatus.COINCIDENCIA_DUDOSA) or (score is not None and score < 0.8)
+        is_doubtful_status = bool(prop.status and prop.status.name == ProposalStatus.COINCIDENCIA_DUDOSA)
+        is_pending = is_doubtful_status or (score is not None and 0.0 < score < 0.8)
 
         if is_pending:
             item_orcid = rec.get("orcid") or rec.get("author_orcid")
@@ -919,6 +943,7 @@ def validate_record(
     item.updated_at = datetime.utcnow()
     db.commit()
     db.refresh(item)
+    _DASHBOARD_STATS_CACHE["data"] = None
     d = proposal_to_queue_dict(item)
 
     try:
