@@ -195,11 +195,12 @@ class MS4Orchestrator:
         consolidated = payload.get("consolidated") or {}
 
         if outcome == "COINCIDENCIA_DUDOSA":
+            if consolidated:
+                self._apply_consolidated_metadata(db, proposal, consolidated)
             self._transition_status(db, proposal, ProposalStatus.COINCIDENCIA_DUDOSA, "MS1_coincidencia_dudosa")
             if job:
                 job.status = "Completado"
-                job.last_error = "Coincidencia dudosa: derivar a curador"
-            self._transition_status(db, proposal, ProposalStatus.EN_REVISION, "Derivar_curador")
+                job.last_error = "Coincidencia dudosa: derivar a validación manual"
             db.commit()
             return
 
@@ -318,10 +319,11 @@ class MS4Orchestrator:
             consolidated = res_ms1.get("consolidated", {})
 
             if outcome == "COINCIDENCIA_DUDOSA":
+                if consolidated:
+                    self._apply_consolidated_metadata(db, proposal, consolidated)
                 self._transition_status(db, proposal, ProposalStatus.COINCIDENCIA_DUDOSA, "MS1_coincidencia_dudosa")
                 job.status = "Completado"
-                job.last_error = "Coincidencia dudosa: derivar a curador"
-                self._transition_status(db, proposal, ProposalStatus.EN_REVISION, "Derivar_curador")
+                job.last_error = "Coincidencia dudosa: derivar a validación manual"
                 db.commit()
                 return {"status": "COINCIDENCIA_DUDOSA"}
 

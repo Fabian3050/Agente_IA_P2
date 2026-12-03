@@ -229,7 +229,8 @@ class EnrichmentService:
 
             upsert_field_proposal(db, item, "metadatos_recuperados", proposed_value=metadatos_recuperados_payload, source=src_label)
 
-            if max_score > 0.0 and max_score < 0.8:
+            ms1_outcome = res_ms1.get("outcome") if isinstance(res_ms1, dict) else None
+            if ms1_outcome == "COINCIDENCIA_DUDOSA" or (max_score > 0.0 and max_score < 0.8):
                 set_proposal_status(db, item, ProposalStatus.COINCIDENCIA_DUDOSA, "Match_dudoso")
                 job.status = "Completado"
             elif abstract_encontrado or keywords_acumuladas or area_ocde_val or area_ods_val or updated_dict.get("abstract_enriquecido"):
