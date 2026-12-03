@@ -19,8 +19,9 @@
             </div>
             <div class="flex-1 min-w-0">
               <p class="text-xs text-[#6b7a90] leading-tight mb-1">{{ kpi.label }}</p>
-              <p class="text-2xl font-semibold" :style="{ color: kpi.color }">{{ kpi.value }}</p>
-              <div v-if="kpi.progress" class="mt-2 h-1.5 bg-gray-100 rounded-full overflow-hidden">
+              <div v-if="loading" class="h-7 w-20 bg-gray-200 rounded animate-pulse my-0.5" />
+              <p v-else class="text-2xl font-semibold" :style="{ color: kpi.color }">{{ kpi.value }}</p>
+              <div v-if="kpi.progress !== undefined && !loading" class="mt-2 h-1.5 bg-gray-100 rounded-full overflow-hidden">
                 <div
                   class="h-full rounded-full transition-all duration-500"
                   :style="{ width: `${kpi.progress}%`, background: kpi.color }"
@@ -114,33 +115,44 @@
           </span>
         </div>
         <div class="flex flex-col gap-0">
+          <div v-if="loading" class="space-y-3 py-2">
+            <div v-for="n in 4" :key="n" class="flex gap-3 py-2 border-b border-gray-50 last:border-0">
+              <div class="w-4 h-4 rounded-full bg-gray-200 animate-pulse flex-shrink-0 mt-0.5" />
+              <div class="flex-1 space-y-1.5">
+                <div class="h-3 bg-gray-200 rounded animate-pulse w-5/6" />
+                <div class="h-2.5 bg-gray-100 rounded animate-pulse w-2/3" />
+              </div>
+            </div>
+          </div>
           <div
-            v-if="recentActivity.length === 0"
+            v-else-if="recentActivity.length === 0"
             class="py-8 text-center text-xs text-[#6b7a90]"
           >
             No hay actividad reciente registrada en la base de datos.
           </div>
-          <div
-            v-for="(item, i) in recentActivity"
-            :key="i"
-            class="flex gap-3 py-3 border-b border-gray-50 last:border-0"
-          >
-            <component
-              :is="item.icon"
-              :size="15"
-              :style="{ color: item.color, flexShrink: 0, marginTop: '2px' }"
-            />
-            <div class="flex-1 min-w-0">
-              <p class="text-xs text-[#1a2332] leading-snug">{{ item.text }}</p>
-              <div class="flex items-center gap-1.5 mt-1">
-                <span class="text-[11px] text-[#6b7a90]">{{ item.date }}</span>
-                <span class="w-1 h-1 rounded-full bg-gray-400"></span>
-                <span class="text-[11px] text-[#6b7a90]">{{ item.time }}</span>
-                <span class="w-1 h-1 rounded-full bg-gray-400"></span>
-                <span class="text-[11px] text-[#6b7a90] truncate">{{ item.user }}</span>
+          <template v-else>
+            <div
+              v-for="(item, i) in recentActivity"
+              :key="i"
+              class="flex gap-3 py-3 border-b border-gray-50 last:border-0"
+            >
+              <component
+                :is="item.icon"
+                :size="15"
+                :style="{ color: item.color, flexShrink: 0, marginTop: '2px' }"
+              />
+              <div class="flex-1 min-w-0">
+                <p class="text-xs text-[#1a2332] leading-snug">{{ item.text }}</p>
+                <div class="flex items-center gap-1.5 mt-1">
+                  <span class="text-[11px] text-[#6b7a90]">{{ item.date }}</span>
+                  <span class="w-1 h-1 rounded-full bg-gray-400"></span>
+                  <span class="text-[11px] text-[#6b7a90]">{{ item.time }}</span>
+                  <span class="w-1 h-1 rounded-full bg-gray-400"></span>
+                  <span class="text-[11px] text-[#6b7a90] truncate">{{ item.user }}</span>
+                </div>
               </div>
             </div>
-          </div>
+          </template>
         </div>
       </Card>
     </aside>
@@ -161,7 +173,6 @@ import {
 import Card from '../components/common/Card.vue'
 import SectionHeader from '../components/common/SectionHeader.vue'
 import { proposalService } from '../services/proposalService'
-import { auditService } from '../services/auditService'
 import type { Page } from '../types'
 
 defineEmits<{

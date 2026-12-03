@@ -115,7 +115,7 @@ class MS3Client:
     def get_recent_activity_sync(self, limit: int = 10) -> list:
         url = f"{MS3_URL.rstrip('/')}/audit/?limit={limit}"
         try:
-            with httpx.Client(timeout=5.0) as client:
+            with httpx.Client(timeout=2.5) as client:
                 resp = client.get(url)
                 if resp.status_code == 200:
                     return resp.json()

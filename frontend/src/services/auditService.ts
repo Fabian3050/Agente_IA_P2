@@ -16,9 +16,11 @@ export interface RealAuditLog {
 }
 
 export const auditService = {
-  async getAuditLogs(): Promise<RealAuditLog[]> {
+  async getAuditLogs(limit?: number): Promise<RealAuditLog[]> {
     try {
-      const res = await ms3Client.get<RealAuditLog[]>('/audit/')
+      const res = await ms3Client.get<RealAuditLog[]>('/audit/', {
+        params: limit ? { limit } : undefined
+      })
       return Array.isArray(res.data) ? res.data : []
     } catch {
       return []

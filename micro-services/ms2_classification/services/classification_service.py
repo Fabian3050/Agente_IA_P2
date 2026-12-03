@@ -17,7 +17,7 @@ from services.ocde_service import (
 )
 from services.ods_service import get_ods_areas_formatted
 
-MODEL_VERSION = os.getenv("OLLAMA_MODEL", "llama3.2")
+MODEL_VERSION = os.getenv("OLLAMA_MODEL", "llama3.1")
 PROMPT_VERSION = "v3.0-hierarchical"
 
 

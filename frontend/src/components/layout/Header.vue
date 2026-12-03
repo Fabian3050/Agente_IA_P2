@@ -104,7 +104,7 @@ const notifications = ref<{ text: string; time: string; color: string }[]>([])
 
 onMounted(async () => {
   try {
-    const logs = await auditService.getAuditLogs()
+    const logs = await auditService.getAuditLogs(5)
     notifications.value = (logs || []).slice(0, 5).map(l => ({
       text: `${l.action}${l.item_id ? ` · Ítem ${l.item_id}` : ''}${l.user_name ? ` (${l.user_name})` : ''}`,
       time: l.timestamp ? new Date(l.timestamp).toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' }) : 'Reciente',
