@@ -297,6 +297,30 @@ class TestIntegrationV3(unittest.TestCase):
         self.assertEqual(prop.status.name, ProposalStatus.EN_RECUPERACION)
         self.assertIn("CREADA_Y_EN_RECUPERACION", msg)
 
+    def test_invalid_state_transition_raises(self):
+        _pa = import_service_module("ms4_orchestrator", "services.proposal_adapter")
+        _, prop = self._create_proposal("uuid-illegal-001", ProposalStatus.CERRADA, title="Cerrada")
+        self.db.commit()
+        with self.assertRaises(_pa.InvalidStateTransitionError):
+            _pa.transition_proposal(self.db, prop, ProposalStatus.DETECTADA, "Intento_ilegal")
+
+    def test_coincidencia_dudosa_stops_for_curator(self):
+        _, prop = self._create_proposal("uuid-dubious-001", ProposalStatus.EN_RECUPERACION, title="Ambigua")
+        self.db.commit()
+        self.orchestrator.handle_retrieval_response(self.db, {
+            "item_id": str(prop.id),
+            "outcome": "COINCIDENCIA_DUDOSA",
+            "consolidated": {},
+        })
+        self.db.refresh(prop)
+        self.assertEqual(prop.status.name, ProposalStatus.COINCIDENCIA_DUDOSA)
+
+    def test_invalidada_maps_to_invalidado_ui(self):
+        _pa = import_service_module("ms4_orchestrator", "services.proposal_adapter")
+        _, prop = self._create_proposal("uuid-inv-ui-001", ProposalStatus.INVALIDADA, title="Invalidada")
+        self.db.commit()
+        self.assertEqual(_pa.v4_to_ui_estado(prop), "INVALIDADO")
+
 
 if __name__ == "__main__":
     unittest.main()

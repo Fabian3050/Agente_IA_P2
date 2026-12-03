@@ -198,8 +198,7 @@ class MS4Orchestrator:
             self._transition_status(db, proposal, ProposalStatus.COINCIDENCIA_DUDOSA, "MS1_coincidencia_dudosa")
             if job:
                 job.status = "Completado"
-                job.last_error = "Coincidencia dudosa: derivar a curador"
-            self._transition_status(db, proposal, ProposalStatus.EN_REVISION, "Derivar_curador")
+                job.last_error = "Coincidencia dudosa: pendiente de validación humana"
             db.commit()
             return
 
@@ -320,8 +319,7 @@ class MS4Orchestrator:
             if outcome == "COINCIDENCIA_DUDOSA":
                 self._transition_status(db, proposal, ProposalStatus.COINCIDENCIA_DUDOSA, "MS1_coincidencia_dudosa")
                 job.status = "Completado"
-                job.last_error = "Coincidencia dudosa: derivar a curador"
-                self._transition_status(db, proposal, ProposalStatus.EN_REVISION, "Derivar_curador")
+                job.last_error = "Coincidencia dudosa: pendiente de validación humana"
                 db.commit()
                 return {"status": "COINCIDENCIA_DUDOSA"}
 

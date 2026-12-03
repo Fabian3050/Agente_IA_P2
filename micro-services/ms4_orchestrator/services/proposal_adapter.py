@@ -23,7 +23,7 @@ V4_TO_UI_ESTADO = {
     ProposalStatus.EXPORTADA: "SINCRONIZADO_DSPACE",
     ProposalStatus.CERRADA: "SINCRONIZADO_DSPACE",
     ProposalStatus.RECHAZADA: "RECHAZADO",
-    ProposalStatus.INVALIDADA: "RECHAZADO",
+    ProposalStatus.INVALIDADA: "INVALIDADO",
 }
 
 UI_TO_V4_ESTADOS = {
@@ -37,8 +37,64 @@ UI_TO_V4_ESTADOS = {
     "APROBADO": [ProposalStatus.APROBADA],
     "SINCRONIZADO_DSPACE": [ProposalStatus.EXPORTADA, ProposalStatus.CERRADA],
     "EXPORTADO": [ProposalStatus.EXPORTADA],
-    "RECHAZADO": [ProposalStatus.RECHAZADA, ProposalStatus.INVALIDADA],
+    "RECHAZADO": [ProposalStatus.RECHAZADA],
+    "INVALIDADO": [ProposalStatus.INVALIDADA],
     "ERROR": [ProposalStatus.EN_REVISION],
+}
+
+
+class InvalidStateTransitionError(ValueError):
+    """Error lanzado cuando se intenta una transición de estado ilegal en EnrichmentProposal."""
+    pass
+
+
+ALLOWED_TRANSITIONS = {
+    ProposalStatus.DETECTADA: {
+        ProposalStatus.EN_RECUPERACION,
+        ProposalStatus.COINCIDENCIA_DUDOSA,
+        ProposalStatus.EN_CLASIFICACION,
+        ProposalStatus.EN_REVISION,
+        ProposalStatus.RECHAZADA,
+        ProposalStatus.INVALIDADA,
+    },
+    ProposalStatus.EN_RECUPERACION: {
+        ProposalStatus.COINCIDENCIA_DUDOSA,
+        ProposalStatus.EN_CLASIFICACION,
+        ProposalStatus.EN_REVISION,
+        ProposalStatus.RECHAZADA,
+        ProposalStatus.INVALIDADA,
+    },
+    ProposalStatus.COINCIDENCIA_DUDOSA: {
+        ProposalStatus.EN_RECUPERACION,
+        ProposalStatus.EN_CLASIFICACION,
+        ProposalStatus.EN_REVISION,
+        ProposalStatus.RECHAZADA,
+        ProposalStatus.INVALIDADA,
+    },
+    ProposalStatus.EN_CLASIFICACION: {
+        ProposalStatus.EN_REVISION,
+        ProposalStatus.RECHAZADA,
+        ProposalStatus.INVALIDADA,
+    },
+    ProposalStatus.EN_REVISION: {
+        ProposalStatus.APROBADA,
+        ProposalStatus.RECHAZADA,
+        ProposalStatus.INVALIDADA,
+        ProposalStatus.DETECTADA,
+    },
+    ProposalStatus.APROBADA: {
+        ProposalStatus.EXPORTADA,
+        ProposalStatus.RECHAZADA,
+        ProposalStatus.INVALIDADA,
+    },
+    ProposalStatus.EXPORTADA: {
+        ProposalStatus.CERRADA,
+        ProposalStatus.APROBADA,
+        ProposalStatus.INVALIDADA,
+    },
+    ProposalStatus.INVALIDADA: set(),
+    ProposalStatus.RECHAZADA: set(),
+    ProposalStatus.CERRADA: set(),
 }
 
 
@@ -67,9 +123,17 @@ def transition_proposal(
 ) -> Status:
     """
     Método único de transición de estado para EnrichmentProposal.
-    Garantiza proposal.is_active = not target_status.is_terminal dentro de la misma transacción.
+    Valida ALLOWED_TRANSITIONS y garantiza proposal.is_active = not target_status.is_terminal.
     """
     old_id = proposal.id_status
+    old_status = proposal.status or (db.query(Status).filter(Status.id == old_id).first() if old_id else None)
+    if old_status and old_status.name != target_status_name:
+        allowed = ALLOWED_TRANSITIONS.get(old_status.name, set())
+        if target_status_name not in allowed:
+            raise InvalidStateTransitionError(
+                f"Transición ilegal de '{old_status.name}' a '{target_status_name}' (evento: {trigger_event})."
+            )
+
     target_status = get_or_create_status(db, target_status_name)
     proposal.is_active = not target_status.is_terminal
     if old_id != target_status.id:
