@@ -31,7 +31,7 @@ class MS1RetrievalWorker:
             db.refresh(src)
         return src
 
-    def _get_external_source_id(self, db: Session, source_name: str) -> int:
+    def _get_external_source_id(self, db: Session, source_name: str) -> uuid.UUID:
         return self._get_external_source(db, source_name).id
 
     async def execute_retrieval(

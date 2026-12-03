@@ -32,7 +32,7 @@ class ExternalAPISource(Base):
     __tablename__ = "external_api_source"
     __table_args__ = {"schema": "ms1_retrieval", "extend_existing": True}
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
+    id = Column(Uuid, primary_key=True, default=uuid.uuid4)
     name = Column(String(100), unique=True, nullable=False)
     base_url = Column(String(255), nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
@@ -46,7 +46,7 @@ class CandidateMatch(Base):
 
     id = Column(Uuid, primary_key=True, default=uuid.uuid4)
     id_proposal = Column(Uuid, nullable=False, index=True)
-    id_external_source = Column(Integer, ForeignKey("ms1_retrieval.external_api_source.id"), nullable=False)
+    id_external_source = Column(Uuid, ForeignKey("ms1_retrieval.external_api_source.id"), nullable=False)
     candidate_doi = Column(String(150), nullable=True)
     match_score = Column(Float, nullable=True)
     query_result = Column(String(50), nullable=False)

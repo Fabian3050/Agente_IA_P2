@@ -2,19 +2,21 @@ import os
 import sys
 import unittest
 
-sys.path.insert(0, os.path.abspath("services/ms1_retrieval"))
-sys.path.insert(0, os.path.abspath("."))
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
+from tests.test_utils import import_service_module
 from unittest.mock import MagicMock
-from app.models.metadata_model import MetadataResponse
-from services.ms1_retrieval.services.retrieval_service import MS1RetrievalWorker
-from app.services.retrieval_service import MetadataRetrievalServiceMS1
+
+MetadataResponse = import_service_module("ms1_retrieval", "models.metadata_model").MetadataResponse
+MS1RetrievalWorker = import_service_module("ms1_retrieval", "services.retrieval_service").MS1RetrievalWorker
 
 
 class TestCandidateSelectionRanking(unittest.TestCase):
     def setUp(self):
         self.worker_ms1 = MS1RetrievalWorker()
-        self.service_monolith = MetadataRetrievalServiceMS1()
+        self.service_monolith = self.worker_ms1
 
         # Metadatos simulados del caso real del usuario
         self.meta_crossref_low_conf = MetadataResponse(
@@ -90,7 +92,7 @@ class TestCandidateSelectionRanking(unittest.TestCase):
         )
         self.assertEqual(ranked, ["Europe PMC"])
 
-        consolidated = self.service_monolith._consolidate_metadata(
+        consolidated = self.service_monolith._consolidate(
             results_by_source,
             best_doi=None,
             match_scores=match_scores
@@ -190,45 +192,44 @@ class TestCandidateSelectionRanking(unittest.TestCase):
         100% cuando los 6 metadatos están presentes (financiamiento, resumen,
         palabras clave, área ocde, área ods, derechos de acceso).
         """
-        from services.ms4_orchestrator.api.dspace_router import calculate_record_completitud
-        from services.ms4_orchestrator.models import DSpaceEnrichmentQueue
+        calculate_record_completitud = import_service_module("ms4_orchestrator", "api.dspace_router").calculate_record_completitud
 
         # Caso 1: Los 6 metadatos presentes -> 100%
-        item_full = DSpaceEnrichmentQueue(
-            id=1,
-            dspace_uuid="uuid-1",
-            titulo="Test Full",
-            abstract_enriquecido="Resumen enriquecido completo con suficiente longitud.",
-            palabras_clave=["oncología", "melanoma"],
-            fuente_financiamiento=["FONDECYT 123456"],
-            derechos_acceso="openAccess",
-            area_ocde=["3. Ciencias Médicas"],
-            area_ods=["ODS 3: Salud"],
-            tipo_falencia="SIN_ABSTRACT"
-        )
+        item_full = {
+            "id": 1,
+            "dspace_uuid": "uuid-1",
+            "titulo": "Test Full",
+            "abstract_enriquecido": "Resumen enriquecido completo con suficiente longitud.",
+            "palabras_clave": ["oncología", "melanoma"],
+            "fuente_financiamiento": ["FONDECYT 123456"],
+            "derechos_acceso": "openAccess",
+            "area_ocde": ["3. Ciencias Médicas"],
+            "area_ods": ["ODS 3: Salud"],
+            "tipo_falencia": "SIN_ABSTRACT"
+        }
         comp, comp_pre = calculate_record_completitud(item_full)
         self.assertEqual(comp, 100)
 
         # Caso 2: 3 metadatos presentes (resumen, keywords, derechos de acceso) -> 50%
-        item_half = DSpaceEnrichmentQueue(
-            id=2,
-            dspace_uuid="uuid-2",
-            titulo="Test Half",
-            abstract_enriquecido="Resumen enriquecido completo con suficiente longitud.",
-            palabras_clave=["oncología"],
-            derechos_acceso="closedAccess",
-            tipo_falencia="SIN_FINANCIAMIENTO"
-        )
+        item_half = {
+            "id": 2,
+            "dspace_uuid": "uuid-2",
+            "titulo": "Test Half",
+            "abstract_enriquecido": "Resumen enriquecido completo con suficiente longitud.",
+            "palabras_clave": ["oncología"],
+            "derechos_acceso": "closedAccess",
+            "tipo_falencia": "SIN_FINANCIAMIENTO"
+        }
         comp_half, comp_pre_half = calculate_record_completitud(item_half)
         self.assertEqual(comp_half, 50)  # 3/6 = 50%
 
         # Caso 3: Registro vacío sin ningún metadato enriquecido -> 0%
-        item_empty = DSpaceEnrichmentQueue(
-            id=3,
-            dspace_uuid="uuid-3",
-            titulo="Test Empty",
-            tipo_falencia="SIN_ABSTRACT, SIN_FINANCIAMIENTO, SIN_PALABRAS_CLAVE, SIN_DERECHOS_ACCESO"
-        )
+        item_empty = {
+            "id": 3,
+            "dspace_uuid": "uuid-3",
+            "titulo": "Test Empty",
+            "tipo_falencia": "SIN_ABSTRACT, SIN_FINANCIAMIENTO, SIN_PALABRAS_CLAVE, SIN_DERECHOS_ACCESO"
+        }
         comp_empty, _ = calculate_record_completitud(item_empty)
         self.assertEqual(comp_empty, 0)
 

@@ -8,21 +8,13 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-SERVICES_DIR = os.path.join(PROJECT_ROOT, "services")
-if SERVICES_DIR not in sys.path:
-    sys.path.insert(0, SERVICES_DIR)
+from tests.test_utils import import_service_module
 
-MS1_DIR = os.path.join(PROJECT_ROOT, "services", "ms1_retrieval")
-if MS1_DIR not in sys.path:
-    sys.path.insert(0, MS1_DIR)
-
-from services.ms1_retrieval.clients.semantic_scholar_client import (
-    get_by_exact_title_semantic_scholar,
-    search_semantic_scholar,
-    _parse_semantic_scholar_item
-)
-from services.ms1_retrieval.models.metadata_model import MetadataResponse
-from services.ms4_orchestrator.models import DSpaceEnrichmentQueue
+_s2_client = import_service_module("ms1_retrieval", "clients.semantic_scholar_client")
+get_by_exact_title_semantic_scholar = _s2_client.get_by_exact_title_semantic_scholar
+search_semantic_scholar = _s2_client.search_semantic_scholar
+_parse_semantic_scholar_item = _s2_client._parse_semantic_scholar_item
+MetadataResponse = import_service_module("ms1_retrieval", "models.metadata_model").MetadataResponse
 
 
 class TestSemanticScholarExactTitle(unittest.IsolatedAsyncioTestCase):
@@ -71,7 +63,8 @@ class TestSemanticScholarExactTitle(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.source, "semanticscholar")
             self.assertIn("Ashish Vaswani", result.authors)
             self.assertTrue(result.abstract.startswith("The dominant sequence"))
-            self.assertEqual(result.keywords, ["Computer Science"])
+            self.assertIsNone(result.author_keywords)
+            self.assertEqual(result.automated_concepts, ["Computer Science"])
             self.assertEqual(result.oa_status, "GOLD")
 
             # Verifica que la URL llamada sea exactamente /paper/search/match
@@ -123,7 +116,8 @@ class TestSemanticScholarExactTitle(unittest.IsolatedAsyncioTestCase):
         Verifica que MS1RetrievalWorker priorice get_by_exact_title_semantic_scholar
         al consultar Semantic Scholar por título.
         """
-        from services.ms1_retrieval.services.retrieval_service import MS1RetrievalWorker
+        _ret_mod = import_service_module("ms1_retrieval", "services.retrieval_service")
+        MS1RetrievalWorker = _ret_mod.MS1RetrievalWorker
 
         worker = MS1RetrievalWorker()
         mock_db = MagicMock()
@@ -134,12 +128,13 @@ class TestSemanticScholarExactTitle(unittest.IsolatedAsyncioTestCase):
             doi="10.1016/solar.2023",
             source="semanticscholar",
             abstract="High efficiency solar cells...",
-            keywords=["Renewable Energy"]
+            automated_concepts=["Renewable Energy"]
         )
 
-        with patch("services.ms1_retrieval.services.retrieval_service.get_by_exact_title_semantic_scholar", new_callable=AsyncMock) as mock_exact:
+        with patch.object(_ret_mod, "get_by_exact_title_semantic_scholar", new_callable=AsyncMock) as mock_exact:
             mock_exact.return_value = mock_meta
-            with patch.object(worker, "_get_external_source_id", return_value=1):
+            import uuid
+            with patch.object(worker, "_get_external_source_id", return_value=uuid.uuid4()):
                 res = await worker.execute_retrieval(
                     item_id="00000000-0000-0000-0000-000000000001",
                     doi=None,
@@ -154,48 +149,62 @@ class TestSemanticScholarExactTitle(unittest.IsolatedAsyncioTestCase):
 
     async def test_enrichment_service_queue_enrichment_via_exact_semantic_scholar(self):
         """
-        Verifica que al enriquecer un ítem de la cola (DSpaceEnrichmentQueue) que carece de abstract,
-        la coincidencia exacta de título en Semantic Scholar recupere y persista abstract, DOI y keywords.
+        Verifica que al enriquecer una propuesta EnrichmentProposal que carece de abstract,
+        la coincidencia exacta de título en Semantic Scholar recupere abstract, DOI y concepts.
         """
-        from app.services.enrichment_service import EnrichmentService
+        import uuid
+        _ms4_models = import_service_module("ms4_orchestrator", "models")
+        DSpaceItem = _ms4_models.DSpaceItem
+        EnrichmentProposal = _ms4_models.EnrichmentProposal
+        Status = _ms4_models.Status
+        ProposalStatus = _ms4_models.ProposalStatus
+        EnrichmentService = import_service_module("ms4_orchestrator", "services.enrichment_service").EnrichmentService
+        create_sqlite_test_engine = import_service_module("ms4_orchestrator", "common.database")
+        from tests.test_utils import create_sqlite_test_engine as _mk_engine
+        from sqlalchemy.orm import sessionmaker
+
+        engine = _mk_engine("sqlite:///:memory:")
+        Session = sessionmaker(bind=engine)
+        Status.metadata.create_all(bind=engine, tables=[t for t in Status.metadata.sorted_tables if t.schema == "ms4_orchestrator"])
+        db = Session()
+        st_det = Status(name=ProposalStatus.DETECTADA, is_terminal=False)
+        db.add(st_det)
+        db.flush()
+
+        ds_item = DSpaceItem(uuid_dspace="uuid-ss-101", title="Quantum Computing Advancements in 2024")
+        db.add(ds_item)
+        db.flush()
+        prop = EnrichmentProposal(id_dspace_item=ds_item.id, id_status=st_det.id, proposal_number=1, is_active=True)
+        db.add(prop)
+        db.commit()
 
         service = EnrichmentService()
-        mock_db = MagicMock()
 
-        item = DSpaceEnrichmentQueue(
-            id=101,
-            dspace_uuid="uuid-ss-101",
-            titulo="Quantum Computing Advancements in 2024",
-            doi=None,
-            abstract_enriquecido=None,
-            palabras_clave=None,
-            tipo_falencia="SIN_ABSTRACT_SIN_DOI",
-            intentos=0
-        )
+        mock_ss_resp = MagicMock()
+        mock_ss_resp.status_code = 200
+        mock_ss_resp.json.return_value = {
+            "title": "Quantum Computing Advancements in 2024",
+            "externalIds": {"DOI": "10.1103/quantum.2024"},
+            "abstract": "Quantum computing has demonstrated groundbreaking computational speedups...",
+            "s2FieldsOfStudy": [{"category": "Quantum Physics"}, {"category": "Algorithms"}],
+        }
 
-        mock_ss_meta = MetadataResponse(
-            title="Quantum Computing Advancements in 2024",
-            authors=["Alice Q."],
-            doi="10.1103/quantum.2024",
-            source="semanticscholar",
-            abstract="Quantum computing has demonstrated groundbreaking computational speedups...",
-            keywords=["Quantum Physics", "Algorithms"]
-        )
-
-        with patch("app.clients.semantic_scholar_client.get_by_exact_title_semantic_scholar", new_callable=AsyncMock) as mock_exact:
-            mock_exact.return_value = mock_ss_meta
-            with patch.object(service.classification_service, "classify_item_for_enrichment", new_callable=AsyncMock) as mock_classify:
-                mock_classify.return_value = {
-                    "area_ocde": ["1.03 Ciencias Físicas"],
-                    "area_ods": ["9 Industria, Innovación e Infraestructura"]
-                }
-                result = await service.enrich_item(item, mock_db, classify_with_ai=True)
+        with patch.object(service.ms1_client, "retrieve", new_callable=AsyncMock) as mock_ms1, \
+             patch("httpx.AsyncClient.get", new_callable=AsyncMock, return_value=mock_ss_resp), \
+             patch.object(service.ms2_client, "classify", new_callable=AsyncMock) as mock_ms2:
+            mock_ms1.return_value = {"outcome": "SIN_DATOS", "consolidated": {}, "max_score": 0.0}
+            mock_ms2.return_value = {
+                "area_ocde": ["1.03 Ciencias Físicas"],
+                "area_ods": ["9 Industria, Innovación e Infraestructura"]
+            }
+            result = await service.enrich_item(prop, db, classify_with_ai=True)
 
         self.assertIn(result["estado"], ["ENRIQUECIDO", "ENRIQUECIDO_FUENTES", "COMPLETO"])
-        self.assertEqual(item.abstract_enriquecido, "Quantum computing has demonstrated groundbreaking computational speedups...")
-        self.assertEqual(item.doi, "10.1103/quantum.2024")
-        self.assertIn("Quantum Physics", item.palabras_clave)
-        self.assertIn("semanticscholar", item.fuente_enriquecimiento)
+        self.assertEqual(result["abstract_enriquecido"], "Quantum computing has demonstrated groundbreaking computational speedups...")
+        self.assertEqual(result["doi"], "10.1103/quantum.2024")
+        self.assertIn("Quantum Physics", result["palabras_clave"])
+        self.assertIn("semanticscholar", result["fuente_enriquecimiento"])
+        db.close()
 
 
 if __name__ == "__main__":

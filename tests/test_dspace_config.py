@@ -1,6 +1,15 @@
+import os
+import sys
 import unittest
-from services.ms4_orchestrator.config.config import settings
-from services.ms4_orchestrator.clients.dspace_auth_client import DSpaceAuthClient
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from tests.test_utils import import_service_module
+
+settings = import_service_module("ms4_orchestrator", "config.config").settings
+DSpaceAuthClient = import_service_module("ms4_orchestrator", "clients.dspace_auth_client").DSpaceAuthClient
 
 
 class TestDSpaceConfig(unittest.IsolatedAsyncioTestCase):

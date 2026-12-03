@@ -156,7 +156,7 @@ def list_sources(db: Session = Depends(get_db)):
             last_query_str = stats.last_dt.strftime("%Y-%m-%d %H:%M")
 
         results.append({
-            "id": src.id,
+            "id": str(src.id),
             "name": src.name,
             "base_url": src.base_url,
             "is_active": src.is_active,
@@ -185,8 +185,11 @@ def update_source_status(
         raise HTTPException(status_code=400, detail="El campo 'is_active' es requerido.")
 
     src = None
-    if str(source_id).isdigit():
-        src = db.query(ExternalAPISource).filter(ExternalAPISource.id == int(source_id)).first()
+    try:
+        parsed_uuid = uuid.UUID(str(source_id).strip())
+        src = db.query(ExternalAPISource).filter(ExternalAPISource.id == parsed_uuid).first()
+    except (ValueError, TypeError):
+        pass
     if not src:
         src = db.query(ExternalAPISource).filter(func.lower(ExternalAPISource.name) == str(source_id).strip().lower()).first()
     if not src:
@@ -197,7 +200,7 @@ def update_source_status(
     db.refresh(src)
 
     return {
-        "id": src.id,
+        "id": str(src.id),
         "name": src.name,
         "is_active": src.is_active,
         "status": "Conectado" if src.is_active else "Inactivo"

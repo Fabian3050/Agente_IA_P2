@@ -20,18 +20,19 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SERVICES_DIR = os.path.join(PROJECT_ROOT, "services")
-
-if SERVICES_DIR not in sys.path:
-    sys.path.insert(0, SERVICES_DIR)
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from common.database import Base
-from services.ms3_auth.models import User, Role, AuditLog
-from services.ms3_auth.services.seed_service import seed_roles
-from services.ms3_auth.services.oidc_service import OIDCService, oidc_service
-from services.ms3_auth.security import get_current_user, require_role
+from tests.test_utils import create_sqlite_test_engine, import_service_module
+
+Base = import_service_module("ms3_auth", "common.database").Base
+_ms3_models = import_service_module("ms3_auth", "models")
+User, Role, AuditLog = _ms3_models.User, _ms3_models.Role, _ms3_models.AuditLog
+seed_roles = import_service_module("ms3_auth", "services.seed_service").seed_roles
+_ms3_oidc = import_service_module("ms3_auth", "services.oidc_service")
+OIDCService, oidc_service = _ms3_oidc.OIDCService, _ms3_oidc.oidc_service
+_ms3_sec = import_service_module("ms3_auth", "security")
+get_current_user, require_role = _ms3_sec.get_current_user, _ms3_sec.require_role
 from fastapi import HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
 
@@ -39,7 +40,7 @@ from fastapi.security import HTTPAuthorizationCredentials
 class TestMS3OIDC(unittest.TestCase):
 
     def setUp(self):
-        self.engine = create_engine("sqlite:///:memory:")
+        self.engine = create_sqlite_test_engine("sqlite:///:memory:")
         TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=self.engine)
         Role.metadata.create_all(bind=self.engine)
         self.db = TestingSessionLocal()
@@ -219,7 +220,7 @@ class TestMS3OIDC(unittest.TestCase):
     def test_sso_portal_authorization_endpoints(self):
         """Valida los endpoints GET /auth/sso/login y GET /auth/sso/authorize con TestClient."""
         from fastapi.testclient import TestClient
-        from services.ms3_auth.main import app
+        app = import_service_module("ms3_auth", "main").app
         client = TestClient(app)
 
         # 1. Probar renderizado de página SSO
@@ -261,7 +262,8 @@ class TestMS3OIDC(unittest.TestCase):
         self.assertIn("@usach.cl", str(ctx.exception))
 
         # 2. Validación de modelo Pydantic para MockLoginRequest
-        from services.ms3_auth.models import MockLoginRequest, CreateUserRequest
+        _ms3_models = import_service_module("ms3_auth", "models")
+        MockLoginRequest, CreateUserRequest = _ms3_models.MockLoginRequest, _ms3_models.CreateUserRequest
         with self.assertRaises(Exception):
             MockLoginRequest(email="usuario@yahoo.es")
 

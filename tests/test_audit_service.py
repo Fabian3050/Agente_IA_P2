@@ -10,23 +10,22 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SERVICES_DIR = os.path.join(PROJECT_ROOT, "services")
-
-if SERVICES_DIR not in sys.path:
-    sys.path.insert(0, SERVICES_DIR)
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from common.database import Base
-from services.ms3_auth.models import User, Role, AuditLog
-from services.ms3_auth.services.audit_service import MS3AuditWorker
-from services.ms3_auth.services.seed_service import seed_roles
+from tests.test_utils import create_sqlite_test_engine, import_service_module
+
+Base = import_service_module("ms3_auth", "common.database").Base
+_ms3_models = import_service_module("ms3_auth", "models")
+User, Role, AuditLog = _ms3_models.User, _ms3_models.Role, _ms3_models.AuditLog
+MS3AuditWorker = import_service_module("ms3_auth", "services.audit_service").MS3AuditWorker
+seed_roles = import_service_module("ms3_auth", "services.seed_service").seed_roles
 
 
 class TestAuditSystem(unittest.TestCase):
 
     def setUp(self):
-        self.engine = create_engine(
+        self.engine = create_sqlite_test_engine(
             "sqlite:///:memory:",
             connect_args={"check_same_thread": False},
             poolclass=StaticPool
@@ -63,7 +62,7 @@ class TestAuditSystem(unittest.TestCase):
         )
         self.assertIsNotNone(log.id)
         self.assertEqual(log.action, "Inicio de sesión")
-        self.assertIsNone(log.id_item_enrichment)
+        self.assertIsNone(log.id_proposal)
         self.assertEqual(log.id_user, self.user.id)
 
     def test_record_user_creation_action(self):
@@ -80,29 +79,30 @@ class TestAuditSystem(unittest.TestCase):
         self.assertIn("email", log.new_value)
 
     def test_record_validation_and_approval_with_string_item_id(self):
-        """Verifica que registros con IDs numéricos o string de la cola de enriquecimiento se almacenen."""
+        """Verifica que registros con proposal_id UUID se almacenen y recuperen."""
+        prop_uuid = uuid.uuid4()
         log_val = self.worker.record_action(
             db=self.db,
             user_id=self.user.id,
-            item_id="101",
+            proposal_id=str(prop_uuid),
             action="Validar",
             new_value={"titulo": "Artículo Científico", "estado": "ENRIQUECIDO"}
         )
-        self.assertEqual(log_val.id_item_enrichment, "101")
+        self.assertEqual(log_val.id_proposal, prop_uuid)
         self.assertEqual(log_val.action, "Validar")
 
         log_app = self.worker.record_action(
             db=self.db,
             user_id=self.user.id,
-            item_id="101",
+            proposal_id=str(prop_uuid),
             action="Aprobar",
             new_value={"titulo": "Artículo Científico", "estado": "SINCRONIZADO_DSPACE"}
         )
-        self.assertEqual(log_app.id_item_enrichment, "101")
+        self.assertEqual(log_app.id_proposal, prop_uuid)
         self.assertEqual(log_app.action, "Aprobar")
 
         # Recuperar trazabilidad
-        trail = self.worker.get_logs_for_item(self.db, "101")
+        trail = self.worker.get_logs_for_item(self.db, str(prop_uuid))
         self.assertEqual(len(trail), 2)
         actions = [t.action for t in trail]
         self.assertIn("Aprobar", actions)
@@ -112,9 +112,8 @@ class TestAuditSystem(unittest.TestCase):
     @mock.patch("httpx.Client.get", side_effect=httpx.ConnectError("Connection refused"))
     def test_ms3_client_resilience(self, mock_get, mock_post):
         """Verifica que MS3Client maneje timeouts o fallos de conexión sin arrojar excepciones no controladas."""
-        from services.ms4_orchestrator.clients.ms_clients import MS3Client
+        MS3Client = import_service_module("ms4_orchestrator", "clients.ms_clients").MS3Client
         client = MS3Client()
-        # Llamadas sincronas cuando el servicio remoto está caído o en puerto dummy
         res = client.record_audit_sync(
             item_id="999",
             action="Aprobar",
@@ -129,8 +128,8 @@ class TestAuditSystem(unittest.TestCase):
         """Verifica los endpoints de auditoría de MS3 vía TestClient."""
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
-        from services.ms3_auth.api.audit_router import router as audit_router
-        from common.database import get_db
+        audit_router = import_service_module("ms3_auth", "api.audit_router").router
+        get_db = import_service_module("ms3_auth", "common.database").get_db
 
         app = FastAPI()
         app.include_router(audit_router)
@@ -144,10 +143,11 @@ class TestAuditSystem(unittest.TestCase):
         app.dependency_overrides[get_db] = override_get_db
         test_client = TestClient(app)
 
+        prop_uuid = str(uuid.uuid4())
         # POST /audit/
         payload = {
             "user_id": str(self.user.id),
-            "item_id": "test-uuid-1234",
+            "proposal_id": prop_uuid,
             "action": "Aprobar",
             "new_value": {"titulo": "Paper Test", "estado": "SINCRONIZADO_DSPACE"}
         }
@@ -164,7 +164,7 @@ class TestAuditSystem(unittest.TestCase):
         self.assertTrue(any(l["action"] == "Aprobar" for l in logs))
 
         # GET /audit/{item_id}
-        res_item = test_client.get("/audit/test-uuid-1234")
+        res_item = test_client.get(f"/audit/{prop_uuid}")
         self.assertEqual(res_item.status_code, 200)
         item_logs = res_item.json()
         self.assertGreaterEqual(len(item_logs), 1)

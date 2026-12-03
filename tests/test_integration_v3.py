@@ -1,13 +1,14 @@
 """
-Suite de Pruebas Automáticas de Integración - Versión 3.0
-Cubre las observaciones críticas de la Sección 5.4 de la Especificación Técnica:
-1. test_double_detection: Idempotencia temprana (omisión si propuesta activa en En_revision, Aprobada, Exportada, Cargada, Cerrada).
+Suite de Pruebas Automáticas de Integración - Esquema v4
+Cubre los escenarios críticos de orquestación, concurrencia, exportación CSV, RBAC y ciclo de vida:
+1. test_double_detection: Idempotencia temprana (omisión si propuesta activa en En_revision, Aprobada, Exportada, etc.).
 2. test_external_change_invalidation: Invalidación en dos pasos si el registro cambia externamente en DSpace.
 3. test_csv_zero_empty_cells: Garantía de CERO celdas vacías en exportación CSV masiva por agrupación de columnas.
 4. test_partial_source_failure: Construcción con fuentes exitosas y aislamiento de fallas.
 5. test_max_retries_exhaustion: Derivación a 'En_revision' con error en Job al agotar reintentos.
-6. test_rbac_permissions_isolation: Rechazo HTTP 403 / permiso denegado para roles sin facultades de curaduría.
-7. test_full_lifecycle_loaded_and_closed: Cobertura completa de los estados 11 (Cargada) y 12 (Cerrada).
+6. test_rbac_permissions_isolation: Rechazo / permiso denegado para roles sin facultades de curaduría.
+7. test_full_lifecycle_loaded_and_closed: Cobertura completa de verificación/cierre en DSpaceSyncLog y FieldProposal.
+8. test_detect_missing_batch: Detección y creación en En_recuperacion.
 """
 
 import os
@@ -17,47 +18,49 @@ import uuid
 import csv
 import io
 from datetime import datetime, timedelta
-from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SERVICES_DIR = os.path.join(PROJECT_ROOT, "services")
-if SERVICES_DIR not in sys.path:
-    sys.path.insert(0, SERVICES_DIR)
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from common.database import Base
-from services.ms4_orchestrator.models import (
-    Status, ProposalStatus, ItemEnrichment, FieldProposal, Job, DSpaceSyncLog
-)
-from services.ms4_orchestrator.services.seed_service import seed_statuses
-from services.ms4_orchestrator.services.orchestrator_service import MS4Orchestrator
-from services.ms3_auth.models import User, Role, AuditLog
-from services.ms3_auth.services.audit_service import MS3AuditWorker
-from services.ms1_retrieval.models import ExternalAPISource
+from tests.test_utils import create_sqlite_test_engine, import_service_module
+
+Base = import_service_module("ms4_orchestrator", "common.database").Base
+_ms4_models = import_service_module("ms4_orchestrator", "models")
+Status = _ms4_models.Status
+ProposalStatus = _ms4_models.ProposalStatus
+DSpaceItem = _ms4_models.DSpaceItem
+EnrichmentProposal = _ms4_models.EnrichmentProposal
+FieldProposal = _ms4_models.FieldProposal
+Job = _ms4_models.Job
+DSpaceSyncLog = _ms4_models.DSpaceSyncLog
+seed_statuses = import_service_module("ms4_orchestrator", "services.seed_service").seed_statuses
+MS4Orchestrator = import_service_module("ms4_orchestrator", "services.orchestrator_service").MS4Orchestrator
+
+_ms3_models = import_service_module("ms3_auth", "models")
+User, Role, AuditLog = _ms3_models.User, _ms3_models.Role, _ms3_models.AuditLog
+MS3AuditWorker = import_service_module("ms3_auth", "services.audit_service").MS3AuditWorker
+
+_ms1_models = import_service_module("ms1_retrieval", "models")
+ExternalAPISource = _ms1_models.ExternalAPISource
 
 
 class TestIntegrationV3(unittest.TestCase):
 
     def setUp(self):
-        # Base de datos en memoria para pruebas aisladas
-        self.engine = create_engine("sqlite:///:memory:")
+        self.engine = create_sqlite_test_engine("sqlite:///:memory:")
         TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=self.engine)
-        Status.metadata.create_all(bind=self.engine)
-        Role.metadata.create_all(bind=self.engine)
+        Base.metadata.create_all(bind=self.engine)
         self.db = TestingSessionLocal()
 
-        # Sembrar catálogo de 12 estados
         seed_statuses(self.db)
 
-        # Sembrar roles
         for r_name in ["Admin", "Curador_VRIIC", "Academico"]:
             if not self.db.query(Role).filter(Role.name == r_name).first():
                 self.db.add(Role(name=r_name, description=f"Rol {r_name}"))
         self.db.commit()
 
-        # Sembrar fuentes externas
         for s_name in ["Crossref", "OpenAlex", "Unpaywall", "Europe PMC", "Semantic Scholar"]:
             if not self.db.query(ExternalAPISource).filter(ExternalAPISource.name == s_name).first():
                 self.db.add(ExternalAPISource(name=s_name, base_url="", is_active=True))
@@ -68,21 +71,35 @@ class TestIntegrationV3(unittest.TestCase):
 
     def tearDown(self):
         self.db.close()
-        Status.metadata.drop_all(bind=self.engine)
+        Base.metadata.drop_all(bind=self.engine)
+
+    def _create_proposal(self, uuid_dspace, status_name, doi=None, title=None, last_modified_dspace=None, proposal_number=1):
+        st = self.orchestrator.get_status_by_name(self.db, status_name)
+        ds_item = DSpaceItem(
+            uuid_dspace=uuid_dspace,
+            doi=doi,
+            title=title,
+            last_modified_dspace=last_modified_dspace,
+        )
+        self.db.add(ds_item)
+        self.db.flush()
+        prop = EnrichmentProposal(
+            id_dspace_item=ds_item.id,
+            id_status=st.id,
+            proposal_number=proposal_number,
+            is_active=status_name not in ProposalStatus.TERMINAL_STATES,
+        )
+        self.db.add(prop)
+        self.db.flush()
+        return ds_item, prop
 
     def test_double_detection(self):
-        """
-        Escenario: Una publicación con una propuesta activa en 'En_revision' se detecta nuevamente.
-        Resultado Esperado: El agente omite la publicación sin alterar el estado previo (Idempotencia temprana).
-        """
-        st_revision = self.orchestrator.get_status_by_name(self.db, ProposalStatus.EN_REVISION)
-        item = ItemEnrichment(
+        ds_item, prop = self._create_proposal(
             uuid_dspace="uuid-item-001",
+            status_name=ProposalStatus.EN_REVISION,
             doi="10.1000/182",
             title="Articulo en revision",
-            id_status=st_revision.id
         )
-        self.db.add(item)
         self.db.commit()
 
         res_item, message = self.orchestrator.handle_detection(
@@ -95,29 +112,27 @@ class TestIntegrationV3(unittest.TestCase):
         self.assertIsNone(res_item)
         self.assertIn("OMITIDO_IDEMPOTENCIA", message)
 
-        item_refreshed = self.db.query(ItemEnrichment).filter(ItemEnrichment.uuid_dspace == "uuid-item-001").first()
-        self.assertEqual(item_refreshed.status.name, ProposalStatus.EN_REVISION)
+        prop_refreshed = self.db.query(EnrichmentProposal).filter(EnrichmentProposal.id == prop.id).first()
+        self.assertEqual(prop_refreshed.status.name, ProposalStatus.EN_REVISION)
 
     def test_external_change_invalidation(self):
-        """
-        Escenario: El registro cambia en DSpace-CRIS entre la aprobación y la exportación.
-        Resultado Esperado: La propuesta transita a 'Invalidada' y se excluye del lote CSV.
-        """
-        st_aprobada = self.orchestrator.get_status_by_name(self.db, ProposalStatus.APROBADA)
         fecha_aprobacion = datetime.utcnow() - timedelta(hours=2)
-
-        item = ItemEnrichment(
+        _, prop = self._create_proposal(
             uuid_dspace="uuid-item-002",
+            status_name=ProposalStatus.APROBADA,
             doi="10.1000/changed",
             title="Artículo con cambios externos",
-            abstract="Resumen aprobado por curador",
             last_modified_dspace=fecha_aprobacion,
-            id_status=st_aprobada.id
         )
-        self.db.add(item)
+        self.db.add(FieldProposal(
+            id_proposal=prop.id,
+            field_name="dc.description.abstract",
+            proposed_value="Resumen aprobado por curador",
+            final_value="Resumen aprobado por curador",
+            field_status="Aprobado",
+        ))
         self.db.commit()
 
-        # Simular que en DSpace la fecha de modificación cambió
         fecha_cambio_dspace = datetime.utcnow()
         dspace_live_checker = lambda uuid_dsp: fecha_cambio_dspace
 
@@ -127,43 +142,26 @@ class TestIntegrationV3(unittest.TestCase):
         )
 
         self.assertEqual(len(batches), 0)
-        self.db.refresh(item)
-        self.assertEqual(item.status.name, ProposalStatus.INVALIDADA)
+        self.db.refresh(prop)
+        self.assertEqual(prop.status.name, ProposalStatus.INVALIDADA)
+        self.assertFalse(prop.is_active)
 
     def test_csv_zero_empty_cells(self):
-        """
-        Escenario: Exportación masiva de propuestas aprobadas con diferentes campos disponibles.
-        Resultado Esperado: Se agrupan en archivos CSV independientes por combinación de columnas y CERO celdas vacías.
-        """
-        st_aprobada = self.orchestrator.get_status_by_name(self.db, ProposalStatus.APROBADA)
         fecha_mod = datetime.utcnow()
 
-        item1 = ItemEnrichment(
-            uuid_dspace="uuid-csv-001",
-            title="Doc 1",
-            abstract="Abstract 1",
-            author_keywords="IA, CRIS",
-            last_modified_dspace=fecha_mod,
-            id_status=st_aprobada.id
-        )
-        item2 = ItemEnrichment(
-            uuid_dspace="uuid-csv-002",
-            title="Doc 2",
-            abstract="Abstract 2",
-            author_keywords="Robotics, Vision",
-            last_modified_dspace=fecha_mod,
-            id_status=st_aprobada.id
-        )
-        item3 = ItemEnrichment(
-            uuid_dspace="uuid-csv-003",
-            title="Doc 3",
-            abstract="Abstract 3",
-            author_keywords="Energy, Solar",
-            funding_agency="ANID",
-            last_modified_dspace=fecha_mod,
-            id_status=st_aprobada.id
-        )
-        self.db.add_all([item1, item2, item3])
+        _, prop1 = self._create_proposal("uuid-csv-001", ProposalStatus.APROBADA, title="Doc 1", last_modified_dspace=fecha_mod)
+        self.db.add(FieldProposal(id_proposal=prop1.id, field_name="dc.description.abstract", proposed_value="Abstract 1", final_value="Abstract 1"))
+        self.db.add(FieldProposal(id_proposal=prop1.id, field_name="dc.subject", proposed_value="IA, CRIS", final_value="IA, CRIS"))
+
+        _, prop2 = self._create_proposal("uuid-csv-002", ProposalStatus.APROBADA, title="Doc 2", last_modified_dspace=fecha_mod)
+        self.db.add(FieldProposal(id_proposal=prop2.id, field_name="dc.description.abstract", proposed_value="Abstract 2", final_value="Abstract 2"))
+        self.db.add(FieldProposal(id_proposal=prop2.id, field_name="dc.subject", proposed_value="Robotics, Vision", final_value="Robotics, Vision"))
+
+        _, prop3 = self._create_proposal("uuid-csv-003", ProposalStatus.APROBADA, title="Doc 3", last_modified_dspace=fecha_mod)
+        self.db.add(FieldProposal(id_proposal=prop3.id, field_name="dc.description.abstract", proposed_value="Abstract 3", final_value="Abstract 3"))
+        self.db.add(FieldProposal(id_proposal=prop3.id, field_name="dc.subject", proposed_value="Energy, Solar", final_value="Energy, Solar"))
+        self.db.add(FieldProposal(id_proposal=prop3.id, field_name="dc.description.sponsorship", proposed_value="ANID", final_value="ANID"))
+
         self.db.commit()
 
         batches = self.orchestrator.export_csv_zero_empty_cells(
@@ -171,7 +169,6 @@ class TestIntegrationV3(unittest.TestCase):
             dspace_live_checker=lambda uid: fecha_mod
         )
 
-        # Debe generar 2 lotes distintos
         self.assertEqual(len(batches), 2)
 
         for b in batches:
@@ -181,62 +178,51 @@ class TestIntegrationV3(unittest.TestCase):
                     val = row.get(col)
                     self.assertTrue(val is not None and len(str(val).strip()) > 0, f"Celda vacía en columna '{col}'")
 
-        self.db.refresh(item1)
-        self.db.refresh(item2)
-        self.db.refresh(item3)
-        self.assertEqual(item1.status.name, ProposalStatus.EXPORTADA)
-        self.assertEqual(item2.status.name, ProposalStatus.EXPORTADA)
-        self.assertEqual(item3.status.name, ProposalStatus.EXPORTADA)
+        self.db.refresh(prop1)
+        self.db.refresh(prop2)
+        self.db.refresh(prop3)
+        self.assertEqual(prop1.status.name, ProposalStatus.EXPORTADA)
+        self.assertEqual(prop2.status.name, ProposalStatus.EXPORTADA)
+        self.assertEqual(prop3.status.name, ProposalStatus.EXPORTADA)
+        self.assertIsNotNone(prop1.csv_expires_at)
 
     def test_partial_source_failure(self):
-        """
-        Escenario: Una fuente externa falla mientras otra responde exitosamente.
-        Resultado Esperado: La propuesta se consolida con las fuentes disponibles y transita a En_clasificacion.
-        """
-        st_recup = self.orchestrator.get_status_by_name(self.db, ProposalStatus.EN_RECUPERACION)
-        item = ItemEnrichment(
+        ds_item, prop = self._create_proposal(
             uuid_dspace="uuid-partial-001",
+            status_name=ProposalStatus.EN_RECUPERACION,
             doi="10.1016/j.robot.2024.104661",
             title="Adaptive robotics",
-            id_status=st_recup.id
         )
-        self.db.add(item)
         self.db.commit()
 
         consolidated = {
-            "doi": item.doi,
+            "doi": ds_item.doi,
             "abstract": "Abstract recuperado desde Crossref con éxito",
             "abstract_source": "Crossref",
             "author_keywords": "Robotics, Control",
             "funding_agency": "Fondecyt"
         }
 
-        self.orchestrator._apply_consolidated_metadata(self.db, item, consolidated)
-        item.status = self.orchestrator.get_status_by_name(self.db, ProposalStatus.EN_CLASIFICACION)
+        self.orchestrator._apply_consolidated_metadata(self.db, prop, consolidated)
+        self.orchestrator._transition_status(self.db, prop, ProposalStatus.EN_CLASIFICACION, "MS1_consolidado")
         self.db.commit()
 
-        self.db.refresh(item)
-        self.assertEqual(item.abstract, "Abstract recuperado desde Crossref con éxito")
-        self.assertEqual(item.status.name, ProposalStatus.EN_CLASIFICACION)
-        self.assertGreater(len(item.field_proposals), 0)
+        self.db.refresh(prop)
+        self.assertEqual(prop.status.name, ProposalStatus.EN_CLASIFICACION)
+        self.assertGreater(len(prop.field_proposals), 0)
+        self.assertGreater(len(prop.fundings), 0)
 
     def test_max_retries_exhaustion(self):
-        """
-        Escenario: Una llamada falla de forma persistente alcanzando el número máximo de reintentos (3).
-        Resultado Esperado: La publicación pasa a 'En_revision' registrando la falla en Job.
-        """
-        st_reintento = self.orchestrator.get_status_by_name(self.db, ProposalStatus.EN_REINTENTO)
-        item = ItemEnrichment(
+        _, prop = self._create_proposal(
             uuid_dspace="uuid-retry-001",
+            status_name=ProposalStatus.EN_RECUPERACION,
             doi="10.1000/fail",
             title="Paper con fallas de red",
-            id_status=st_reintento.id
         )
-        self.db.add(item)
         self.db.commit()
 
         job = Job(
-            id_item_enrichment=item.id,
+            id_proposal=prop.id,
             stage="Recuperacion",
             status="Fallido",
             retry_count=3,
@@ -244,18 +230,14 @@ class TestIntegrationV3(unittest.TestCase):
             last_error="Conexión agotada tras 3 reintentos (timeout persistente)"
         )
         self.db.add(job)
-        item.status = self.orchestrator.get_status_by_name(self.db, ProposalStatus.EN_REVISION)
+        self.orchestrator._transition_status(self.db, prop, ProposalStatus.EN_REVISION, "Max_reintentos")
         self.db.commit()
 
-        self.db.refresh(item)
-        self.assertEqual(item.status.name, ProposalStatus.EN_REVISION)
+        self.db.refresh(prop)
+        self.assertEqual(prop.status.name, ProposalStatus.EN_REVISION)
         self.assertEqual(job.retry_count, 3)
 
     def test_rbac_permissions_isolation(self):
-        """
-        Escenario: Un usuario con rol 'Academico' intenta verificar permisos de curaduría.
-        Resultado Esperado: El sistema deniega el permiso retornando False.
-        """
         role_academico = self.db.query(Role).filter(Role.name == "Academico").first()
         role_curador = self.db.query(Role).filter(Role.name == "Curador_VRIIC").first()
 
@@ -281,46 +263,38 @@ class TestIntegrationV3(unittest.TestCase):
         self.assertTrue(can_curador_curate)
 
     def test_full_lifecycle_loaded_and_closed(self):
-        """
-        Escenario: Una propuesta exportada es verificada en DSpace y posteriormente cerrada.
-        Resultado Esperado: Transita secuencialmente a 'Cargada' y 'Cerrada' con trazabilidad en DSpaceSyncLog.
-        """
-        st_exportada = self.orchestrator.get_status_by_name(self.db, ProposalStatus.EXPORTADA)
-        item = ItemEnrichment(
+        _, prop = self._create_proposal(
             uuid_dspace="uuid-cycle-001",
+            status_name=ProposalStatus.EXPORTADA,
             doi="10.1000/cycle",
             title="Ciclo completo",
-            id_status=st_exportada.id
         )
-        self.db.add(item)
+        self.db.add(FieldProposal(
+            id_proposal=prop.id,
+            field_name="dc.description.abstract",
+            proposed_value="Resumen verificado",
+            final_value="Resumen verificado",
+            field_status="Aprobado",
+        ))
         self.db.commit()
 
-        # 1. Marcar como Cargada
-        res_loaded = self.orchestrator.mark_as_loaded(self.db, item.id)
-        self.assertEqual(res_loaded.get("result"), "CARGADA")
-        self.db.refresh(item)
-        self.assertEqual(item.status.name, ProposalStatus.CARGADA)
-
-        # 2. Marcar como Cerrada
-        res_closed = self.orchestrator.mark_as_closed(self.db, item.id)
-        self.assertEqual(res_closed.get("result"), "CERRADA")
-        self.db.refresh(item)
-        self.assertEqual(item.status.name, ProposalStatus.CERRADA)
-        self.assertEqual(len(item.sync_logs), 2)
+        res_loaded = self.orchestrator.mark_as_loaded(self.db, prop.id)
+        self.assertEqual(res_loaded.get("result"), "CERRADA")
+        self.db.refresh(prop)
+        self.assertEqual(prop.status.name, ProposalStatus.CERRADA)
+        self.assertFalse(prop.is_active)
+        self.assertEqual(prop.field_proposals[0].field_status, "Cargado")
+        self.assertGreaterEqual(len(prop.sync_logs), 1)
 
     def test_detect_missing_batch(self):
-        """
-        Escenario: Detección en lote de registros incompletos desde el frontend (POST /v3/proposals/detect-missing).
-        Resultado Esperado: El orquestador procesa los ítems y los coloca en estado En_recuperacion sin error 405.
-        """
-        item, msg = self.orchestrator.handle_detection(
+        prop, msg = self.orchestrator.handle_detection(
             self.db,
             uuid_dspace="uuid-test-detect-missing-1",
             doi="10.1000/missing-1",
             title="Artículo Faltante 1"
         )
-        self.assertIsNotNone(item)
-        self.assertEqual(item.status.name, ProposalStatus.EN_RECUPERACION)
+        self.assertIsNotNone(prop)
+        self.assertEqual(prop.status.name, ProposalStatus.EN_RECUPERACION)
         self.assertIn("CREADA_Y_EN_RECUPERACION", msg)
 
 

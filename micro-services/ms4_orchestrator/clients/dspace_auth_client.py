@@ -1,10 +1,7 @@
 import httpx
 import logging
 from typing import Optional, Dict, Any
-try:
-    from config.config import settings
-except ImportError:
-    from app.config.config import settings
+from config.config import settings
 
 
 logger = logging.getLogger(__name__)

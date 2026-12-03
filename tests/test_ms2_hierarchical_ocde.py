@@ -4,23 +4,27 @@ import unittest
 import uuid
 from unittest.mock import AsyncMock, patch, MagicMock
 
-sys.path.insert(0, os.path.abspath("."))
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
-from services.ms2_classification.services.ocde_service import (
-    get_ocde_subareas,
-    get_ocde_subareas_formatted,
-    get_ocde_disciplines_for_subareas,
-    get_ocde_disciplines_formatted,
-    get_ocde_discipline_by_code
-)
-from services.ms2_classification.services.classification_service import (
-    MS2ClassificationWorker,
-    Step1Response,
-    Step2Response,
-    SubareaPick,
-    DisciplinaPick
-)
-from services.ms2_classification.services.ollama_client import OllamaResponse
+from tests.test_utils import import_service_module
+
+_ocde = import_service_module("ms2_classification", "services.ocde_service")
+get_ocde_subareas = _ocde.get_ocde_subareas
+get_ocde_subareas_formatted = _ocde.get_ocde_subareas_formatted
+get_ocde_disciplines_for_subareas = _ocde.get_ocde_disciplines_for_subareas
+get_ocde_disciplines_formatted = _ocde.get_ocde_disciplines_formatted
+get_ocde_discipline_by_code = _ocde.get_ocde_discipline_by_code
+
+_cls = import_service_module("ms2_classification", "services.classification_service")
+MS2ClassificationWorker = _cls.MS2ClassificationWorker
+Step1Response = _cls.Step1Response
+Step2Response = _cls.Step2Response
+SubareaPick = _cls.SubareaPick
+DisciplinaPick = _cls.DisciplinaPick
+
+OllamaResponse = import_service_module("ms2_classification", "services.ollama_client").OllamaResponse
 
 
 class TestMS2HierarchicalOCDE(unittest.IsolatedAsyncioTestCase):
@@ -59,7 +63,7 @@ class TestMS2HierarchicalOCDE(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(disc["id_disciplina"], "1.02.01")
         self.assertEqual(disc["nombre_disciplina"], "Computer sciences")
 
-    @patch("services.ms2_classification.services.classification_service.generate_text")
+    @patch.object(_cls, "generate_text")
     async def test_hierarchical_two_step_classification_flow(self, mock_generate_text):
         """
         Simula el flujo completo en 2 pasos:

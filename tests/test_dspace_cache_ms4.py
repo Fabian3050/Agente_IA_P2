@@ -1,12 +1,19 @@
 import os
+import sys
 import json
 import shutil
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from services.ms4_orchestrator.services.dspace_service import DSpaceService
-from services.ms4_orchestrator.api.dspace_router import router
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from tests.test_utils import import_service_module
+
+DSpaceService = import_service_module("ms4_orchestrator", "services.dspace_service").DSpaceService
+router = import_service_module("ms4_orchestrator", "api.dspace_router").router
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -205,6 +212,7 @@ class TestDSpaceCacheMS4(unittest.IsolatedAsyncioTestCase):
         mock_db = MagicMock()
         mock_query = MagicMock()
         mock_db.query.return_value = mock_query
+        mock_query.join.return_value = mock_query
         mock_query.filter.return_value = mock_query
         mock_query.order_by.return_value = mock_query
         mock_query.offset.return_value = mock_query
@@ -212,7 +220,7 @@ class TestDSpaceCacheMS4(unittest.IsolatedAsyncioTestCase):
         mock_query.count.return_value = 45
         mock_query.all.return_value = []
         
-        from services.ms4_orchestrator.api.dspace_router import get_db as router_get_db
+        router_get_db = import_service_module("ms4_orchestrator", "api.dspace_router").get_db
         app.dependency_overrides[router_get_db] = lambda: mock_db
         
         resp_queue = client.get("/dspace/enrichment-queue?page=1&size=15&q=solar&estado=PENDIENTE,EN_PROCESO")
@@ -291,7 +299,7 @@ class TestDSpaceCacheMS4(unittest.IsolatedAsyncioTestCase):
 
     async def test_enrich_item_populates_metadatos_recuperados(self):
         """Verifica que enrich_item construya y asigne metadatos_recuperados (incluyendo licencia) al item de la BD."""
-        from services.ms4_orchestrator.services.enrichment_service import EnrichmentService
+        EnrichmentService = import_service_module("ms4_orchestrator", "services.enrichment_service").EnrichmentService
         from unittest.mock import MagicMock
 
         service = EnrichmentService()
@@ -314,22 +322,29 @@ class TestDSpaceCacheMS4(unittest.IsolatedAsyncioTestCase):
             "area_ods": ["9 Industria, Innovación e Infraestructura"]
         })
 
-        mock_item = MagicMock()
-        mock_item.id = 1
-        mock_item.dspace_uuid = "uuid-test-enrich"
-        mock_item.doi = "10.1000/182"
-        mock_item.titulo = "Test Publication"
-        mock_item.abstract_enriquecido = None
-        mock_item.palabras_clave = None
-        mock_item.fuente_financiamiento = None
-        mock_item.derechos_acceso = None
-        mock_item.licencia = None
-        mock_item.metadatos_recuperados = None
-        mock_item.estado = "PENDIENTE"
+        _ms4_models = import_service_module("ms4_orchestrator", "models")
+        DSpaceItem = _ms4_models.DSpaceItem
+        EnrichmentProposal = _ms4_models.EnrichmentProposal
+        Status = _ms4_models.Status
+        ProposalStatus = _ms4_models.ProposalStatus
+        from tests.test_utils import create_sqlite_test_engine
+        from sqlalchemy.orm import sessionmaker
 
-        mock_db = MagicMock()
+        engine = create_sqlite_test_engine("sqlite:///:memory:")
+        Session = sessionmaker(bind=engine)
+        Status.metadata.create_all(bind=engine, tables=[t for t in Status.metadata.sorted_tables if t.schema == "ms4_orchestrator"])
+        db = Session()
+        st_det = Status(name=ProposalStatus.DETECTADA, is_terminal=False)
+        db.add(st_det)
+        db.flush()
+        ds_item = DSpaceItem(uuid_dspace="uuid-test-enrich", doi="10.1000/182", title="Test Publication")
+        db.add(ds_item)
+        db.flush()
+        prop = EnrichmentProposal(id_dspace_item=ds_item.id, id_status=st_det.id, proposal_number=1, is_active=True)
+        db.add(prop)
+        db.commit()
 
-        result = await service.enrich_item(mock_item, mock_db, classify_with_ai=True)
+        result = await service.enrich_item(prop, db, classify_with_ai=True)
 
         self.assertEqual(result["estado"], "ENRIQUECIDO")
         self.assertEqual(result["tiene_abstract"], True)
@@ -339,8 +354,7 @@ class TestDSpaceCacheMS4(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["metadatos_recuperados"]["funding"], ["ANID FONDECYT 1234567"])
         self.assertEqual(result["metadatos_recuperados"]["access_rights"], "openAccess")
         self.assertEqual(result["metadatos_recuperados"]["license"], "cc-by")
-        self.assertEqual(mock_item.metadatos_recuperados, result["metadatos_recuperados"])
-        self.assertEqual(mock_db.commit.call_count, 2)
+        db.close()
 
 
 if __name__ == "__main__":

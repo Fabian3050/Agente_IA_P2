@@ -5,20 +5,17 @@ from unittest import mock
 from datetime import datetime
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SERVICES_DIR = os.path.join(PROJECT_ROOT, "services")
-
-if SERVICES_DIR not in sys.path:
-    sys.path.insert(0, SERVICES_DIR)
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from services.ms4_orchestrator.services.campaign_service import (
-    AnnualCampaignManager,
-    compute_next_scheduled_run,
-    ANNUAL_CAMPAIGN_MONTH,
-    ANNUAL_CAMPAIGN_DAY,
-    ANNUAL_CAMPAIGN_HOUR
-)
+from tests.test_utils import import_service_module
+
+_cs = import_service_module("ms4_orchestrator", "services.campaign_service")
+AnnualCampaignManager = _cs.AnnualCampaignManager
+compute_next_scheduled_run = _cs.compute_next_scheduled_run
+ANNUAL_CAMPAIGN_MONTH = _cs.ANNUAL_CAMPAIGN_MONTH
+ANNUAL_CAMPAIGN_DAY = _cs.ANNUAL_CAMPAIGN_DAY
+ANNUAL_CAMPAIGN_HOUR = _cs.ANNUAL_CAMPAIGN_HOUR
 
 
 class TestCampaignService(unittest.TestCase):
@@ -61,7 +58,7 @@ class TestCampaignService(unittest.TestCase):
         self.assertTrue(self.manager.stop_requested)
         self.assertEqual(self.manager.status, "STOPPING")
 
-    @mock.patch("services.ms4_orchestrator.services.campaign_service.SessionLocal")
+    @mock.patch.object(_cs, "SessionLocal")
     def test_start_campaign_spawns_task(self, mock_session):
         """Verifica que start_campaign cambie el estado a ejecución y retorne confirmación."""
         with mock.patch.object(self.manager, "_execute_campaign_pipeline"):

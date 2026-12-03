@@ -296,8 +296,9 @@ def proposal_to_queue_dict(proposal: EnrichmentProposal) -> Dict[str, Any]:
         elif isinstance(spon, str) and spon.strip():
             fund_list = [spon.strip()]
 
-    last_job = sorted(proposal.jobs, key=lambda j: j.created_at or datetime.min, reverse=True)[0] if proposal.jobs else None
-    sources = sorted({fp.source for fp in proposal.field_proposals if fp.source})
+    jobs_list = [j for j in (proposal.jobs or []) if hasattr(j, "created_at")] if isinstance(proposal.jobs, (list, tuple)) else []
+    last_job = sorted(jobs_list, key=lambda j: j.created_at or datetime.min, reverse=True)[0] if jobs_list else None
+    sources = sorted({fp.source for fp in (proposal.field_proposals or []) if getattr(fp, "source", None)}) if isinstance(proposal.field_proposals, (list, tuple)) else []
 
     return {
         "id": str(proposal.id),
