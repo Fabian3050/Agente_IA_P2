@@ -114,6 +114,146 @@ def get_or_create_status(db: Session, name: str) -> Status:
 
 CSV_EXPIRATION_DAYS = int(os.getenv("CSV_EXPIRATION_DAYS", "7"))
 
+DSPACE_RECONCILABLE_FIELDS = {
+    "dc.description.abstract",
+    "dc.subject",
+    "dc.description.sponsorship",
+    "dc.rights.accessRights",
+    "dc.rights.uri",
+    "oaire.version",
+    "cris.concept",
+}
+
+
+def _normalize_field_value(val: Any) -> str:
+    """Normaliza None/[]/espacios/separadores de listas para comparar DSpace-CRIS vs FieldProposal."""
+    if val is None:
+        return ""
+    if isinstance(val, (list, tuple)):
+        parts = [str(x).strip() for x in val if str(x).strip()]
+        return " || ".join(sorted(parts))
+    s = str(val).strip()
+    if not s or s.lower() in ("none", "null", "[]"):
+        return ""
+    if " || " in s:
+        parts = [p.strip() for p in s.split("||") if p.strip()]
+        return " || ".join(sorted(parts))
+    return s
+
+
+def parse_dspace_live_result(raw: Any) -> tuple[Optional[datetime], Optional[Dict[str, Optional[str]]]]:
+    """
+    Soporta retornos de dspace_live_checker como:
+    - datetime (solo timestamp, compatibilidad)
+    - tuple (last_modified, live_fields_dict)
+    - dict {'last_modified': ..., 'fields': ...}
+    """
+    if raw is None:
+        return None, None
+    if isinstance(raw, datetime):
+        return raw, None
+    if isinstance(raw, tuple) and len(raw) == 2:
+        return raw[0], raw[1]
+    if isinstance(raw, dict):
+        return raw.get("last_modified") or raw.get("last_modified_dspace"), raw.get("fields") or raw.get("live_fields")
+    return None, None
+
+
+def reconcile_proposal_with_dspace(
+    db: Session,
+    proposal: EnrichmentProposal,
+    live_last_modified: Optional[datetime],
+    live_fields: Optional[Dict[str, Optional[str]]] = None,
+    on_field_invalidated: Optional[Callable[[FieldProposal, Optional[str]], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Reconciliación campo por campo entre FieldProposal y DSpace-CRIS.
+    Usa last_modified_dspace como optimización de lectura y, si cambió, evalúa cada campo:
+    - Caso A (Exportada y live_val == final_value): fp.field_status = 'Cargado'
+    - Caso B (live_val == original_dspace_value): conserva su estado (cambio externo ajeno)
+    - Caso C (live_val != original_dspace_value y != final_value): solo ese campo -> 'Invalidado'
+    """
+    dspace_item = proposal.dspace_item
+    stored_mod = dspace_item.last_modified_dspace if dspace_item else None
+
+    if live_fields is None:
+        if live_last_modified and stored_mod and live_last_modified != stored_mod:
+            for fp in proposal.field_proposals:
+                if fp.field_name in DSPACE_RECONCILABLE_FIELDS and fp.field_status not in ("Rechazado", "Cargado"):
+                    fp.field_status = "Invalidado"
+            transition_proposal(db, proposal, ProposalStatus.INVALIDADA, "Reconciliacion_timestamp_DSpace")
+            proposal.csv_expires_at = None
+            dspace_item.last_modified_dspace = live_last_modified
+            return {"status": "INVALIDATED_ALL", "invalidated_fields": [fp.field_name for fp in proposal.field_proposals], "loaded_fields": []}
+        return {"status": "UNCHANGED", "invalidated_fields": [], "loaded_fields": []}
+
+    if live_last_modified and stored_mod and live_last_modified == stored_mod:
+        return {"status": "UNCHANGED", "invalidated_fields": [], "loaded_fields": []}
+
+    current_status = proposal.status.name if proposal.status else ProposalStatus.DETECTADA
+    loaded_fields: List[str] = []
+    invalidated_fields: List[str] = []
+
+    reconcilable_fps = [
+        fp for fp in proposal.field_proposals
+        if fp.field_name in DSPACE_RECONCILABLE_FIELDS and fp.field_status != "Rechazado"
+    ]
+
+    for fp in reconcilable_fps:
+        if fp.field_status in ("Invalidado", "Cargado"):
+            continue
+        live_raw = live_fields.get(fp.field_name)
+        live_norm = _normalize_field_value(live_raw)
+        orig_norm = _normalize_field_value(fp.original_dspace_value)
+        final_norm = _normalize_field_value(fp.final_value if fp.final_value is not None else fp.proposed_value)
+
+        # Caso A: Confirmación de carga desde Exportada
+        if current_status == ProposalStatus.EXPORTADA and fp.field_status in ("Aprobado", "Editado") and final_norm and live_norm == final_norm:
+            fp.field_status = "Cargado"
+            fp.updated_at = datetime.utcnow()
+            loaded_fields.append(fp.field_name)
+        # Caso B: Sin cambios en este campo
+        elif live_norm == orig_norm:
+            continue
+        # Caso C: Conflicto externo específico en este campo
+        elif live_norm != final_norm:
+            fp.field_status = "Invalidado"
+            fp.updated_at = datetime.utcnow()
+            invalidated_fields.append(fp.field_name)
+            if on_field_invalidated:
+                on_field_invalidated(fp, live_raw)
+
+    if dspace_item and live_last_modified:
+        dspace_item.last_modified_dspace = live_last_modified
+
+    if not reconcilable_fps:
+        return {"status": "UNCHANGED", "invalidated_fields": invalidated_fields, "loaded_fields": loaded_fields}
+
+    all_invalidated = all(fp.field_status == "Invalidado" for fp in reconcilable_fps)
+    approved_or_loaded = [fp for fp in reconcilable_fps if fp.field_status in ("Aprobado", "Editado", "Cargado")]
+    all_loaded = bool(approved_or_loaded) and all(fp.field_status == "Cargado" for fp in approved_or_loaded)
+    partial_loaded = bool(loaded_fields) and any(fp.field_status in ("Aprobado", "Editado") for fp in reconcilable_fps)
+
+    if all_invalidated:
+        transition_proposal(db, proposal, ProposalStatus.INVALIDADA, "Reconciliacion_todos_invalidados")
+        proposal.csv_expires_at = None
+        return {"status": "INVALIDATED_ALL", "invalidated_fields": invalidated_fields, "loaded_fields": loaded_fields}
+
+    if current_status == ProposalStatus.EXPORTADA and all_loaded:
+        transition_proposal(db, proposal, ProposalStatus.CERRADA, "Reconciliacion_carga_completa")
+        proposal.csv_expires_at = None
+        return {"status": "CLOSED_VERIFIED", "invalidated_fields": invalidated_fields, "loaded_fields": loaded_fields}
+
+    if current_status == ProposalStatus.EXPORTADA and partial_loaded:
+        transition_proposal(db, proposal, ProposalStatus.APROBADA, "Reconciliacion_carga_parcial")
+        proposal.csv_expires_at = None
+        return {"status": "PARTIAL_LOAD_REOPENED", "invalidated_fields": invalidated_fields, "loaded_fields": loaded_fields}
+
+    if invalidated_fields:
+        return {"status": "PARTIAL_INVALIDATED", "invalidated_fields": invalidated_fields, "loaded_fields": loaded_fields}
+
+    return {"status": "NO_CONFLICT", "invalidated_fields": [], "loaded_fields": loaded_fields}
+
 
 def transition_proposal(
     db: Session,
@@ -181,19 +321,20 @@ def expire_stale_exported_proposals(
         dspace_item = prop.dspace_item
         invalidated = False
         if dspace_live_checker and dspace_item:
-            live_mod = dspace_live_checker(dspace_item.uuid_dspace)
-            if live_mod and dspace_item.last_modified_dspace and live_mod != dspace_item.last_modified_dspace:
-                transition_proposal(db, prop, ProposalStatus.INVALIDADA, "Expiracion_CSV_invalidada_DSpace")
+            live_mod, live_fields = parse_dspace_live_result(dspace_live_checker(dspace_item.uuid_dspace))
+            rec_res = reconcile_proposal_with_dspace(db, prop, live_mod, live_fields)
+            if rec_res["status"] in ("INVALIDATED_ALL", "CLOSED_VERIFIED"):
                 prop.csv_expires_at = None
                 db.add(DSpaceSyncLog(
                     id_proposal=prop.id,
                     sync_type="Verification",
-                    http_status_code=409,
-                    details_json={"reason": "CSV_Expired_Invalidated_DSpace"},
+                    http_status_code=409 if rec_res["status"] == "INVALIDATED_ALL" else 200,
+                    details_json={"reason": f"CSV_Expired_{rec_res['status']}", **rec_res},
                 ))
                 invalidated = True
         if not invalidated:
-            transition_proposal(db, prop, ProposalStatus.APROBADA, "Expiracion_CSV_reapertura_Aprobada")
+            if prop.status and prop.status.name == ProposalStatus.EXPORTADA:
+                transition_proposal(db, prop, ProposalStatus.APROBADA, "Expiracion_CSV_reapertura_Aprobada")
             prop.csv_expires_at = None
             db.add(DSpaceSyncLog(
                 id_proposal=prop.id,

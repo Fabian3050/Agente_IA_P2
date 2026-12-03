@@ -109,7 +109,8 @@ def detect_publication(payload: DetectItemRequest, db: Session = Depends(get_db)
         doi=payload.doi,
         title=payload.title,
         last_modified_dspace=payload.last_modified_dspace,
-        force_reprocess=payload.force_reprocess
+        force_reprocess=payload.force_reprocess,
+        original_fields=payload.original_fields,
     )
     return {
         "item_id": str(item.id) if item else None,
@@ -151,7 +152,8 @@ async def curate_publication(
         decision=payload.decision,
         edited_fields=payload.edited_fields,
         rejection_reason=payload.rejection_reason,
-        dspace_live_last_modified=payload.dspace_live_last_modified
+        dspace_live_last_modified=payload.dspace_live_last_modified,
+        dspace_live_fields=payload.dspace_live_fields,
     )
     return result
 

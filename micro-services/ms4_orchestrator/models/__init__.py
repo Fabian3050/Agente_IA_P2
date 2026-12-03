@@ -289,6 +289,7 @@ class DetectItemRequest(BaseModel):
     title: Optional[str] = None
     last_modified_dspace: Optional[datetime] = None
     force_reprocess: bool = False
+    original_fields: Optional[Dict[str, Optional[str]]] = None
 
 
 class CurateDecisionRequest(BaseModel):
@@ -297,3 +298,4 @@ class CurateDecisionRequest(BaseModel):
     edited_fields: Optional[Dict[str, str]] = None
     rejection_reason: Optional[str] = None
     dspace_live_last_modified: Optional[datetime] = None
+    dspace_live_fields: Optional[Dict[str, Optional[str]]] = None

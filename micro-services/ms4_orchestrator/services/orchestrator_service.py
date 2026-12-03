@@ -19,6 +19,8 @@ from services.proposal_adapter import (
     CSV_EXPIRATION_DAYS,
     transition_proposal,
     expire_stale_exported_proposals,
+    parse_dspace_live_result,
+    reconcile_proposal_with_dspace,
 )
 
 logger = logging.getLogger(__name__)
@@ -75,7 +77,8 @@ class MS4Orchestrator:
         doi: Optional[str] = None,
         title: Optional[str] = None,
         last_modified_dspace: Optional[datetime] = None,
-        force_reprocess: bool = False
+        force_reprocess: bool = False,
+        original_fields: Optional[Dict[str, Optional[str]]] = None,
     ) -> Tuple[Optional[EnrichmentProposal], str]:
         dspace_item = db.query(DSpaceItem).filter(DSpaceItem.uuid_dspace == uuid_dspace).first()
 
@@ -144,6 +147,13 @@ class MS4Orchestrator:
             to_status_id=st_det.id,
             trigger_event="Deteccion_inicial",
         ))
+        if original_fields:
+            for f_name, orig_val in original_fields.items():
+                db.add(FieldProposal(
+                    id_proposal=new_prop.id,
+                    field_name=f_name,
+                    original_dspace_value=orig_val,
+                ))
         self._transition_status(db, new_prop, ProposalStatus.EN_RECUPERACION, "Inicio_recuperacion")
         db.commit()
         db.refresh(new_prop)
@@ -228,6 +238,7 @@ class MS4Orchestrator:
         value: Any,
         source: Optional[str],
         rule: Optional[str],
+        original_dspace_value: Optional[str] = None,
     ) -> None:
         if not value:
             return
@@ -241,6 +252,8 @@ class MS4Orchestrator:
             .first()
         )
         if existing:
+            if existing.original_dspace_value is None and original_dspace_value is not None:
+                existing.original_dspace_value = original_dspace_value
             existing.proposed_value = val_str
             if not existing.is_edited_by_curator:
                 existing.final_value = val_str
@@ -251,6 +264,7 @@ class MS4Orchestrator:
             db.add(FieldProposal(
                 id_proposal=proposal_id,
                 field_name=field_name,
+                original_dspace_value=original_dspace_value,
                 proposed_value=val_str,
                 source=source,
                 rule_applied=rule,
@@ -262,10 +276,12 @@ class MS4Orchestrator:
         db: Session,
         proposal: EnrichmentProposal,
         consolidated: Dict[str, Any],
+        original_fields: Optional[Dict[str, Optional[str]]] = None,
     ) -> None:
         if consolidated.get("doi") and proposal.dspace_item and not proposal.dspace_item.doi:
             proposal.dspace_item.doi = consolidated["doi"]
 
+        orig_map = original_fields or {}
         fields_to_save = [
             ("dc.description.abstract", consolidated.get("abstract"), consolidated.get("abstract_source") or "MS1", "prioridad_abstract"),
             ("dc.subject", consolidated.get("author_keywords"), "Fuentes combinadas", "palabras_clave_autor"),
@@ -276,7 +292,10 @@ class MS4Orchestrator:
             ("oaire.version", consolidated.get("version_type"), "OpenAlex/Unpaywall", "version_manuscrito"),
         ]
         for f_name, val, src, rule in fields_to_save:
-            self._upsert_field_proposal(db, proposal.id, f_name, val, src, rule)
+            self._upsert_field_proposal(
+                db, proposal.id, f_name, val, src, rule,
+                original_dspace_value=orig_map.get(f_name),
+            )
 
         funders_list = consolidated.get("funders") or []
         if funders_list:
@@ -403,22 +422,43 @@ class MS4Orchestrator:
         decision: str,
         edited_fields: Optional[Dict[str, str]] = None,
         rejection_reason: Optional[str] = None,
-        dspace_live_last_modified: Optional[datetime] = None
+        dspace_live_last_modified: Optional[datetime] = None,
+        dspace_live_fields: Optional[Dict[str, Optional[str]]] = None,
     ) -> Dict[str, Any]:
         dspace_item = item.dspace_item
         if dspace_live_last_modified and dspace_item and dspace_item.last_modified_dspace:
             if dspace_live_last_modified != dspace_item.last_modified_dspace:
-                self._transition_status(db, item, ProposalStatus.INVALIDADA, "Concurrencia_DSpace")
-                for fp in item.field_proposals:
-                    fp.field_status = "Invalidado"
-                await self.ms3.record_audit(
-                    user_id=user_id,
-                    item_id=item.id,
-                    action="Invalidar",
-                    rejection_reason="Registro modificado en DSpace antes de finalizar curaduría.",
+                invalidated_events: List[Tuple[FieldProposal, Optional[str]]] = []
+                rec_res = reconcile_proposal_with_dspace(
+                    db,
+                    item,
+                    dspace_live_last_modified,
+                    live_fields=dspace_live_fields,
+                    on_field_invalidated=lambda fp, live_v: invalidated_events.append((fp, live_v)),
                 )
+                for fp, live_v in invalidated_events:
+                    await self.ms3.record_audit(
+                        user_id=user_id,
+                        proposal_id=item.id,
+                        field_proposal_id=fp.id,
+                        item_id=item.id,
+                        action="Invalidar",
+                        previous_value={"field": fp.field_name, "original": fp.original_dspace_value},
+                        new_value={"field": fp.field_name, "live_dspace_value": live_v},
+                        rejection_reason="Campo modificado externamente en DSpace-CRIS antes de finalizar curaduría.",
+                    )
+                if rec_res["status"] == "INVALIDATED_ALL":
+                    if not invalidated_events:
+                        await self.ms3.record_audit(
+                            user_id=user_id,
+                            proposal_id=item.id,
+                            item_id=item.id,
+                            action="Invalidar",
+                            rejection_reason="Registro modificado en DSpace antes de finalizar curaduría.",
+                        )
+                    db.commit()
+                    return {"result": "INVALIDADA", "message": "Registro invalidado por modificación en DSpace."}
                 db.commit()
-                return {"result": "INVALIDADA", "message": "Registro invalidado por modificación en DSpace."}
 
         prev_data = self._get_field_map(item)
 
@@ -494,17 +534,25 @@ class MS4Orchestrator:
         for prop in proposals:
             dspace_item = prop.dspace_item
             if dspace_live_checker and dspace_item:
-                live_modified = dspace_live_checker(dspace_item.uuid_dspace)
-                if live_modified and dspace_item.last_modified_dspace and live_modified != dspace_item.last_modified_dspace:
-                    self._transition_status(db, prop, ProposalStatus.INVALIDADA, "Revalidacion_export_CSV")
+                live_modified, live_fields = parse_dspace_live_result(dspace_live_checker(dspace_item.uuid_dspace))
+                rec_res = reconcile_proposal_with_dspace(db, prop, live_modified, live_fields=live_fields)
+                if rec_res["status"] == "INVALIDATED_ALL":
                     db.add(DSpaceSyncLog(
                         id_proposal=prop.id,
                         sync_type="Verification",
                         http_status_code=409,
-                        details_json={"reason": "Invalidated_External_Change"},
+                        details_json={"reason": "Invalidated_External_Change", **rec_res},
                     ))
                     db.commit()
                     continue
+                if rec_res["status"] == "PARTIAL_INVALIDATED":
+                    db.add(DSpaceSyncLog(
+                        id_proposal=prop.id,
+                        sync_type="Verification",
+                        http_status_code=200,
+                        details_json={"reason": "Partial_Field_Invalidation", **rec_res},
+                    ))
+                    db.commit()
             valid_proposals.append(prop)
 
         if not valid_proposals:
@@ -555,10 +603,37 @@ class MS4Orchestrator:
     # -------------------------------------------------------------------------
     # 6. VERIFICACIÓN Y CIERRE DEL CICLO
     # -------------------------------------------------------------------------
-    def mark_as_loaded(self, db: Session, item_id: uuid.UUID, http_status_code: int = 200) -> Dict[str, Any]:
+    def mark_as_loaded(
+        self,
+        db: Session,
+        item_id: uuid.UUID,
+        http_status_code: int = 200,
+        dspace_live_last_modified: Optional[datetime] = None,
+        dspace_live_fields: Optional[Dict[str, Optional[str]]] = None,
+    ) -> Dict[str, Any]:
         proposal = db.query(EnrichmentProposal).filter(EnrichmentProposal.id == item_id).first()
         if not proposal:
             return {"error": "Propuesta no encontrada"}
+
+        if dspace_live_fields is not None:
+            rec_res = reconcile_proposal_with_dspace(
+                db,
+                proposal,
+                dspace_live_last_modified or datetime.utcnow(),
+                live_fields=dspace_live_fields,
+            )
+            db.add(DSpaceSyncLog(
+                id_proposal=proposal.id,
+                sync_type="Verification",
+                http_status_code=409 if rec_res["status"] == "INVALIDATED_ALL" else http_status_code,
+                details_json={"event": "DSpace_Reconciliation", **rec_res},
+            ))
+            db.commit()
+            return {
+                "result": proposal.status.name.upper() if proposal.status else "EXPORTADA",
+                "reconciliation": rec_res,
+                "item_id": str(proposal.id),
+            }
 
         for fp in proposal.field_proposals:
             if fp.field_status in ("Aprobado", "Editado"):

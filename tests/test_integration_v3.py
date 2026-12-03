@@ -321,6 +321,121 @@ class TestIntegrationV3(unittest.TestCase):
         self.db.commit()
         self.assertEqual(_pa.v4_to_ui_estado(prop), "INVALIDADO")
 
+    def test_reconcile_unrelated_dspace_edit_preserves_curation(self):
+        t0 = datetime.utcnow() - timedelta(hours=3)
+        t1 = datetime.utcnow() - timedelta(hours=1)
+        _, prop = self._create_proposal(
+            "uuid-rec-unrelated", ProposalStatus.APROBADA, title="Titulo con errata", last_modified_dspace=t0
+        )
+        self.db.add(FieldProposal(
+            id_proposal=prop.id,
+            field_name="dc.description.abstract",
+            original_dspace_value=None,
+            proposed_value="Abstract recuperado",
+            final_value="Abstract recuperado",
+            field_status="Aprobado",
+        ))
+        self.db.commit()
+
+        batches = self.orchestrator.export_csv_zero_empty_cells(
+            self.db,
+            dspace_live_checker=lambda uid: (t1, {"dc.description.abstract": None}),
+        )
+        self.assertEqual(len(batches), 1)
+        self.db.refresh(prop)
+        self.assertEqual(prop.status.name, ProposalStatus.EXPORTADA)
+        self.assertEqual(prop.field_proposals[0].field_status, "Aprobado")
+
+    def test_reconcile_partial_field_conflict_invalidates_only_changed_field(self):
+        t0 = datetime.utcnow() - timedelta(hours=3)
+        t1 = datetime.utcnow() - timedelta(hours=1)
+        _, prop = self._create_proposal(
+            "uuid-rec-partial", ProposalStatus.APROBADA, title="Paper parcial", last_modified_dspace=t0
+        )
+        fp_abs = FieldProposal(
+            id_proposal=prop.id,
+            field_name="dc.description.abstract",
+            original_dspace_value="",
+            proposed_value="Abstract IA",
+            final_value="Abstract IA",
+            field_status="Aprobado",
+        )
+        fp_kw = FieldProposal(
+            id_proposal=prop.id,
+            field_name="dc.subject",
+            original_dspace_value=None,
+            proposed_value="IA, CRIS",
+            final_value="IA, CRIS",
+            field_status="Aprobado",
+        )
+        self.db.add_all([fp_abs, fp_kw])
+        self.db.commit()
+
+        batches = self.orchestrator.export_csv_zero_empty_cells(
+            self.db,
+            dspace_live_checker=lambda uid: (t1, {
+                "dc.description.abstract": "Abstract escrito manualmente en DSpace",
+                "dc.subject": None,
+            }),
+        )
+        self.assertEqual(len(batches), 1)
+        self.assertEqual(batches[0]["columns"], ["dc.subject", "id"])
+        self.db.refresh(fp_abs)
+        self.db.refresh(fp_kw)
+        self.assertEqual(fp_abs.field_status, "Invalidado")
+        self.assertEqual(fp_kw.field_status, "Aprobado")
+
+    def test_reconcile_mark_as_loaded_full_and_partial(self):
+        t0 = datetime.utcnow() - timedelta(hours=3)
+        t1 = datetime.utcnow() - timedelta(hours=2)
+        t2 = datetime.utcnow() - timedelta(hours=1)
+        _, prop = self._create_proposal(
+            "uuid-rec-load", ProposalStatus.EXPORTADA, title="Carga verificada", last_modified_dspace=t0
+        )
+        fp_abs = FieldProposal(
+            id_proposal=prop.id,
+            field_name="dc.description.abstract",
+            original_dspace_value=None,
+            proposed_value="Abstract aprobado",
+            final_value="Abstract aprobado",
+            field_status="Aprobado",
+        )
+        fp_kw = FieldProposal(
+            id_proposal=prop.id,
+            field_name="dc.subject",
+            original_dspace_value=None,
+            proposed_value="Keywords aprobadas",
+            final_value="Keywords aprobadas",
+            field_status="Editado",
+        )
+        self.db.add_all([fp_abs, fp_kw])
+        self.db.commit()
+
+        # Carga parcial: solo abstract aparece en DSpace -> vuelve a Aprobada para reexportar keywords
+        res1 = self.orchestrator.mark_as_loaded(
+            self.db, prop.id, dspace_live_last_modified=t1,
+            dspace_live_fields={"dc.description.abstract": "Abstract aprobado", "dc.subject": None},
+        )
+        self.db.refresh(prop)
+        self.db.refresh(fp_abs)
+        self.db.refresh(fp_kw)
+        self.assertEqual(res1["reconciliation"]["status"], "PARTIAL_LOAD_REOPENED")
+        self.assertEqual(prop.status.name, ProposalStatus.APROBADA)
+        self.assertEqual(fp_abs.field_status, "Cargado")
+        self.assertEqual(fp_kw.field_status, "Editado")
+
+        # Re-exportar y confirmar carga completa
+        self.orchestrator.export_csv_zero_empty_cells(self.db)
+        res2 = self.orchestrator.mark_as_loaded(
+            self.db, prop.id, dspace_live_last_modified=t2,
+            dspace_live_fields={"dc.description.abstract": "Abstract aprobado", "dc.subject": "Keywords aprobadas"},
+        )
+        self.db.refresh(prop)
+        self.db.refresh(fp_kw)
+        self.assertEqual(res2["reconciliation"]["status"], "CLOSED_VERIFIED")
+        self.assertEqual(prop.status.name, ProposalStatus.CERRADA)
+        self.assertEqual(fp_kw.field_status, "Cargado")
+
 
 if __name__ == "__main__":
     unittest.main()

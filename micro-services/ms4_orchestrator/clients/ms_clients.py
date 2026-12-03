@@ -61,11 +61,16 @@ class MS3Client:
         action: str = "Acción",
         previous_value: Optional[Dict[str, Any]] = None,
         new_value: Optional[Dict[str, Any]] = None,
-        rejection_reason: Optional[str] = None
+        rejection_reason: Optional[str] = None,
+        proposal_id: Optional[Any] = None,
+        field_proposal_id: Optional[Any] = None,
     ) -> Dict[str, Any]:
         url = f"{MS3_URL.rstrip('/')}/audit/"
+        resolved_prop = proposal_id if proposal_id is not None else item_id
         payload = {
             "user_id": str(user_id) if user_id else None,
+            "proposal_id": str(resolved_prop) if resolved_prop else None,
+            "field_proposal_id": str(field_proposal_id) if field_proposal_id else None,
             "item_id": str(item_id) if item_id else None,
             "action": action,
             "previous_value": previous_value,
@@ -84,11 +89,16 @@ class MS3Client:
         action: str = "Acción",
         previous_value: Optional[Dict[str, Any]] = None,
         new_value: Optional[Dict[str, Any]] = None,
-        rejection_reason: Optional[str] = None
+        rejection_reason: Optional[str] = None,
+        proposal_id: Optional[Any] = None,
+        field_proposal_id: Optional[Any] = None,
     ) -> Optional[Dict[str, Any]]:
         url = f"{MS3_URL.rstrip('/')}/audit/"
+        resolved_prop = proposal_id if proposal_id is not None else item_id
         payload = {
             "user_id": str(user_id) if user_id else None,
+            "proposal_id": str(resolved_prop) if resolved_prop else None,
+            "field_proposal_id": str(field_proposal_id) if field_proposal_id else None,
             "item_id": str(item_id) if item_id else None,
             "action": action,
             "previous_value": previous_value,
