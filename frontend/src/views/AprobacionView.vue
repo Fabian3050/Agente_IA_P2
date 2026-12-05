@@ -89,12 +89,12 @@
                   : 'No hay registros completados pendientes de aprobación en este momento.' }}
               </td>
             </tr>
-            <tr
-              v-else
-              v-for="(row, i) in paginatedPendingList"
-              :key="row.id || i"
-              class="border-b border-gray-50 hover:bg-gray-50/40 transition-colors"
-            >
+            <template v-else>
+              <tr
+                v-for="(row, i) in paginatedPendingList"
+                :key="row.id || i"
+                class="border-b border-gray-50 hover:bg-gray-50/40 transition-colors"
+              >
               <td class="px-4 py-3.5 max-w-[240px]">
                 <div class="flex items-center gap-1.5">
                   <span class="text-xs font-mono font-bold text-[#1565C0]">{{ row.registro }}</span>
@@ -201,6 +201,7 @@
                 </div>
               </td>
             </tr>
+            </template>
           </tbody>
         </table>
       </div>
@@ -255,12 +256,12 @@
                 No hay resoluciones registradas en el historial de curaduría.
               </td>
             </tr>
-            <tr
-              v-else
-              v-for="(row, idx) in paginatedHistory"
-              :key="idx"
-              class="border-b border-gray-50 hover:bg-gray-50/50 transition-colors"
-            >
+            <template v-else>
+              <tr
+                v-for="(row, idx) in paginatedHistory"
+                :key="idx"
+                class="border-b border-gray-50 hover:bg-gray-50/50 transition-colors"
+              >
               <td class="px-4 py-3.5 text-xs font-mono font-medium text-[#1565C0] whitespace-nowrap">{{ row.registro }}</td>
               <td class="px-4 py-3.5 whitespace-nowrap">
                 <span class="text-xs font-semibold px-2.5 py-1 bg-blue-50 text-blue-700 rounded-md border border-blue-100">
@@ -296,6 +297,7 @@
               </td>
               <td class="px-4 py-3.5 text-xs text-slate-400 whitespace-nowrap font-mono">{{ row.fecha }}</td>
             </tr>
+            </template>
           </tbody>
         </table>
       </div>
@@ -843,38 +845,26 @@ const loadRealData = async () => {
     ])
     realProposals.value = proposals
 
-    // Resoluciones guardadas en almacenamiento local de la sesión de curaduría
-    let localResolved: Record<string, string> = {}
+    // Limpiar caché obsoleta en localStorage para evitar falsas aprobaciones por dspace_uuid
     try {
-      localResolved = JSON.parse(localStorage.getItem('curator_resolved_records') || '{}')
+      localStorage.removeItem('curator_resolved_records')
     } catch {}
 
-    // Conjunto de identificadores ya resueltos a partir de auditoría real
-    const resolvedAuditMap = new Map<string, string>()
+    // Mapa de la última resolución curatorial registrada en MS3 por id de propuesta
+    const resolvedAuditMap = new Map<string, 'aprobado' | 'rechazado' | 'editado'>()
     for (const log of auditLogs || []) {
       const act = (log.action || '').toLowerCase()
       const rawId = String(log.item_id || '').trim()
-      if (rawId) {
-        if (act.includes('aprob')) resolvedAuditMap.set(rawId, 'aprobado')
-        else if (act.includes('rechaz')) resolvedAuditMap.set(rawId, 'rechazado')
-        else if (act.includes('edit') || act.includes('modif')) resolvedAuditMap.set(rawId, 'editado')
-      }
-    }
-
-    const checkResolved = (id: any, uuid?: string): string | null => {
-      const sId = String(id || '').trim()
-      const sUuid = String(uuid || '').trim()
-      if (localResolved[sId]) return localResolved[sId]
-      if (sUuid && localResolved[sUuid]) return localResolved[sUuid]
-      if (resolvedAuditMap.has(sId)) return resolvedAuditMap.get(sId)!
-      if (sUuid && resolvedAuditMap.has(sUuid)) return resolvedAuditMap.get(sUuid)!
-      return null
+      if (!rawId || resolvedAuditMap.has(rawId)) continue
+      if (act.includes('aprob')) resolvedAuditMap.set(rawId, 'aprobado')
+      else if (act.includes('rechaz')) resolvedAuditMap.set(rawId, 'rechazado')
+      else if (act.includes('edit') || act.includes('modif')) resolvedAuditMap.set(rawId, 'editado')
     }
 
     const pendingItems: any[] = []
     const resolvedQueueHistory: any[] = []
 
-    // 1. Priorizar publicaciones de dspace_enrichment_queue
+    // 1. Priorizar publicaciones reales de la cola en BD (el estado en BD es la única fuente de verdad)
     if (queueRes?.items && queueRes.items.length > 0) {
       for (const it of queueRes.items) {
         const recMeta = it.metadatos_recuperados || {}
@@ -911,7 +901,7 @@ const loadRealData = async () => {
           uuid: it.dspace_uuid,
           title: it.titulo || it.title || `Publicación #${it.id}`,
           doi: it.doi || recMeta.doi || '',
-          registro: `#${it.id}`,
+          registro: `#${String(it.id || '').substring(0, 8)}`,
           campo: campoLabel,
           camposList: campos,
           valor: preview,
@@ -930,15 +920,21 @@ const loadRealData = async () => {
           estadoActual: it.estado
         }
 
-        const auditDecision = checkResolved(it.id, it.dspace_uuid)
-        const isApprovedState = it.estado === 'SINCRONIZADO_DSPACE' || auditDecision === 'aprobado'
-        const isResolvedState = isApprovedState || auditDecision === 'rechazado' || auditDecision === 'editado'
+        const estadoUI = String(it.estado || '').toUpperCase()
+        const estadoV4 = String(it.estado_v4 || '')
+        const isBackendApproved =
+          estadoUI === 'COMPLETO' ||
+          estadoUI === 'SINCRONIZADO_DSPACE' ||
+          estadoV4 === 'Aprobada' ||
+          estadoV4 === 'Exportada' ||
+          estadoV4 === 'Cerrada'
 
-        if (isResolvedState) {
+        if (isBackendApproved) {
           const updDate = it.updated_at ? new Date(it.updated_at) : new Date()
-          const finalState = auditDecision || (it.estado === 'SINCRONIZADO_DSPACE' ? 'aprobado' : 'aprobado')
+          const auditKind = resolvedAuditMap.get(String(it.id))
+          const finalState = auditKind === 'editado' ? 'editado' : 'aprobado'
           resolvedQueueHistory.push({
-            registro: `#${it.id}`,
+            registro: `#${String(it.id || '').substring(0, 8)}`,
             campo: campoLabel,
             valor: preview,
             fuente: it.fuente_enriquecimiento || 'Motor IA / OpenAlex',
@@ -948,58 +944,56 @@ const loadRealData = async () => {
             fecha: updDate.toLocaleDateString('es-CL', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })
           })
         } else {
-          // Registros en estado 'ENRIQUECIDO' esperando aprobación
+          // Registros en estado 'ENRIQUECIDO' (En_revision) esperando aprobación manual
           pendingItems.push(mappedRecord)
         }
       }
     } else if (proposals && proposals.length > 0) {
       // Fallback a propuestas v3 si la cola aún no tiene registros enriquecidos
-      const pending = proposals.filter((p: any) => p.status === 'PENDING_CURATION' || p.status === 'VALIDATING' || p.status === 'ENRICHING' || !p.status || p.status === 'DETECTED')
+      const pending = proposals.filter((p: any) => p.status === 'PENDING_CURATION' || p.status === 'VALIDATING' || p.status === 'ENRICHING' || !p.status || p.status === 'DETECTED' || p.status === 'En_revision')
       for (const p of pending) {
-        const auditDecision = checkResolved(p.id, p.uuid_dspace)
-        const isResolvedState = p.status === 'APROBADA' || p.status === 'APPROVED' || p.status === 'RECHAZADA' || p.status === 'REJECTED' || !!auditDecision
-
-        if (!isResolvedState) {
-          pendingItems.push({
-            fullId: p.id,
-            id: p.id,
-            registro: `#${String(p.id || '').substring(0, 8)}`,
-            title: p.title || `Propuesta #${p.id}`,
-            doi: p.doi || p.candidate_doi || '',
-            campo: p.field_name || p.field || 'Metadato',
-            camposList: [p.field_name || p.field || 'Metadato'],
-            valor: p.suggested_value || p.new_value || p.value || 'Propuesta de valor recuperado',
-            fuente: p.source || p.best_source || 'Motor IA / OpenAlex',
-            confianza: p.confidence ? Math.round(p.confidence * 100) : 95,
-            responsable: 'Curador VRIIC',
-            rol: 'Curador',
-            resumenOriginal: '[Campo incompleto / No registrado]'
-          })
-        }
+        pendingItems.push({
+          fullId: p.id,
+          id: p.id,
+          registro: `#${String(p.id || '').substring(0, 8)}`,
+          title: p.title || `Propuesta #${p.id}`,
+          doi: p.doi || p.candidate_doi || '',
+          campo: p.field_name || p.field || 'Metadato',
+          camposList: [p.field_name || p.field || 'Metadato'],
+          valor: p.suggested_value || p.new_value || p.value || 'Propuesta de valor recuperado',
+          fuente: p.source || p.best_source || 'Motor IA / OpenAlex',
+          confianza: p.confidence ? Math.round(p.confidence * 100) : 95,
+          responsable: 'Curador VRIIC',
+          rol: 'Curador',
+          resumenOriginal: '[Campo incompleto / No registrado]'
+        })
       }
     }
 
     pendingList.value = pendingItems
 
-    // Historial real de auditoría
-    const auditHistory = (auditLogs || []).map((log: any) => {
-      const isApproved = log.action?.toLowerCase().includes('aprob')
-      const isRejected = log.action?.toLowerCase().includes('rechaz')
-      const isEdited = log.action?.toLowerCase().includes('edit') || log.action?.toLowerCase().includes('modif')
-      const state = isApproved ? 'aprobado' : isRejected ? 'rechazado' : isEdited ? 'editado' : 'aprobado'
-      const d = log.timestamp ? new Date(log.timestamp) : new Date()
+    // Historial real de auditoría: filtrar estrictamente acciones de resolución curatorial
+    const auditHistory = (auditLogs || [])
+      .filter((log: any) => {
+        const act = String(log.action || '').toLowerCase()
+        return act.includes('aprob') || act.includes('rechaz') || act.includes('edit') || act.includes('modif')
+      })
+      .map((log: any) => {
+        const act = String(log.action || '').toLowerCase()
+        const state = act.includes('aprob') ? 'aprobado' : act.includes('rechaz') ? 'rechazado' : 'editado'
+        const d = log.timestamp ? new Date(log.timestamp) : new Date()
 
-      return {
-        registro: `#${String(log.item_id || '').substring(0, 8)}`,
-        campo: 'Metadatos Consolidados',
-        valor: typeof log.new_value === 'string' ? log.new_value : (log.new_value?.valor || JSON.stringify(log.new_value || log.previous_value || 'Resuelto')),
-        fuente: 'MS3 Auditoría',
-        responsable: log.user_name || 'Curador VRIIC',
-        rol: log.role || 'Curador',
-        estado: state,
-        fecha: d.toLocaleDateString('es-CL', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })
-      }
-    })
+        return {
+          registro: `#${String(log.item_id || '').substring(0, 8)}`,
+          campo: 'Metadatos Consolidados',
+          valor: typeof log.new_value === 'string' ? log.new_value : (log.new_value?.valor || log.new_value?.titulo || JSON.stringify(log.new_value || log.previous_value || 'Resuelto')),
+          fuente: 'MS3 Auditoría',
+          responsable: log.user_name || 'Curador VRIIC',
+          rol: log.role || 'Curador',
+          estado: state,
+          fecha: d.toLocaleDateString('es-CL', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })
+        }
+      })
 
     // Consolidar historial sin duplicados (resoluciones de cola sincronizada + logs de auditoría)
     const seenHist = new Set<string>()
@@ -1076,65 +1070,14 @@ const applyDecision = async (row: any, decision: 'aprobado' | 'rechazado') => {
   if (!row) return
   const recordKey = String(row.id || row.uuid || '')
 
-  // 1. Inmunidad inmediata ante refresco: registrar en almacenamiento local
-  try {
-    const local = JSON.parse(localStorage.getItem('curator_resolved_records') || '{}')
-    if (row.id) local[String(row.id)] = decision
-    if (row.uuid) local[String(row.uuid)] = decision
-    localStorage.setItem('curator_resolved_records', JSON.stringify(local))
-  } catch {}
-
   if (row?.id) {
     try {
       const storedUser = authService.getStoredUser()
       if (decision === 'aprobado') {
-        await proposalService.approveQueueItem(row.id)
+        await proposalService.approveQueueItem(row.id, storedUser?.id)
       } else {
         await proposalService.rejectQueueItem(row.id, 'Rechazado en sección de aprobación', storedUser?.id)
       }
-
-      // Si tiene uuid distinto de id, asegurar también por uuid en la cola
-      if (row.uuid && String(row.uuid) !== String(row.id)) {
-        try {
-          if (decision === 'aprobado') {
-            await proposalService.approveQueueItem(row.uuid)
-          } else {
-            await proposalService.rejectQueueItem(row.uuid, 'Rechazado en sección de aprobación', storedUser?.id)
-          }
-        } catch {}
-      }
-
-      // Si es una propuesta formal v3 (ItemEnrichment con UUID)
-      if (typeof row.id === 'string' && row.id.includes('-')) {
-        try {
-          const storedUser = authService.getStoredUser()
-          await proposalService.curateProposal(row.id, {
-            action: decision === 'aprobado' ? 'APPROVE' : 'REJECT',
-            curator_id: storedUser?.id
-          })
-        } catch {}
-      }
-
-      // Registrar también en bitácora inmutable de MS3
-      try {
-        const storedUser = authService.getStoredUser()
-        if (storedUser?.id) {
-          await auditService.recordAction({
-            user_id: storedUser.id,
-            item_id: row.uuid || String(row.id),
-            action: decision === 'aprobado' ? 'Aprobar' : 'Rechazar',
-            new_value: {
-              titulo: row.title,
-              doi: row.doi,
-              campo: row.campo,
-              valor: row.valor,
-              uuid: row.uuid,
-              decision: decision,
-              resumen: `${decision === 'aprobado' ? 'Aprobación' : 'Rechazo'} curatorial de metadato (${row.campo}) para la publicación '${row.title}'.`
-            }
-          })
-        }
-      } catch {}
     } catch (err) {
       console.warn('Error registrando decisión en backend:', err)
     }
@@ -1223,13 +1166,6 @@ const saveEditedMetadata = async () => {
     row.licencia = editForm.value.licencia
     row.financiamiento = toArray(editForm.value.fuente_financiamiento.split(',').map(s => s.trim()).filter(Boolean))
     row.valor = editForm.value.abstract_enriquecido || (row.palabrasClave.length ? `Keywords: ${row.palabrasClave.join(', ')}` : row.valor)
-
-    try {
-      const local = JSON.parse(localStorage.getItem('curator_resolved_records') || '{}')
-      if (row.id) local[String(row.id)] = 'editado'
-      if (row.uuid) local[String(row.uuid)] = 'editado'
-      localStorage.setItem('curator_resolved_records', JSON.stringify(local))
-    } catch {}
 
     decisions.value[recordKey] = 'editado'
     countEditados.value++

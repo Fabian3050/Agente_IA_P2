@@ -58,6 +58,7 @@ ALLOWED_TRANSITIONS = {
         ProposalStatus.INVALIDADA,
     },
     ProposalStatus.EN_RECUPERACION: {
+        ProposalStatus.DETECTADA,
         ProposalStatus.COINCIDENCIA_DUDOSA,
         ProposalStatus.EN_CLASIFICACION,
         ProposalStatus.EN_REVISION,
@@ -72,6 +73,9 @@ ALLOWED_TRANSITIONS = {
         ProposalStatus.INVALIDADA,
     },
     ProposalStatus.EN_CLASIFICACION: {
+        ProposalStatus.DETECTADA,
+        ProposalStatus.EN_RECUPERACION,
+        ProposalStatus.COINCIDENCIA_DUDOSA,
         ProposalStatus.EN_REVISION,
         ProposalStatus.RECHAZADA,
         ProposalStatus.INVALIDADA,

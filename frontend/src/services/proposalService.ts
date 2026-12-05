@@ -75,8 +75,10 @@ export const proposalService = {
     return res.data
   },
 
-  async approveQueueItem(id: number | string): Promise<any> {
-    const res = await ms4Client.post(`/dspace/enrichment-queue/${id}/approve`)
+  async approveQueueItem(id: number | string, userId?: string): Promise<any> {
+    const res = await ms4Client.post(`/dspace/enrichment-queue/${id}/approve`, null, {
+      params: userId ? { user_id: userId } : undefined
+    })
     return res.data
   },
 

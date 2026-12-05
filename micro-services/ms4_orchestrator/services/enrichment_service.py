@@ -66,6 +66,8 @@ class EnrichmentService:
 
             max_score = 0.0
             res_ms1 = None
+            ms1_failed = False
+            ms2_failed = False
             try:
                 res_ms1 = await self.ms1_client.retrieve(
                     item_id=item_uuid,
@@ -85,7 +87,7 @@ class EnrichmentService:
                     if isinstance(kw_list, list):
                         keywords_acumuladas.update([str(k).strip() for k in kw_list if str(k).strip()])
                     elif isinstance(kw_list, str):
-                        keywords_acumuladas.add(kw_list.strip())
+                        keywords_acumuladas.update([k.strip() for k in kw_list.split(",") if k.strip()])
                 if consolidated.get("funding_agency"):
                     financiamiento_acumulado.add(str(consolidated["funding_agency"]).strip())
                 if consolidated.get("oa_status"):
@@ -101,6 +103,7 @@ class EnrichmentService:
                 if consolidated.get("abstract_source"):
                     fuentes_utilizadas.add(consolidated["abstract_source"])
             except Exception as e_ms1:
+                ms1_failed = True
                 print(f"[EnrichmentService] Error consultando MS1: {e_ms1}")
 
             if not abstract_encontrado and titulo and len(titulo.strip()) > 5:
@@ -157,6 +160,7 @@ class EnrichmentService:
                         elif res_ms2.get("area_ods"):
                             area_ods_val = res_ms2["area_ods"] if isinstance(res_ms2["area_ods"], list) else [res_ms2["area_ods"]]
                     except Exception as e_ms2:
+                        ms2_failed = True
                         print(f"[EnrichmentService] Error consultando MS2: {e_ms2}")
 
             src_label = ", ".join(sorted(fuentes_utilizadas)) if fuentes_utilizadas else None
@@ -232,21 +236,42 @@ class EnrichmentService:
             upsert_field_proposal(db, item, "metadatos_recuperados", proposed_value=metadatos_recuperados_payload, source=src_label)
 
             ms1_outcome = res_ms1.get("outcome") if isinstance(res_ms1, dict) else None
+            has_recovered_metadata = bool(
+                abstract_encontrado
+                or keywords_acumuladas
+                or financiamiento_acumulado
+                or derechos_acceso
+                or licencia_encontrada
+                or area_ocde_val
+                or area_ods_val
+                or updated_dict.get("abstract_enriquecido")
+            )
             if ms1_outcome == "COINCIDENCIA_DUDOSA" or (max_score > 0.0 and max_score < 0.8):
                 set_proposal_status(db, item, ProposalStatus.COINCIDENCIA_DUDOSA, "Match_dudoso")
                 job.status = "Completado"
-            elif abstract_encontrado or keywords_acumuladas or area_ocde_val or area_ods_val or updated_dict.get("abstract_enriquecido"):
+                job.last_error = None
+            elif has_recovered_metadata:
                 set_proposal_status(db, item, ProposalStatus.EN_REVISION, "Enriquecido_para_revision")
                 job.status = "Completado"
+                job.last_error = None
+            elif ms1_failed or ms2_failed:
+                set_proposal_status(db, item, ProposalStatus.DETECTADA, "Reencolado_por_error_servicio")
+                job.status = "Fallido"
+                job.last_error = "Error temporal consultando MS1/MS2 sin metadatos recuperados; reencolado a pendiente."
             else:
+                set_proposal_status(db, item, ProposalStatus.EN_REVISION, "Sin_datos_revision_manual")
                 job.status = "Completado"
-
-            job.last_error = None
+                job.last_error = None
 
         except Exception as e:
             job.status = "Fallido"
             job.last_error = str(e)
             print(f"Error general enriqueciendo propuesta {item.id} ({dspace_uuid}): {e}")
+            try:
+                if item.status and item.status.name in (ProposalStatus.EN_RECUPERACION, ProposalStatus.EN_CLASIFICACION):
+                    set_proposal_status(db, item, ProposalStatus.DETECTADA, "Error_enriquecimiento_reencolado")
+            except Exception:
+                pass
 
         item.updated_at = datetime.utcnow()
         db.commit()
@@ -270,12 +295,24 @@ class EnrichmentService:
 
     async def enrich_batch(self, limit: int = 5, estado_filtro: str = "PENDIENTE", classify_with_ai: bool = True, db: Session = None) -> Dict[str, Any]:
         from services.proposal_adapter import UI_TO_V4_ESTADOS
-        target_states = UI_TO_V4_ESTADOS.get(str(estado_filtro).upper(), [ProposalStatus.DETECTADA])
+        filtro_upper = str(estado_filtro).upper()
+        if filtro_upper == "PENDIENTE":
+            target_states = [
+                ProposalStatus.EN_RECUPERACION,
+                ProposalStatus.EN_CLASIFICACION,
+                ProposalStatus.DETECTADA,
+            ]
+        else:
+            target_states = UI_TO_V4_ESTADOS.get(filtro_upper, [ProposalStatus.DETECTADA])
+        in_progress_priority = case(
+            (Status.name.in_([ProposalStatus.EN_RECUPERACION, ProposalStatus.EN_CLASIFICACION]), 0),
+            else_=1,
+        )
         items = (
             db.query(EnrichmentProposal)
             .join(Status)
             .filter(Status.name.in_(target_states))
-            .order_by(EnrichmentProposal.created_at.asc())
+            .order_by(in_progress_priority.asc(), EnrichmentProposal.created_at.asc())
             .limit(limit)
             .all()
         )

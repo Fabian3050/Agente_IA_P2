@@ -961,6 +961,7 @@ def validate_record(
 @router.post("/enrichment-queue/{item_id}/approve")
 def approve_queue_item(
     item_id: str,
+    user_id: Optional[str] = Query(None, description="ID del curador que aprueba"),
     db: Session = Depends(get_db)
 ):
     """
@@ -977,6 +978,7 @@ def approve_queue_item(
     item.updated_at = datetime.utcnow()
     db.commit()
     db.refresh(item)
+    _DASHBOARD_STATS_CACHE["data"] = None
     d = proposal_to_queue_dict(item)
 
     try:
@@ -986,6 +988,7 @@ def approve_queue_item(
             from ms4_orchestrator.clients.ms_clients import MS3Client
         ms3_client = MS3Client()
         ms3_client.record_audit_sync(
+            user_id=user_id,
             item_id=str(item.id),
             action="Aprobar",
             new_value={"titulo": d.get("titulo"), "estado": "APROBADA", "doi": d.get("doi")}

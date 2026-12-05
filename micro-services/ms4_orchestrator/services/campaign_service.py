@@ -4,6 +4,7 @@ import os
 import threading
 from datetime import datetime
 from typing import Optional, Dict, Any
+from sqlalchemy import case
 from sqlalchemy.orm import Session
 
 from common.database import SessionLocal
@@ -213,12 +214,18 @@ class AnnualCampaignManager:
         try:
             print("[CampaignManager] Iniciando pipeline de campaña...", flush=True)
 
+            target_campaign_states = [
+                ProposalStatus.EN_RECUPERACION,
+                ProposalStatus.EN_CLASIFICACION,
+                ProposalStatus.DETECTADA,
+            ]
+
             # 1. Escaneo inicial de DSpace-CRIS SOLO si auto_harvest está habilitado y la cola está vacía
             if auto_harvest:
                 pending_count = (
                     db.query(EnrichmentProposal)
                     .join(Status)
-                    .filter(Status.name == ProposalStatus.DETECTADA)
+                    .filter(Status.name.in_(target_campaign_states))
                     .count()
                 )
                 if pending_count == 0:
@@ -230,7 +237,7 @@ class AnnualCampaignManager:
                         logger.warning(f"[CampaignManager] Advertencia en escaneo inicial de DSpace: {e_scan}")
                         print(f"[CampaignManager] Advertencia en escaneo inicial: {e_scan}", flush=True)
                 else:
-                    self.current_step = f"Cola detectada con {pending_count} registros pendientes. Iniciando enriquecimiento directo..."
+                    self.current_step = f"Cola detectada con {pending_count} registros pendientes o en proceso. Iniciando enriquecimiento directo..."
                     print(f"[CampaignManager] {self.current_step}", flush=True)
 
             if self.stop_requested:
@@ -238,24 +245,29 @@ class AnnualCampaignManager:
                 self.current_step = "Campaña detenida a solicitud del usuario."
                 return
 
-            # 2. Consultar registros PENDIENTES (Detectada) en la cola
+            # 2. Consultar registros EN PROCESO (En_recuperacion / En_clasificacion) y PENDIENTES (Detectada)
+            # Se priorizan los registros en proceso para concluir su ciclo antes de continuar con los pendientes.
             self.status = "ENRICHING"
-            self.current_step = "Consultando registros pendientes en la cola..."
+            self.current_step = "Consultando registros en proceso y pendientes en la cola..."
 
+            in_progress_priority = case(
+                (Status.name.in_([ProposalStatus.EN_RECUPERACION, ProposalStatus.EN_CLASIFICACION]), 0),
+                else_=1,
+            )
             pending_items = (
                 db.query(EnrichmentProposal)
                 .join(Status)
-                .filter(Status.name == ProposalStatus.DETECTADA)
-                .order_by(EnrichmentProposal.created_at.asc())
+                .filter(Status.name.in_(target_campaign_states))
+                .order_by(in_progress_priority.asc(), EnrichmentProposal.created_at.asc())
                 .all()
             )
 
             self.total_items = len(pending_items)
-            self.current_step = f"Enriqueciendo {self.total_items} publicaciones pendientes..."
+            self.current_step = f"Enriqueciendo {self.total_items} publicaciones (en proceso y pendientes)..."
             print(f"[CampaignManager] Total de publicaciones a procesar: {self.total_items}", flush=True)
 
             if self.total_items == 0:
-                self.current_step = "No se encontraron publicaciones en estado PENDIENTE en la cola."
+                self.current_step = "No se encontraron publicaciones en estado PENDIENTE o EN PROCESO en la cola."
                 self.status = "COMPLETED"
                 print(f"[CampaignManager] {self.current_step}", flush=True)
                 return
