@@ -79,7 +79,15 @@ def process_rabbitmq_request(payload: dict):
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         res = loop.run_until_complete(
-            worker.execute_retrieval(item_id=item_id, doi=doi, title=title, db=db)
+            worker.execute_retrieval(
+                item_id=item_id,
+                doi=doi,
+                title=title,
+                db=db,
+                excluded_dois=payload.get("excluded_dois"),
+                excluded_titles=payload.get("excluded_titles"),
+                excluded_sources=payload.get("excluded_sources"),
+            )
         )
         loop.close()
 

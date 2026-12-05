@@ -14,7 +14,7 @@ from clients.ms_clients import MS1Client, MS2Client
 from services.dspace_service import normalize_license
 from services.proposal_adapter import (
     set_proposal_status, upsert_field_proposal, get_field_proposal,
-    find_proposal_by_identifier, proposal_to_queue_dict
+    find_proposal_by_identifier, proposal_to_queue_dict, upsert_item_categories
 )
 
 class EnrichmentService:
@@ -148,9 +148,13 @@ class EnrichmentService:
                             abstract=abstract_para_llm,
                             keywords=", ".join(keywords_acumuladas) if keywords_acumuladas else None
                         )
-                        if res_ms2.get("area_ocde"):
+                        if res_ms2.get("ocde_categories"):
+                            area_ocde_val = res_ms2["ocde_categories"]
+                        elif res_ms2.get("area_ocde"):
                             area_ocde_val = res_ms2["area_ocde"] if isinstance(res_ms2["area_ocde"], list) else [res_ms2["area_ocde"]]
-                        if res_ms2.get("area_ods"):
+                        if res_ms2.get("ods_categories"):
+                            area_ods_val = res_ms2["ods_categories"]
+                        elif res_ms2.get("area_ods"):
                             area_ods_val = res_ms2["area_ods"] if isinstance(res_ms2["area_ods"], list) else [res_ms2["area_ods"]]
                     except Exception as e_ms2:
                         print(f"[EnrichmentService] Error consultando MS2: {e_ms2}")
@@ -180,8 +184,6 @@ class EnrichmentService:
                             funding_agency=ag[:255],
                             source=(src_label or "Crossref/OpenAlex")[:100],
                         ))
-                if financiamiento_acumulado:
-                    upsert_field_proposal(db, item, "dc.description.sponsorship", proposed_value=list(sorted(financiamiento_acumulado)), source=src_label or "Crossref/OpenAlex")
             if derechos_acceso:
                 upsert_field_proposal(db, item, "dc.rights.accessRights", proposed_value=derechos_acceso, source=src_label or "Unpaywall")
             if licencia_encontrada:
@@ -189,9 +191,9 @@ class EnrichmentService:
             if doi_encontrado and dspace_item and not dspace_item.doi:
                 dspace_item.doi = doi_encontrado
             if area_ocde_val is not None:
-                upsert_field_proposal(db, item, "area_ocde", proposed_value=area_ocde_val, source="MS2_LLM")
+                upsert_item_categories(db, item.id, "OCDE", area_ocde_val, origin="LLM")
             if area_ods_val is not None:
-                upsert_field_proposal(db, item, "area_ods", proposed_value=area_ods_val, source="MS2_LLM")
+                upsert_item_categories(db, item.id, "ODS", area_ods_val, origin="LLM")
 
             t_total_seconds = max(0.05, (datetime.utcnow() - t_start).total_seconds())
             t_total_ms = int(t_total_seconds * 1000)
@@ -360,16 +362,16 @@ class EnrichmentService:
                     )
                     if necesita_clasificar_ocde:
                         if res_ms2.get("ocde_categories"):
-                            upsert_field_proposal(db, item, "area_ocde", proposed_value=res_ms2["ocde_categories"], source="MS2_LLM")
+                            upsert_item_categories(db, item.id, "OCDE", res_ms2["ocde_categories"], origin="LLM")
                         elif res_ms2.get("area_ocde"):
                             val = res_ms2["area_ocde"] if isinstance(res_ms2["area_ocde"], list) else [res_ms2["area_ocde"]]
-                            upsert_field_proposal(db, item, "area_ocde", proposed_value=val, source="MS2_LLM")
+                            upsert_item_categories(db, item.id, "OCDE", val, origin="LLM")
                     if necesita_clasificar_ods:
                         if res_ms2.get("ods_categories"):
-                            upsert_field_proposal(db, item, "area_ods", proposed_value=res_ms2["ods_categories"], source="MS2_LLM")
+                            upsert_item_categories(db, item.id, "ODS", res_ms2["ods_categories"], origin="LLM")
                         elif res_ms2.get("area_ods"):
                             val = res_ms2["area_ods"] if isinstance(res_ms2["area_ods"], list) else [res_ms2["area_ods"]]
-                            upsert_field_proposal(db, item, "area_ods", proposed_value=val, source="MS2_LLM")
+                            upsert_item_categories(db, item.id, "ODS", val, origin="LLM")
                 except Exception as e_ms2:
                     print(f"Error clasificando en MS2 para {item_dict.get('dspace_uuid') or item.id}: {e_ms2}")
 
@@ -662,8 +664,7 @@ class EnrichmentService:
             items = [prop] if prop else []
         elif reset_all:
             items = (
-                query.join(FieldProposal)
-                .filter(FieldProposal.field_name.in_(["area_ocde", "area_ods"]))
+                query.join(ItemCategory)
                 .distinct()
                 .all()
             )

@@ -1,5 +1,6 @@
 import csv
 import io
+import json as _json
 import uuid
 import logging
 from datetime import datetime, timedelta
@@ -21,6 +22,8 @@ from services.proposal_adapter import (
     expire_stale_exported_proposals,
     parse_dspace_live_result,
     reconcile_proposal_with_dspace,
+    upsert_item_categories,
+    get_proposal_categories_by_scheme,
 )
 
 logger = logging.getLogger(__name__)
@@ -125,6 +128,11 @@ class MS4Orchestrator:
             db.add(dspace_item)
             db.flush()
 
+        db.query(EnrichmentProposal).filter(
+            EnrichmentProposal.id_dspace_item == dspace_item.id,
+            EnrichmentProposal.is_active == True,  # noqa: E712
+        ).update({"is_active": False}, synchronize_session=False)
+
         max_num = (
             db.query(func.max(EnrichmentProposal.proposal_number))
             .filter(EnrichmentProposal.id_dspace_item == dspace_item.id)
@@ -166,6 +174,68 @@ class MS4Orchestrator:
     # -------------------------------------------------------------------------
     ACTIVE_RETRIEVAL_SOURCES = ("Crossref", "OpenAlex", "Unpaywall", "Europe PMC", "Semantic Scholar")
 
+    def _collect_reprocess_exclusions(
+        self,
+        db: Session,
+        dspace_item: Optional[DSpaceItem],
+        current_proposal_id: Optional[uuid.UUID] = None,
+    ) -> Dict[str, List[str]]:
+        """Extrae DOIs, títulos y fuentes de propuestas rechazadas previas del mismo DSpaceItem."""
+        excluded_dois: List[str] = []
+        excluded_titles: List[str] = []
+        excluded_sources: List[str] = []
+        if not dspace_item:
+            return {"excluded_dois": excluded_dois, "excluded_titles": excluded_titles, "excluded_sources": excluded_sources}
+
+        st_rech = db.query(Status).filter(Status.name == ProposalStatus.RECHAZADA).first()
+        if not st_rech:
+            return {"excluded_dois": excluded_dois, "excluded_titles": excluded_titles, "excluded_sources": excluded_sources}
+
+        q = db.query(EnrichmentProposal).filter(
+            EnrichmentProposal.id_dspace_item == dspace_item.id,
+            EnrichmentProposal.id_status == st_rech.id,
+        )
+        if current_proposal_id:
+            q = q.filter(EnrichmentProposal.id != current_proposal_id)
+
+        rejected_props = q.all()
+        if not rejected_props:
+            return {"excluded_dois": excluded_dois, "excluded_titles": excluded_titles, "excluded_sources": excluded_sources}
+
+        seen_dois, seen_titles, seen_sources = set(), set(), set()
+        for prev_prop in rejected_props:
+            for fp in (prev_prop.field_proposals or []):
+                if fp.field_name == "metadatos_recuperados" and (fp.final_value or fp.proposed_value):
+                    try:
+                        meta = _json.loads(fp.final_value or fp.proposed_value)
+                        if isinstance(meta, dict):
+                            m_doi = str(meta.get("doi") or "").strip()
+                            if m_doi and m_doi.lower() not in seen_dois:
+                                seen_dois.add(m_doi.lower())
+                                excluded_dois.append(m_doi)
+                            m_title = str(meta.get("title") or "").strip()
+                            if m_title and m_title.lower() not in seen_titles:
+                                seen_titles.add(m_title.lower())
+                                excluded_titles.append(m_title)
+                            for s in (meta.get("sources") or []):
+                                s_str = str(s).strip()
+                                if s_str and s_str.lower() not in seen_sources:
+                                    seen_sources.add(s_str.lower())
+                                    excluded_sources.append(s_str)
+                    except Exception:
+                        pass
+                elif fp.field_status == "Rechazado" and fp.source:
+                    for part in str(fp.source).split(","):
+                        s_str = part.strip()
+                        if s_str and s_str.lower() not in seen_sources and s_str != "Curador":
+                            seen_sources.add(s_str.lower())
+                            excluded_sources.append(s_str)
+        return {
+            "excluded_dois": excluded_dois,
+            "excluded_titles": excluded_titles,
+            "excluded_sources": excluded_sources,
+        }
+
     def dispatch_retrieval_async(self, db: Session, proposal: EnrichmentProposal) -> bool:
         self._transition_status(db, proposal, ProposalStatus.EN_RECUPERACION, "Despacho_RabbitMQ_MS1")
         source_jobs: Dict[str, str] = {}
@@ -178,6 +248,7 @@ class MS4Orchestrator:
         db.commit()
 
         dspace_item = proposal.dspace_item
+        exclusions = self._collect_reprocess_exclusions(db, dspace_item, current_proposal_id=proposal.id)
         payload = {
             "job_id": str(primary_job_id),
             "source_jobs": source_jobs,
@@ -186,6 +257,9 @@ class MS4Orchestrator:
             "uuid_dspace": dspace_item.uuid_dspace if dspace_item else "",
             "doi": dspace_item.doi if dspace_item else None,
             "title": dspace_item.title if dspace_item else None,
+            "excluded_dois": exclusions["excluded_dois"],
+            "excluded_titles": exclusions["excluded_titles"],
+            "excluded_sources": exclusions["excluded_sources"],
             "reply_queue": "dspace.retrieval.responses",
         }
         published = publish_event("dspace.retrieval.requests", payload)
@@ -310,7 +384,6 @@ class MS4Orchestrator:
             ("dc.description.abstract", consolidated.get("abstract"), consolidated.get("abstract_source") or "MS1", "prioridad_abstract"),
             ("dc.subject", consolidated.get("author_keywords"), "Fuentes combinadas", "palabras_clave_autor"),
             ("cris.concept", consolidated.get("automated_concepts"), "OpenAlex", "conceptos_algoritmicos"),
-            ("dc.description.sponsorship", consolidated.get("funding_agency"), "Crossref/OpenAlex", "desglose_financiamiento"),
             ("dc.rights.accessRights", consolidated.get("oa_status"), "Unpaywall", "open_access_estandar"),
             ("dc.rights.uri", consolidated.get("license"), "Unpaywall", "licencia_estandar"),
             ("oaire.version", consolidated.get("version_type"), "OpenAlex/Unpaywall", "version_manuscrito"),
@@ -352,11 +425,15 @@ class MS4Orchestrator:
         db.commit()
 
         dspace_item = proposal.dspace_item
+        exclusions = self._collect_reprocess_exclusions(db, dspace_item, current_proposal_id=proposal.id)
         try:
             res_ms1 = await self.ms1.retrieve(
                 item_id=proposal.id,
                 doi=dspace_item.doi if dspace_item else None,
                 title=dspace_item.title if dspace_item else None,
+                excluded_dois=exclusions["excluded_dois"] or None,
+                excluded_titles=exclusions["excluded_titles"] or None,
+                excluded_sources=exclusions["excluded_sources"] or None,
             )
             outcome = res_ms1.get("outcome")
             consolidated = res_ms1.get("consolidated", {})
@@ -401,26 +478,12 @@ class MS4Orchestrator:
                 abstract=field_map.get("dc.description.abstract"),
                 keywords=field_map.get("dc.subject"),
             )
-            for idx, c in enumerate(res_ms2.get("ocde_categories", [])[:2], start=1):
-                code = c.get("codigo_disciplina") or c.get("codigo_subarea") or c.get("codigo_area") or f"ocde-{idx}"
-                cat_uuid = uuid.uuid5(uuid.NAMESPACE_DNS, f"OCDE:{code}")
-                db.add(ItemCategory(
-                    id_proposal=proposal.id,
-                    id_category=cat_uuid,
-                    origin="LLM",
-                    priority_order=idx,
-                    confidence_score=c.get("confidence_score", 0.95),
-                ))
-            for idx, c in enumerate(res_ms2.get("ods_categories", [])[:2], start=1):
-                code = c.get("numero_ods") or f"ods-{idx}"
-                cat_uuid = uuid.uuid5(uuid.NAMESPACE_DNS, f"ODS:{code}")
-                db.add(ItemCategory(
-                    id_proposal=proposal.id,
-                    id_category=cat_uuid,
-                    origin="LLM",
-                    priority_order=idx,
-                    confidence_score=c.get("confidence_score", 0.95),
-                ))
+            ocde_raw = res_ms2.get("ocde_categories") or res_ms2.get("area_ocde")
+            if ocde_raw:
+                upsert_item_categories(db, proposal.id, "OCDE", ocde_raw, origin="LLM")
+            ods_raw = res_ms2.get("ods_categories") or res_ms2.get("area_ods")
+            if ods_raw:
+                upsert_item_categories(db, proposal.id, "ODS", ods_raw, origin="LLM")
 
             job_cls.status = "Completado"
             self._transition_status(db, proposal, ProposalStatus.EN_REVISION, "MS2_clasificado")
@@ -556,15 +619,34 @@ class MS4Orchestrator:
                 db.commit()
 
         prev_data = self._get_field_map(item)
+        prev_by_field = {
+            fp.field_name: (fp.final_value if fp.final_value is not None else fp.proposed_value)
+            for fp in (item.field_proposals or [])
+        }
 
         if decision == "Rechazar":
             self._transition_status(db, item, ProposalStatus.RECHAZADA, "Decision_rechazo")
-            for fp in item.field_proposals:
-                fp.field_status = "Rechazado"
+            for pf in (item.fundings or []):
+                pf.is_approved = False
+            for ic in (item.categories or []):
+                ic.is_approved = False
+            if item.field_proposals:
+                for fp in item.field_proposals:
+                    fp.field_status = "Rechazado"
+                    self._enqueue_audit_outbox(
+                        db,
+                        user_id=user_id,
+                        proposal_id=item.id,
+                        field_proposal_id=fp.id,
+                        action="Rechazar",
+                        previous_value={"field": fp.field_name, "value": prev_by_field.get(fp.field_name)},
+                        rejection_reason=rejection_reason,
+                    )
             self._enqueue_audit_outbox(
                 db,
                 user_id=user_id,
                 proposal_id=item.id,
+                field_proposal_id=None,
                 action="Rechazar",
                 previous_value=prev_data,
                 rejection_reason=rejection_reason,
@@ -573,38 +655,80 @@ class MS4Orchestrator:
             await self.process_outbox_events(db)
             return {"result": "RECHAZADA"}
 
+        edited_fp_names = set()
         if edited_fields:
             for f_name, new_val in edited_fields.items():
+                if f_name in ("dc.description.sponsorship", "fuente_financiamiento"):
+                    db.query(ProposalFunding).filter(ProposalFunding.id_proposal == item.id).delete(synchronize_session=False)
+                    agencies = new_val if isinstance(new_val, list) else [x.strip() for x in str(new_val or "").replace("||", ",").split(",") if x.strip()]
+                    for ag in agencies:
+                        db.add(ProposalFunding(
+                            id_proposal=item.id,
+                            funding_agency=str(ag)[:255],
+                            source="Curador",
+                            is_approved=True,
+                            is_edited_by_curator=True,
+                        ))
+                    continue
+                if f_name in ("area_ocde", "area_ods"):
+                    scheme = "OCDE" if f_name == "area_ocde" else "ODS"
+                    vals = new_val if isinstance(new_val, list) else [x.strip() for x in str(new_val or "").replace("||", ",").split(",") if x.strip()]
+                    upsert_item_categories(db, item.id, scheme, vals, origin="Curador")
+                    continue
+
+                edited_fp_names.add(f_name)
+                val_str = ", ".join(str(x) for x in new_val) if isinstance(new_val, list) else new_val
                 fp = (
                     db.query(FieldProposal)
                     .filter(FieldProposal.id_proposal == item.id, FieldProposal.field_name == f_name)
                     .first()
                 )
                 if fp:
-                    fp.final_value = new_val
+                    fp.final_value = val_str
                     fp.is_edited_by_curator = True
                     fp.field_status = "Editado"
                 else:
                     db.add(FieldProposal(
                         id_proposal=item.id,
                         field_name=f_name,
-                        proposed_value=new_val,
-                        final_value=new_val,
+                        proposed_value=val_str,
+                        final_value=val_str,
                         source="Curador",
                         field_status="Editado",
                         is_edited_by_curator=True,
                     ))
 
-        for fp in item.field_proposals:
+        db.flush()
+        db.refresh(item)
+
+        for pf in (item.fundings or []):
+            pf.is_approved = True
+        for ic in (item.categories or []):
+            ic.is_approved = True
+
+        for fp in (item.field_proposals or []):
             if fp.field_status == "Pendiente":
                 fp.field_status = "Aprobado"
 
         self._transition_status(db, item, ProposalStatus.APROBADA, "Decision_aprobacion")
         new_data = self._get_field_map(item)
+        if item.field_proposals:
+            for fp in item.field_proposals:
+                fp_action = "Editar" if (fp.field_name in edited_fp_names or fp.is_edited_by_curator) else "Aprobar"
+                self._enqueue_audit_outbox(
+                    db,
+                    user_id=user_id,
+                    proposal_id=item.id,
+                    field_proposal_id=fp.id,
+                    action=fp_action,
+                    previous_value={"field": fp.field_name, "value": prev_by_field.get(fp.field_name)},
+                    new_value={"field": fp.field_name, "value": fp.final_value if fp.final_value is not None else fp.proposed_value},
+                )
         self._enqueue_audit_outbox(
             db,
             user_id=user_id,
             proposal_id=item.id,
+            field_proposal_id=None,
             action="Editar" if edited_fields else "Aprobar",
             previous_value=prev_data,
             new_value=new_data,
@@ -657,16 +781,18 @@ class MS4Orchestrator:
         if not valid_proposals:
             return []
 
-        import json as _json
-
         MULTIVALUE_CSV_FIELDS = {
             "dc.subject",
-            "dc.description.sponsorship",
             "cris.concept",
+        }
+        INTERNAL_EXCLUDED_FIELDS = {
+            "tipo_recurso",
+            "tipo_falencia",
+            "metadatos_recuperados",
+            "dc.description.sponsorship",
             "area_ocde",
             "area_ods",
         }
-        INTERNAL_EXCLUDED_FIELDS = {"tipo_recurso", "tipo_falencia", "metadatos_recuperados"}
 
         def _format_csv_val(field_name: str, raw_val: Any) -> str:
             if raw_val is None:
@@ -707,14 +833,20 @@ class MS4Orchestrator:
                 if formatted:
                     row[fp.field_name] = formatted
 
-            # Incluir entidades 1:N de ProposalFunding si aún no está dc.description.sponsorship
-            if "dc.description.sponsorship" not in row and prop.fundings:
+            # Serializar entidades normalizadas aprobadas (ProposalFunding e ItemCategory) con delimitador ' || '
+            if prop.fundings:
                 agencies = []
                 for f in prop.fundings:
-                    if f.funding_agency and f.funding_agency.strip() and f.funding_agency.strip() not in agencies:
+                    if getattr(f, "is_approved", False) and f.funding_agency and f.funding_agency.strip() and f.funding_agency.strip() not in agencies:
                         agencies.append(f.funding_agency.strip())
                 if agencies:
                     row["dc.description.sponsorship"] = " || ".join(agencies)
+
+            cats_approved = get_proposal_categories_by_scheme(db, prop, approved_only=True)
+            if cats_approved["OCDE"]:
+                row["area_ocde"] = " || ".join(cats_approved["OCDE"])
+            if cats_approved["ODS"]:
+                row["area_ods"] = " || ".join(cats_approved["ODS"])
 
             if len(row) <= 1:
                 continue

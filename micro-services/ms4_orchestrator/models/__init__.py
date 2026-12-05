@@ -85,6 +85,7 @@ class EnrichmentProposal(Base):
             "id_dspace_item",
             unique=True,
             postgresql_where=(Column("is_active") == True),  # noqa: E712
+            sqlite_where=(Column("is_active") == True),  # noqa: E712
         ),
         {"schema": "ms4_orchestrator", "extend_existing": True},
     )
@@ -221,6 +222,19 @@ class ItemCategory(Base):
     is_approved = Column(Boolean, default=False, nullable=False)
 
     proposal = relationship("EnrichmentProposal", back_populates="categories")
+
+
+class CategoryCatalog(Base):
+    """Referencia de lectura/escritura a ms2_classification.category para resolver ItemCategory."""
+    __tablename__ = "category"
+    __table_args__ = {"schema": "ms2_classification", "extend_existing": True}
+
+    id = Column(Uuid, primary_key=True, default=uuid.uuid4)
+    code = Column(String(50), nullable=False)
+    name = Column(String(255), nullable=False)
+    scheme = Column(String(20), nullable=False)
+    version = Column(String(20), nullable=False, default="v1")
+    description = Column(Text, nullable=True)
 
 
 class Job(Base):

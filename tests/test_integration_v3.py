@@ -165,7 +165,12 @@ class TestIntegrationV3(unittest.TestCase):
         _, prop3 = self._create_proposal("uuid-csv-003", ProposalStatus.APROBADA, title="Doc 3", last_modified_dspace=fecha_mod)
         self.db.add(FieldProposal(id_proposal=prop3.id, field_name="dc.description.abstract", proposed_value="Abstract 3", final_value="Abstract 3"))
         self.db.add(FieldProposal(id_proposal=prop3.id, field_name="dc.subject", proposed_value="Energy, Solar", final_value="Energy, Solar"))
-        self.db.add(FieldProposal(id_proposal=prop3.id, field_name="dc.description.sponsorship", proposed_value="ANID", final_value="ANID"))
+        self.db.add(_ms4_models.ProposalFunding(
+            id_proposal=prop3.id,
+            funding_agency="ANID",
+            source="Crossref",
+            is_approved=True,
+        ))
 
         self.db.commit()
 
@@ -455,11 +460,13 @@ class TestIntegrationV3(unittest.TestCase):
             id_proposal=prop.id,
             funding_agency="ANID",
             source="Crossref",
+            is_approved=True,
         ))
         self.db.add(ProposalFunding(
             id_proposal=prop.id,
             funding_agency="USACH",
             source="Crossref",
+            is_approved=True,
         ))
         self.db.commit()
 
@@ -550,9 +557,10 @@ class TestIntegrationV3(unittest.TestCase):
         with patch.object(self.orchestrator.ms3, "record_audit", new_callable=AsyncMock, return_value={"status": "recorded"}) as mock_aud:
             flush_res = asyncio.run(self.orchestrator.process_outbox_events(self.db))
         self.db.refresh(ev)
-        self.assertEqual(flush_res["sent"], 1)
+        self.assertEqual(flush_res["sent"], 2)
         self.assertEqual(ev.status, "Enviado")
-        self.assertEqual(mock_aud.call_args.kwargs["event_id"], str(ev.event_id))
+        sent_ids = {c.kwargs["event_id"] for c in mock_aud.call_args_list}
+        self.assertIn(str(ev.event_id), sent_ids)
 
         # Verificar creación de Job por fuente y job_id en dispatch_retrieval_async
         _, prop2 = self._create_proposal("uuid-jobs-src", ProposalStatus.DETECTADA, title="Jobs por fuente")
@@ -567,6 +575,99 @@ class TestIntegrationV3(unittest.TestCase):
         pub_payload = mock_pub.call_args.args[1]
         self.assertIn("job_id", pub_payload)
         self.assertEqual(len(pub_payload["source_jobs"]), 5)
+
+    def test_3nf_categories_funding_audit_per_field_and_reprocess_exclusions(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+        OutboxEvent = _ms4_models.OutboxEvent
+        ProposalFunding = _ms4_models.ProposalFunding
+        ItemCategory = _ms4_models.ItemCategory
+        upsert_item_categories = import_service_module("ms4_orchestrator", "services.proposal_adapter").upsert_item_categories
+        proposal_to_queue_dict = import_service_module("ms4_orchestrator", "services.proposal_adapter").proposal_to_queue_dict
+
+        # 1. _apply_consolidated_metadata no escribe dc.description.sponsorship en FieldProposal
+        _, prop = self._create_proposal("uuid-3nf-test", ProposalStatus.EN_REVISION, title="3NF Paper")
+        self.orchestrator._apply_consolidated_metadata(self.db, prop, {
+            "abstract": "Resumen 3NF",
+            "author_keywords": ["IA", "DSpace"],
+            "funding_agency": "ANID",
+            "funders": [{"agency": "ANID"}, {"agency": "CORFO"}],
+        })
+        fp_names = {fp.field_name for fp in prop.field_proposals}
+        self.assertNotIn("dc.description.sponsorship", fp_names)
+        self.assertNotIn("area_ocde", fp_names)
+        self.assertNotIn("area_ods", fp_names)
+        self.assertEqual(len(prop.fundings), 2)
+
+        upsert_item_categories(self.db, prop.id, "OCDE", ["1.2 Ciencias de la Computación"], origin="LLM")
+        upsert_item_categories(self.db, prop.id, "ODS", ["9 Industria, Innovación e Infraestructura"], origin="LLM")
+        self.db.commit()
+        self.db.refresh(prop)
+
+        q_dict = proposal_to_queue_dict(prop)
+        self.assertEqual(q_dict["area_ocde"], ["1.2 Ciencias de la Computación"])
+        self.assertEqual(q_dict["area_ods"], ["9 Industria, Innovación e Infraestructura"])
+        self.assertEqual(q_dict["fuente_financiamiento"], ["ANID", "CORFO"])
+
+        # 2. apply_curation aprueba ProposalFunding/ItemCategory y emite AuditLog por cada FieldProposal
+        with patch.object(self.orchestrator.ms3, "record_audit", new_callable=AsyncMock, return_value={"status": "recorded"}):
+            res = asyncio.run(self.orchestrator.apply_curation(
+                self.db, prop, user_id=uuid.uuid4(), decision="Editar",
+                edited_fields={"dc.description.abstract": "Resumen Editado"},
+            ))
+        self.assertEqual(res["result"], "APROBADA")
+        self.assertTrue(all(f.is_approved for f in self.db.query(ProposalFunding).filter(ProposalFunding.id_proposal == prop.id).all()))
+        self.assertTrue(all(c.is_approved for c in self.db.query(ItemCategory).filter(ItemCategory.id_proposal == prop.id).all()))
+
+        outbox_rows = self.db.query(OutboxEvent).filter(OutboxEvent.status == "Enviado").all()
+        per_field_rows = [ev for ev in outbox_rows if ev.payload.get("field_proposal_id") is not None]
+        proposal_level_rows = [ev for ev in outbox_rows if ev.payload.get("field_proposal_id") is None]
+        self.assertEqual(len(per_field_rows), len(prop.field_proposals))
+        self.assertEqual(len(proposal_level_rows), 1)
+        self.assertEqual(proposal_level_rows[0].payload["action"], "Editar")
+        actions_by_field = {ev.payload["new_value"]["field"]: ev.payload["action"] for ev in per_field_rows}
+        self.assertEqual(actions_by_field["dc.description.abstract"], "Editar")
+        self.assertEqual(actions_by_field["dc.subject"], "Aprobar")
+
+        # 3. Export CSV incluye ProposalFunding e ItemCategory aprobados con ' || '
+        batches = self.orchestrator.export_csv_zero_empty_cells(self.db)
+        self.assertEqual(len(batches), 1)
+        row = list(csv.DictReader(io.StringIO(batches[0]["csv_content"])))[0]
+        self.assertEqual(row["dc.description.sponsorship"], "ANID || CORFO")
+        self.assertEqual(row["area_ocde"], "1.2 Ciencias de la Computación")
+        self.assertEqual(row["area_ods"], "9 Industria, Innovación e Infraestructura")
+
+        # 4. Exclusión histórica al reprocesar ítem rechazado (force_reprocess=True)
+        _, prop_rej = self._create_proposal("uuid-reprocess-excl", ProposalStatus.EN_REVISION, title="Paper Reproceso")
+        self.db.add(FieldProposal(
+            id_proposal=prop_rej.id,
+            field_name="metadatos_recuperados",
+            proposed_value='{"doi": "10.1234/rechazado", "title": "Titulo Malo", "sources": ["Crossref"]}',
+        ))
+        self.db.add(FieldProposal(
+            id_proposal=prop_rej.id,
+            field_name="dc.description.abstract",
+            proposed_value="Abstract malo",
+            source="OpenAlex",
+        ))
+        self.db.commit()
+        with patch.object(self.orchestrator.ms3, "record_audit", new_callable=AsyncMock, return_value={"status": "recorded"}):
+            asyncio.run(self.orchestrator.apply_curation(
+                self.db, prop_rej, user_id=uuid.uuid4(), decision="Rechazar", rejection_reason="Match incorrecto"
+            ))
+
+        new_prop, msg = self.orchestrator.handle_detection(
+            self.db, uuid_dspace="uuid-reprocess-excl", title="Paper Reproceso", force_reprocess=True
+        )
+        self.assertEqual(msg, "CREADA_Y_EN_RECUPERACION")
+        _orch_mod = import_service_module("ms4_orchestrator", "services.orchestrator_service")
+        with patch.object(_orch_mod, "publish_event", return_value=True) as mock_pub2:
+            self.orchestrator.dispatch_retrieval_async(self.db, new_prop)
+        excl_payload = mock_pub2.call_args.args[1]
+        self.assertEqual(excl_payload["excluded_dois"], ["10.1234/rechazado"])
+        self.assertEqual(excl_payload["excluded_titles"], ["Titulo Malo"])
+        self.assertIn("Crossref", excl_payload["excluded_sources"])
+        self.assertIn("OpenAlex", excl_payload["excluded_sources"])
 
 
 if __name__ == "__main__":

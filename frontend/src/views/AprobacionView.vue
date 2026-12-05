@@ -1190,6 +1190,10 @@ const openEditModal = (row: any) => {
     licencia: row.licencia || '',
     fuente_financiamiento: toArray(row.financiamiento).join(', ')
   }
+  const recordKey = String(row.id || row.uuid || '')
+  if (recordKey) {
+    proposalService.openQueueItem(recordKey).catch(() => {})
+  }
 }
 
 const saveEditedMetadata = async () => {

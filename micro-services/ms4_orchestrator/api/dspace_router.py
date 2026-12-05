@@ -7,7 +7,7 @@ from services.dspace_service import DSpaceService
 from common.database import get_db
 from models import (
     DSpaceItem, EnrichmentProposal, Status, ProposalStatus,
-    FieldProposal, ProposalFunding, ItemCategory, Job, DSpaceSyncLog
+    FieldProposal, ProposalFunding, ItemCategory, CategoryCatalog, Job, DSpaceSyncLog
 )
 from services.proposal_adapter import (
     V4_TO_UI_ESTADO, UI_TO_V4_ESTADOS, set_proposal_status, set_proposal_ui_estado,
@@ -444,26 +444,6 @@ def get_dashboard_stats(
                 func.max(
                     case(
                         (
-                            (FieldProposal.field_name == "area_ocde")
-                            & (eff_trimmed.notin_(empty_tokens)),
-                            1,
-                        ),
-                        else_=0,
-                    )
-                ).label("has_ocde"),
-                func.max(
-                    case(
-                        (
-                            (FieldProposal.field_name == "area_ods")
-                            & (eff_trimmed.notin_(empty_tokens)),
-                            1,
-                        ),
-                        else_=0,
-                    )
-                ).label("has_ods"),
-                func.max(
-                    case(
-                        (
                             FieldProposal.field_name.in_(["dc.rights.accessRights", "dc.rights.uri"])
                             & (eff_or_orig_trimmed.notin_(empty_tokens)),
                             1,
@@ -477,13 +457,22 @@ def get_dashboard_stats(
                     "tipo_falencia",
                     "dc.description.abstract",
                     "dc.subject",
-                    "area_ocde",
-                    "area_ods",
                     "dc.rights.accessRights",
                     "dc.rights.uri",
                 ])
             )
             .group_by(FieldProposal.id_proposal)
+            .subquery()
+        )
+
+        cat_agg = (
+            db.query(
+                ItemCategory.id_proposal.label("id_proposal"),
+                func.max(case((CategoryCatalog.scheme == "OCDE", 1), else_=0)).label("has_ocde"),
+                func.max(case((CategoryCatalog.scheme == "ODS", 1), else_=0)).label("has_ods"),
+            )
+            .join(CategoryCatalog, ItemCategory.id_category == CategoryCatalog.id)
+            .group_by(ItemCategory.id_proposal)
             .subquery()
         )
 
@@ -511,7 +500,7 @@ def get_dashboard_stats(
                 func.coalesce(
                     func.sum(
                         case(
-                            ((func.coalesce(fp_agg.c.has_ocde, 0) == 0) | fal_col.like("%SIN_AREA_OCDE%"), 1),
+                            ((func.coalesce(cat_agg.c.has_ocde, 0) == 0) | fal_col.like("%SIN_AREA_OCDE%"), 1),
                             else_=0,
                         )
                     ),
@@ -520,7 +509,7 @@ def get_dashboard_stats(
                 func.coalesce(
                     func.sum(
                         case(
-                            ((func.coalesce(fp_agg.c.has_ods, 0) == 0) | fal_col.like("%SIN_AREA_ODS%"), 1),
+                            ((func.coalesce(cat_agg.c.has_ods, 0) == 0) | fal_col.like("%SIN_AREA_ODS%"), 1),
                             else_=0,
                         )
                     ),
@@ -543,6 +532,7 @@ def get_dashboard_stats(
             )
             .select_from(EnrichmentProposal)
             .outerjoin(fp_agg, fp_agg.c.id_proposal == EnrichmentProposal.id)
+            .outerjoin(cat_agg, cat_agg.c.id_proposal == EnrichmentProposal.id)
             .one()
         )
 
@@ -1291,6 +1281,36 @@ def reject_queue_item(
     return {"status": "REJECTED", "id": str(item.id), "estado": "RECHAZADO", "reason": reason}
 
 
+@router.post("/enrichment-queue/{item_id}/open")
+def open_queue_item_for_review(
+    item_id: str,
+    payload: Optional[dict] = None,
+    db: Session = Depends(get_db)
+):
+    """Registra el evento 'Abrir' en AuditLog cuando un curador abre una propuesta para revisión."""
+    item = find_proposal_by_identifier(db, item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Ítem no encontrado en cola")
+
+    user_id = (payload or {}).get("user_id")
+    try:
+        try:
+            from clients.ms_clients import MS3Client
+        except ImportError:
+            from ms4_orchestrator.clients.ms_clients import MS3Client
+        ms3_client = MS3Client()
+        ms3_client.record_audit_sync(
+            user_id=user_id,
+            item_id=str(item.id),
+            action="Abrir",
+            new_value={"titulo": item.dspace_item.title if item.dspace_item else None},
+        )
+    except Exception as e_aud:
+        print(f"[DSpaceRouter MS4] Advertencia registrando evento Abrir en MS3: {e_aud}")
+
+    return {"status": "OPENED", "id": str(item.id)}
+
+
 @router.post("/enrichment-queue/{item_id}/requeue")
 def requeue_item(
     item_id: str,
@@ -1427,7 +1447,6 @@ def edit_queue_item(
                 is_approved=True,
                 is_edited_by_curator=True,
             ))
-        upsert_field_proposal(db, item, "dc.description.sponsorship", final_value=ff_val, field_status="Editado", is_edited=True)
         edited_fields["fuente_financiamiento"] = ff_val
 
     d_new = proposal_to_queue_dict(item)

@@ -3,12 +3,12 @@ import os
 import uuid
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from models import (
     DSpaceItem, EnrichmentProposal, ProposalStatusHistory,
     Status, ProposalStatus, FieldProposal, ProposalFunding,
-    ItemCategory, Job, DSpaceSyncLog
+    ItemCategory, CategoryCatalog, Job, DSpaceSyncLog
 )
 
 METRICS_HISTORY_FILE = "/tmp/dspace_metrics_history.json"
@@ -469,6 +469,132 @@ def find_proposal_by_identifier(db: Session, identifier: Any) -> Optional[Enrich
     )
 
 
+def upsert_item_categories(
+    db: Session,
+    proposal_id: uuid.UUID,
+    scheme: str,
+    raw_items: Any,
+    origin: str = "LLM",
+) -> None:
+    """Persiste clasificaciones OCDE/ODS exclusivamente en ItemCategory + CategoryCatalog (3NF)."""
+    if not raw_items:
+        return
+    items_list = raw_items if isinstance(raw_items, list) else [raw_items]
+    scheme_norm = str(scheme).strip().upper()
+    if scheme_norm not in ("OCDE", "ODS"):
+        return
+
+    try:
+        CategoryCatalog.__table__.create(bind=db.get_bind(), checkfirst=True)
+    except Exception:
+        pass
+
+    existing_scheme_ids = [
+        row[0]
+        for row in db.query(ItemCategory.id)
+        .join(CategoryCatalog, ItemCategory.id_category == CategoryCatalog.id)
+        .filter(ItemCategory.id_proposal == proposal_id, CategoryCatalog.scheme == scheme_norm)
+        .all()
+    ]
+    if existing_scheme_ids:
+        db.query(ItemCategory).filter(ItemCategory.id.in_(existing_scheme_ids)).delete(synchronize_session=False)
+
+    seen_cat_ids = set()
+    priority = 0
+    for raw in items_list:
+        if priority >= 2:
+            break
+        if isinstance(raw, dict):
+            if scheme_norm == "OCDE":
+                code = raw.get("codigo_disciplina") or raw.get("codigo_subarea") or raw.get("codigo_area") or raw.get("code")
+                name = raw.get("nombre_disciplina") or raw.get("nombre_subarea") or raw.get("nombre_area") or raw.get("name") or code
+            else:
+                code = raw.get("numero_ods") or raw.get("code")
+                name = raw.get("nombre_ods") or raw.get("name") or code
+            conf = raw.get("confidence_score", 0.95)
+        else:
+            text_val = str(raw).strip()
+            if not text_val:
+                continue
+            parts = text_val.split(None, 1)
+            code = parts[0][:50] if parts else text_val[:50]
+            name = text_val[:255]
+            conf = 0.95
+
+        if not code:
+            continue
+        code_str = str(code).strip()[:50]
+        name_str = str(name or code_str).strip()[:255]
+        cat_uuid = uuid.uuid5(uuid.NAMESPACE_DNS, f"{scheme_norm}:{code_str}")
+        if cat_uuid in seen_cat_ids:
+            continue
+        seen_cat_ids.add(cat_uuid)
+
+        cat = db.query(CategoryCatalog).filter(CategoryCatalog.id == cat_uuid).first()
+        if not cat:
+            cat = CategoryCatalog(
+                id=cat_uuid,
+                code=code_str,
+                name=name_str,
+                scheme=scheme_norm,
+                version="v1",
+            )
+            db.add(cat)
+            db.flush()
+
+        priority += 1
+        db.add(ItemCategory(
+            id_proposal=proposal_id,
+            id_category=cat_uuid,
+            origin=origin,
+            priority_order=priority,
+            confidence_score=float(conf) if conf is not None else 0.95,
+            is_approved=False,
+        ))
+
+
+def get_proposal_categories_by_scheme(
+    db: Optional[Session],
+    proposal: EnrichmentProposal,
+    approved_only: bool = False,
+) -> Dict[str, List[str]]:
+    """Resuelve ItemCategory -> CategoryCatalog agrupado por esquema ('OCDE', 'ODS')."""
+    out: Dict[str, List[str]] = {"OCDE": [], "ODS": []}
+    cats_rel = getattr(proposal, "categories", None) or []
+    if not cats_rel:
+        return out
+
+    filtered = [
+        ic for ic in sorted(cats_rel, key=lambda c: getattr(c, "priority_order", 1))
+        if (not approved_only or getattr(ic, "is_approved", False))
+    ]
+    if not filtered:
+        return out
+
+    sess = db or object_session(proposal)
+    cat_map: Dict[uuid.UUID, CategoryCatalog] = {}
+    if sess is not None:
+        try:
+            CategoryCatalog.__table__.create(bind=sess.get_bind(), checkfirst=True)
+        except Exception:
+            pass
+        cat_ids = [ic.id_category for ic in filtered]
+        for c in sess.query(CategoryCatalog).filter(CategoryCatalog.id.in_(cat_ids)).all():
+            cat_map[c.id] = c
+
+    for ic in filtered:
+        cat = cat_map.get(ic.id_category)
+        if not cat:
+            continue
+        if cat.code and cat.code not in (cat.name or ""):
+            label = f"{cat.code} {cat.name}".strip()
+        else:
+            label = (cat.name or cat.code or "").strip()
+        if label and cat.scheme in out and label not in out[cat.scheme]:
+            out[cat.scheme].append(label)
+    return out
+
+
 def proposal_to_queue_dict(proposal: EnrichmentProposal) -> Dict[str, Any]:
     item = proposal.dspace_item
     fmap = {fp.field_name: fp for fp in proposal.field_proposals}
@@ -493,13 +619,8 @@ def proposal_to_queue_dict(proposal: EnrichmentProposal) -> Dict[str, Any]:
     if isinstance(kw, str):
         kw = [k.strip() for k in kw.split(",") if k.strip()]
 
-    fund_list = [f.funding_agency for f in proposal.fundings if f.funding_agency]
-    if not fund_list:
-        spon = val("dc.description.sponsorship")
-        if isinstance(spon, list):
-            fund_list = spon
-        elif isinstance(spon, str) and spon.strip():
-            fund_list = [spon.strip()]
+    fund_list = [f.funding_agency for f in (proposal.fundings or []) if f.funding_agency]
+    cats_by_scheme = get_proposal_categories_by_scheme(object_session(proposal), proposal)
 
     jobs_list = [j for j in (proposal.jobs or []) if hasattr(j, "created_at")] if isinstance(proposal.jobs, (list, tuple)) else []
     last_job = sorted(jobs_list, key=lambda j: j.created_at or datetime.min, reverse=True)[0] if jobs_list else None
@@ -521,8 +642,8 @@ def proposal_to_queue_dict(proposal: EnrichmentProposal) -> Dict[str, Any]:
         "fuente_financiamiento": fund_list or None,
         "derechos_acceso": val("dc.rights.accessRights") or orig("dc.rights.accessRights"),
         "licencia": val("dc.rights.uri") or orig("dc.rights.uri"),
-        "area_ocde": val("area_ocde"),
-        "area_ods": val("area_ods"),
+        "area_ocde": cats_by_scheme["OCDE"] or None,
+        "area_ods": cats_by_scheme["ODS"] or None,
         "metadatos_recuperados": meta_rec or None,
         "intentos": sum(j.retry_count for j in proposal.jobs) if proposal.jobs else 0,
         "mensaje_error": last_job.last_error if last_job else None,
