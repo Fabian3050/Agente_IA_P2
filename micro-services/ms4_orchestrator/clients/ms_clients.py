@@ -16,7 +16,10 @@ class MS1Client:
         title: Optional[str],
         excluded_dois: Optional[List[str]] = None,
         excluded_titles: Optional[List[str]] = None,
-        excluded_sources: Optional[List[str]] = None
+        excluded_sources: Optional[List[str]] = None,
+        alternative_titles: Optional[List[str]] = None,
+        author: Optional[str] = None,
+        year: Optional[int] = None,
     ) -> Dict[str, Any]:
         url = f"{MS1_URL.rstrip('/')}/retrieve"
         payload: Dict[str, Any] = {
@@ -30,6 +33,12 @@ class MS1Client:
             payload["excluded_titles"] = excluded_titles
         if excluded_sources:
             payload["excluded_sources"] = excluded_sources
+        if alternative_titles:
+            payload["alternative_titles"] = alternative_titles
+        if author:
+            payload["author"] = author
+        if year is not None:
+            payload["year"] = year
         async with httpx.AsyncClient(timeout=45.0) as client:
             resp = await client.post(url, json=payload)
             resp.raise_for_status()

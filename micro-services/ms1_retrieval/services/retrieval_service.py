@@ -10,7 +10,17 @@ from clients.openalex_client import OpenAlexClient, get_by_doi_openalex
 from clients.unpaywall_client import get_metadata_by_doi_unpaywall
 from clients.europe_pmc_client import get_by_doi_europe_pmc, search_europe_pmc
 from clients.semantic_scholar_client import get_by_doi_semantic_scholar, search_semantic_scholar, get_by_exact_title_semantic_scholar
-from services.matching_service import calculate_similarity, evaluate_doi_match, evaluate_no_doi_match, normalize_text
+from services.matching_service import (
+    TAU_AUTO,
+    TAU_DOI,
+    TAU_DUBIOUS,
+    calculate_similarity,
+    evaluate_doi_match,
+    evaluate_no_doi_match,
+    normalize_text,
+    resolve_multi_source_candidates,
+    score_candidate,
+)
 
 
 class MS1RetrievalWorker:
@@ -42,11 +52,16 @@ class MS1RetrievalWorker:
         db: Session,
         excluded_dois: Optional[List[str]] = None,
         excluded_titles: Optional[List[str]] = None,
-        excluded_sources: Optional[List[str]] = None
+        excluded_sources: Optional[List[str]] = None,
+        alternative_titles: Optional[List[str]] = None,
+        author: Optional[str] = None,
+        year: Optional[int] = None,
     ) -> Dict[str, Any]:
         results_by_source = {}
         query_statuses = {}
         match_scores = {}
+        scored_candidates: List[Any] = []
+        dspace_titles = [t for t in [title, *(alternative_titles or [])] if t and str(t).strip()]
 
         excluded_dois_set = {str(d).strip().lower() for d in (excluded_dois or []) if d}
         excluded_titles_set = {normalize_text(str(t)) for t in (excluded_titles or []) if t}
@@ -135,9 +150,16 @@ class MS1RetrievalWorker:
                             meta = _pick_valid_candidate(res_list)
 
                 if meta:
-                    query_result = "exitosa"
                     candidate_doi = meta.doi or candidate_doi
-                    score = calculate_similarity(title, meta.title)
+                    if dspace_titles:
+                        score, _ = score_candidate(dspace_titles, author, year, meta)
+                    else:
+                        score = 0.0
+                    if not has_doi and score < TAU_DUBIOUS:
+                        query_result = "descartada"
+                    else:
+                        query_result = "exitosa"
+                    scored_candidates.append((score, source_name, meta))
                 else:
                     query_result = "sin_datos"
 
@@ -157,37 +179,46 @@ class MS1RetrievalWorker:
             )
             db.add(cm)
 
-            results_by_source[source_name] = meta
+            # Candidatos descartados (< TAU_DUBIOUS) no se cargan para consolidación en FieldProposal
+            results_by_source[source_name] = None if query_result == "descartada" else meta
             query_statuses[source_name] = query_result
             match_scores[source_name] = score
 
         db.commit()
 
-        # Evaluación de umbrales y selección de mejor fuente priorizando match_score
-        ranked_general = self._rank_sources(
-            results_by_source,
-            match_scores,
-            preferred_order=["Crossref", "OpenAlex", "Semantic Scholar", "Europe PMC", "Unpaywall"]
-        )
-        best_source = ranked_general[0] if ranked_general else None
-        max_score = match_scores.get(best_source, 0.0) if best_source else 0.0
-
         if has_doi:
-            if max_score > 0.0 and max_score < 0.85:
+            ranked_general = self._rank_sources(
+                results_by_source,
+                match_scores,
+                preferred_order=["Crossref", "OpenAlex", "Semantic Scholar", "Europe PMC", "Unpaywall"]
+            )
+            best_source = ranked_general[0] if ranked_general else None
+            max_score = match_scores.get(best_source, 0.0) if best_source else 0.0
+            if max_score > 0.0 and max_score < TAU_DOI:
                 outcome = "COINCIDENCIA_DUDOSA"
-            elif max_score >= 0.85:
+            elif max_score >= TAU_DOI:
                 outcome = "ALTA_COINCIDENCIA"
             else:
                 outcome = "SIN_DATOS"
+            cluster_results = results_by_source
         else:
-            if max_score >= 0.95:
-                outcome = "ALTA_COINCIDENCIA"
-            elif max_score >= 0.70:
-                outcome = "COINCIDENCIA_DUDOSA"
+            outcome, winning_cluster, max_score = resolve_multi_source_candidates(
+                scored_candidates,
+                tau_auto=TAU_AUTO,
+                tau_dubious=TAU_DUBIOUS,
+            )
+            cluster_results = {src: cand for _, src, cand in winning_cluster}
+            if winning_cluster:
+                ranked_cluster = self._rank_sources(
+                    cluster_results,
+                    match_scores,
+                    preferred_order=["Crossref", "OpenAlex", "Semantic Scholar", "Europe PMC", "Unpaywall"],
+                )
+                best_source = ranked_cluster[0] if ranked_cluster else winning_cluster[0][1]
             else:
-                outcome = "DESCARTADA"
+                best_source = None
 
-        consolidated = self._consolidate(results_by_source, doi_clean, match_scores)
+        consolidated = self._consolidate(cluster_results, doi_clean, match_scores) if cluster_results else {}
 
         return {
             "outcome": outcome,
@@ -289,11 +320,12 @@ class MS1RetrievalWorker:
                     if c:
                         automated_concepts.add(c.strip())
 
-        # Financiamiento desglosado
+        # Financiamiento desglosado: unión deduplicada entre Crossref, OpenAlex y Europe PMC
         funding_agency = None
         funding_id = None
         funding_grant = None
         funders_list = []
+        seen_funders = set()
         ranked_funding_sources = self._rank_sources(
             results_by_source,
             scores,
@@ -301,18 +333,35 @@ class MS1RetrievalWorker:
         )
         for s in ranked_funding_sources:
             meta = results_by_source.get(s)
-            if meta and (getattr(meta, "funders", None) or getattr(meta, "funding_agency", None) or getattr(meta, "funding_grant_number", None) or getattr(meta, "funding_id", None)):
-                funding_agency = getattr(meta, "funding_agency", None)
-                funding_id = getattr(meta, "funding_id", None)
-                funding_grant = getattr(meta, "funding_grant_number", None)
-                funders_list = list(getattr(meta, "funders", None) or [])
-                if not funders_list and funding_agency:
-                    funders_list = [{
-                        "agency": funding_agency,
-                        "funding_id": funding_id,
-                        "grant_number": funding_grant,
-                    }]
-                break
+            if not meta:
+                continue
+            src_funders = list(getattr(meta, "funders", None) or [])
+            if not src_funders and getattr(meta, "funding_agency", None):
+                src_funders = [{
+                    "agency": getattr(meta, "funding_agency", None),
+                    "funding_id": getattr(meta, "funding_id", None),
+                    "grant_number": getattr(meta, "funding_grant_number", None),
+                }]
+            for f in src_funders:
+                if not isinstance(f, dict):
+                    continue
+                ag = (f.get("agency") or "").strip()
+                if not ag:
+                    continue
+                gr = (f.get("grant_number") or "").strip() or None
+                fid = (f.get("funding_id") or "").strip() or None
+                key = (ag.lower(), (gr or "").lower())
+                if key not in seen_funders:
+                    seen_funders.add(key)
+                    funders_list.append({
+                        "agency": ag,
+                        "funding_id": fid,
+                        "grant_number": gr,
+                    })
+                    if funding_agency is None:
+                        funding_agency = ag
+                        funding_id = fid
+                        funding_grant = gr
 
         # Acceso abierto, Licencia y Versión
         oa_status = None

@@ -236,6 +236,24 @@ class MS4Orchestrator:
             "excluded_sources": excluded_sources,
         }
 
+    def _extract_disambiguation_context(self, proposal: EnrichmentProposal) -> Tuple[List[str], Optional[str], Optional[int]]:
+        """Extrae títulos alternativos (dc.title.alternative), primer autor y año para desambiguación en MS1."""
+        fmap = {fp.field_name: fp for fp in (proposal.field_proposals or [])}
+        alt_title_fp = fmap.get("dc.title.alternative")
+        alt_titles: List[str] = []
+        if alt_title_fp and alt_title_fp.original_dspace_value:
+            alt_titles = [t.strip() for t in str(alt_title_fp.original_dspace_value).split("||") if t.strip()]
+        author_fp = fmap.get("dc.contributor.author")
+        first_author = author_fp.original_dspace_value if author_fp else None
+        year_fp = fmap.get("dc.date.issued")
+        pub_year = None
+        if year_fp and year_fp.original_dspace_value:
+            try:
+                pub_year = int(str(year_fp.original_dspace_value).strip()[:4])
+            except ValueError:
+                pub_year = None
+        return alt_titles, first_author, pub_year
+
     def dispatch_retrieval_async(self, db: Session, proposal: EnrichmentProposal) -> bool:
         self._transition_status(db, proposal, ProposalStatus.EN_RECUPERACION, "Despacho_RabbitMQ_MS1")
         source_jobs: Dict[str, str] = {}
@@ -249,6 +267,7 @@ class MS4Orchestrator:
 
         dspace_item = proposal.dspace_item
         exclusions = self._collect_reprocess_exclusions(db, dspace_item, current_proposal_id=proposal.id)
+        alt_titles, first_author, pub_year = self._extract_disambiguation_context(proposal)
         payload = {
             "job_id": str(primary_job_id),
             "source_jobs": source_jobs,
@@ -257,6 +276,9 @@ class MS4Orchestrator:
             "uuid_dspace": dspace_item.uuid_dspace if dspace_item else "",
             "doi": dspace_item.doi if dspace_item else None,
             "title": dspace_item.title if dspace_item else None,
+            "alternative_titles": alt_titles,
+            "author": first_author,
+            "year": pub_year,
             "excluded_dois": exclusions["excluded_dois"],
             "excluded_titles": exclusions["excluded_titles"],
             "excluded_sources": exclusions["excluded_sources"],
@@ -426,6 +448,7 @@ class MS4Orchestrator:
 
         dspace_item = proposal.dspace_item
         exclusions = self._collect_reprocess_exclusions(db, dspace_item, current_proposal_id=proposal.id)
+        alt_titles_ms1, author_ms1, year_ms1 = self._extract_disambiguation_context(proposal)
         try:
             res_ms1 = await self.ms1.retrieve(
                 item_id=proposal.id,
@@ -434,6 +457,9 @@ class MS4Orchestrator:
                 excluded_dois=exclusions["excluded_dois"] or None,
                 excluded_titles=exclusions["excluded_titles"] or None,
                 excluded_sources=exclusions["excluded_sources"] or None,
+                alternative_titles=alt_titles_ms1 or None,
+                author=author_ms1,
+                year=year_ms1,
             )
             outcome = res_ms1.get("outcome")
             consolidated = res_ms1.get("consolidated", {})

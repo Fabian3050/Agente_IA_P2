@@ -264,8 +264,11 @@ class EnrichmentService:
                 job.last_error = None
 
         except Exception as e:
-            job.status = "Fallido"
-            job.last_error = str(e)
+            db.rollback()
+            job_err = db.query(Job).filter(Job.id == job.id).first()
+            if job_err:
+                job_err.status = "Fallido"
+                job_err.last_error = str(e)
             print(f"Error general enriqueciendo propuesta {item.id} ({dspace_uuid}): {e}")
             try:
                 if item.status and item.status.name in (ProposalStatus.EN_RECUPERACION, ProposalStatus.EN_CLASIFICACION):

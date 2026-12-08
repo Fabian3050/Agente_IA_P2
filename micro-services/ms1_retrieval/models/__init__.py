@@ -75,6 +75,7 @@ class RetrievalRequest(BaseModel):
     item_id: Optional[uuid.UUID] = Field(default=None, description="Alias legacy de proposal_id")
     doi: Optional[str] = Field(default=None, description="DOI registrado si existe")
     title: Optional[str] = Field(default=None, description="Título del documento")
+    alternative_titles: List[str] = Field(default_factory=list, description="Títulos alternativos (ej. dc.title.alternative)")
     author: Optional[str] = Field(default=None, description="Primer autor")
     year: Optional[int] = Field(default=None, description="Año de publicación")
     excluded_dois: List[str] = Field(default_factory=list, description="DOIs rechazados previamente")

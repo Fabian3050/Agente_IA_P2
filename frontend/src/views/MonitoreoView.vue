@@ -679,6 +679,7 @@ import SectionHeader from '../components/common/SectionHeader.vue'
 import { proposalService } from '../services/proposalService'
 import { auditService } from '../services/auditService'
 import { authService } from '../services/authService'
+import { calculateRecordCompletitud, formatCompletitudDetalle } from '../utils/completitud'
 import type { MonitoreoRecord } from '../types'
 
 const search = ref('')
@@ -772,107 +773,7 @@ const getFalenciaBadgeClass = (falencia: string): string => {
   return 'bg-slate-100 text-slate-700 border border-slate-200'
 }
 
-/**
- * Calcula el porcentaje real de completitud (0-100%) sobre los 6 metadatos enriquecidos objetivo:
- * 1. Fuente de financiamiento
- * 2. Resumen (abstract)
- * 3. Palabras clave
- * 4. Área OCDE
- * 5. Área ODS
- * 6. Derechos de acceso
- */
-const calculateRecordCompletitud = (item: any, recMeta: any, kws: string[] = [], fundingArr: string[] = []) => {
-  // 1. Fuente de financiamiento
-  const hasFunding = Boolean(
-    (Array.isArray(fundingArr) && fundingArr.length > 0) ||
-    (Array.isArray(item?.fuente_financiamiento) && item.fuente_financiamiento.length > 0) ||
-    (Array.isArray(recMeta?.funding) && recMeta.funding.length > 0) ||
-    (typeof item?.fuente_financiamiento === 'string' && item.fuente_financiamiento.trim() && !['[]', 'null', 'none'].includes(item.fuente_financiamiento.trim().toLowerCase())) ||
-    (typeof recMeta?.funding === 'string' && recMeta.funding.trim() && !['[]', 'null', 'none'].includes(recMeta.funding.trim().toLowerCase()))
-  )
-
-  // 2. Resumen (abstract)
-  const hasAbstract = Boolean(
-    (item?.abstract_enriquecido && String(item.abstract_enriquecido).trim().length > 10) ||
-    (item?.resumen_original && String(item.resumen_original).trim().length > 10) ||
-    (recMeta?.abstract && String(recMeta.abstract).trim().length > 10)
-  )
-
-  // 3. Palabras clave
-  const hasKeywords = Boolean(
-    (Array.isArray(kws) && kws.length > 0) ||
-    (Array.isArray(item?.palabras_clave) && item.palabras_clave.length > 0) ||
-    (Array.isArray(recMeta?.keywords) && recMeta.keywords.length > 0) ||
-    (typeof item?.palabras_clave === 'string' && item.palabras_clave.trim() && !['[]', 'null', 'none'].includes(item.palabras_clave.trim().toLowerCase()))
-  )
-
-  // 4. Área OCDE
-  const hasOcde = Boolean(
-    (Array.isArray(item?.area_ocde) && item.area_ocde.length > 0) ||
-    (Array.isArray(recMeta?.area_ocde) && recMeta.area_ocde.length > 0) ||
-    (typeof item?.area_ocde === 'string' && item.area_ocde.trim() && !['[]', 'null', 'none'].includes(item.area_ocde.trim().toLowerCase())) ||
-    (typeof recMeta?.area_ocde === 'string' && recMeta.area_ocde.trim() && !['[]', 'null', 'none'].includes(recMeta.area_ocde.trim().toLowerCase()))
-  )
-
-  // 5. Área ODS
-  const hasOds = Boolean(
-    (Array.isArray(item?.area_ods) && item.area_ods.length > 0) ||
-    (Array.isArray(recMeta?.area_ods) && recMeta.area_ods.length > 0) ||
-    (typeof item?.area_ods === 'string' && item.area_ods.trim() && !['[]', 'null', 'none'].includes(item.area_ods.trim().toLowerCase())) ||
-    (typeof recMeta?.area_ods === 'string' && recMeta.area_ods.trim() && !['[]', 'null', 'none'].includes(recMeta.area_ods.trim().toLowerCase()))
-  )
-
-  // 6. Derechos de acceso
-  const accessVal = String(item?.derechos_acceso || recMeta?.access_rights || recMeta?.derechos_acceso || '').trim().toLowerCase()
-  const hasAccessRights = Boolean(accessVal && !['null', 'none', 'undefined', ''].includes(accessVal))
-
-  const countPresent = [hasFunding, hasAbstract, hasKeywords, hasOcde, hasOds, hasAccessRights].filter(Boolean).length
-  const completitud = Math.round((countPresent / 6) * 100)
-
-  // Pre-enriquecimiento (estado original antes del procesamiento)
-  const tf = String(item?.tipo_falencia || '').toUpperCase()
-  const hadAbstract = Boolean(
-    (item?.resumen_original && String(item.resumen_original).trim().length > 10) ||
-    (tf.length > 0 && !tf.includes('SIN_ABSTRACT') && !tf.includes('SIN_DOI_NI_ABSTRACT') && !tf.includes('SIN_ABSTRACT_CON_DOI'))
-  )
-  const hadKeywords = Boolean(tf.length > 0 && !tf.includes('SIN_PALABRAS_CLAVE'))
-  const hadFunding = Boolean(tf.length > 0 && !tf.includes('SIN_FINANCIAMIENTO'))
-  const hadAccessRights = Boolean(
-    (hasAccessRights && !tf.includes('SIN_DERECHOS_ACCESO')) ||
-    (tf.length > 0 && !tf.includes('SIN_DERECHOS_ACCESO'))
-  )
-  const hadOcde = false
-  const hadOds = false
-
-  const countPre = [hadFunding, hadAbstract, hadKeywords, hadOcde, hadOds, hadAccessRights].filter(Boolean).length
-  const completitudPre = Math.min(completitud, Math.round((countPre / 6) * 100))
-
-  return {
-    completitud,
-    completitudPre,
-    detalle: {
-      financiamiento: hasFunding,
-      resumen: hasAbstract,
-      palabrasClave: hasKeywords,
-      areaOcde: hasOcde,
-      areaOds: hasOds,
-      derechosAcceso: hasAccessRights
-    }
-  }
-}
-
-const formatCompletitudDetalle = (row: MonitoreoRecord): string => {
-  if (!row.completitudDetalle) return `${row.completitud}%`
-  const d = row.completitudDetalle
-  const presentes: string[] = []
-  if (d.financiamiento) presentes.push('Financiamiento')
-  if (d.resumen) presentes.push('Resumen')
-  if (d.palabrasClave) presentes.push('Palabras clave')
-  if (d.areaOcde) presentes.push('Área OCDE')
-  if (d.areaOds) presentes.push('Área ODS')
-  if (d.derechosAcceso) presentes.push('Derechos de acceso')
-  return presentes.length > 0 ? `${presentes.length}/6 metadatos: ${presentes.join(', ')}` : '0/6 metadatos recuperados'
-}
+// calculateRecordCompletitud y formatCompletitudDetalle importados desde ../utils/completitud
 
 const getBackendEstadoFilter = (): string | undefined => {
   if (selectedStatuses.value.length === 0) return undefined

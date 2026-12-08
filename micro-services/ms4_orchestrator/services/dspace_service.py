@@ -398,6 +398,7 @@ class DSpaceService:
         total_missing_abs_org_art = 0
         total_missing_doi = 0
         total_missing_subjects = 0
+        total_missing_funding = 0
         total_type_journal_Article = 0
         total_uuids_missing_abs_org_art = []
         total_uuids_pub_sin_doi_sin_abs = []
@@ -434,6 +435,7 @@ class DSpaceService:
             no_abstract_pag = 0
             missing_doi_pag = 0
             missing_subjects_pag = 0
+            missing_funding_pag = 0
             type_journal_Article_pag = 0
             missing_abs_org_art = 0
             pub_sin_doi_sin_abs = 0
@@ -495,6 +497,8 @@ class DSpaceService:
                 # Funding / Financiamiento
                 funding_val = item.get("funding") or []
                 is_missing_funding = not funding_val or len(funding_val) == 0
+                if is_missing_funding:
+                    missing_funding_pag += 1
 
                 # Rights / Derechos de acceso
                 rights_val = item.get("rights")
@@ -555,7 +559,7 @@ class DSpaceService:
                     
             return (
                 revisados_pag, missing_title_pag, no_abstract_pag, missing_abs_pag, missing_abs_org_art,
-                missing_doi_pag, missing_subjects_pag, type_journal_Article_pag, uuids_missing_abs_org_art,
+                missing_doi_pag, missing_subjects_pag, missing_funding_pag, type_journal_Article_pag, uuids_missing_abs_org_art,
                 distinct_oaire_pag, pub_sin_doi_sin_abs, uuids_pub_sin_doi_sin_abs, sin_abstract_con_doi_pag,
                 uuids_sin_abstract_con_doi_pag, sin_doi_ni_abstract_pag, uuids_sin_doi_ni_abstract_pag,
                 valid_resource_types_pag, candidatos_pag
@@ -563,7 +567,7 @@ class DSpaceService:
 
         # Procesamos la página 0
         (
-            rev, miss_title, no_abstract_pag, miss_abs, miss_abs_org_art, miss_doi, miss_subjects,
+            rev, miss_title, no_abstract_pag, miss_abs, miss_abs_org_art, miss_doi, miss_subjects, miss_funding,
             type_journal_Article_pag, uuids_abs_org_art_pag0, dist_oaire_pag0, pub_sin_doi_sin_abs0,
             uuids_pub_sin_doi_sin_abs0, sin_abs_con_doi0, uuids_sin_abs_con_doi0, sin_doi_ni_abstract0,
             uuids_sin_doi_ni_abstract0, valid_res_pag0, cand_pag0
@@ -577,6 +581,7 @@ class DSpaceService:
         total_missing_abs_org_art += miss_abs_org_art
         total_missing_doi += miss_doi
         total_missing_subjects += miss_subjects
+        total_missing_funding += miss_funding
         total_type_journal_Article += type_journal_Article_pag
         total_uuids_missing_abs_org_art.extend(uuids_abs_org_art_pag0)
         total_distinct_oaire_types.update(dist_oaire_pag0)
@@ -599,7 +604,7 @@ class DSpaceService:
                         return procesar_items(resultado.get("items", []))
                     except Exception as e:
                         print(f"Error procesando página {page_num}: {e}")
-                        return 0, 0, 0, 0, 0, 0, 0, 0, [], set(), 0, [], 0, [], 0, [], 0, []
+                        return 0, 0, 0, 0, 0, 0, 0, 0, 0, [], set(), 0, [], 0, [], 0, [], 0, []
 
             # Tareas para el resto de las páginas
             tareas = [fetch_and_process_page(p) for p in range(1, total_pages)]
@@ -608,7 +613,7 @@ class DSpaceService:
 
             # Sumamos resultados
             for (
-                rev, miss_title, no_abstract_pag, miss_abs, miss_abs_org_art, miss_doi, miss_subjects,
+                rev, miss_title, no_abstract_pag, miss_abs, miss_abs_org_art, miss_doi, miss_subjects, miss_funding,
                 type_journal_Article_pag, uuids_abs_org_art_pag, dist_oaire_pag, pub_sin_doi_sin_abs_pag,
                 uuids_pub_sin_doi_sin_abs_pag, sin_abs_con_doi_pag, uuids_sin_abs_con_doi_pag,
                 sin_doi_ni_abstract_pag, uuids_sin_doi_ni_abstract_pag, valid_res_pag, cand_pag
@@ -621,6 +626,7 @@ class DSpaceService:
                 total_missing_abs_org_art += miss_abs_org_art
                 total_missing_doi += miss_doi
                 total_missing_subjects += miss_subjects
+                total_missing_funding += miss_funding
                 total_type_journal_Article += type_journal_Article_pag
                 total_uuids_missing_abs_org_art.extend(uuids_abs_org_art_pag)
                 total_distinct_oaire_types.update(dist_oaire_pag)
@@ -645,6 +651,7 @@ class DSpaceService:
             "total_missing_abs_org_art": total_missing_abs_org_art,
             "total_sin_doi": total_missing_doi,
             "total_sin_subjects": total_missing_subjects,
+            "total_sin_financiamiento": total_missing_funding,
             "total_pub_sin_doi_sin_abs": total_pub_sin_doi_sin_abs,
             "total_sin_abstract_con_doi": total_sin_abstract_con_doi,
             "total_sin_doi_ni_abstract": total_sin_doi_ni_abstract,        

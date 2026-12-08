@@ -75,12 +75,13 @@ ALLOWED_TRANSITIONS = {
     ProposalStatus.EN_CLASIFICACION: {
         ProposalStatus.DETECTADA,
         ProposalStatus.EN_RECUPERACION,
-        ProposalStatus.COINCIDENCIA_DUDOSA,
         ProposalStatus.EN_REVISION,
+        ProposalStatus.COINCIDENCIA_DUDOSA,
         ProposalStatus.RECHAZADA,
         ProposalStatus.INVALIDADA,
     },
     ProposalStatus.EN_REVISION: {
+        ProposalStatus.EN_RECUPERACION,
         ProposalStatus.APROBADA,
         ProposalStatus.RECHAZADA,
         ProposalStatus.INVALIDADA,
@@ -669,6 +670,7 @@ def save_metrics_snapshot(resultado_metricas: Dict[str, Any]) -> Dict[str, Any]:
         "total_missing_abs_org_art": resultado_metricas.get("total_missing_abs_org_art", 0),
         "total_sin_doi": resultado_metricas.get("total_sin_doi", 0),
         "total_sin_subjects": resultado_metricas.get("total_sin_subjects", 0),
+        "total_sin_financiamiento": resultado_metricas.get("total_sin_financiamiento", 0),
         "total_pub_sin_doi_sin_abs": resultado_metricas.get("total_pub_sin_doi_sin_abs", 0),
         "total_sin_abstract_con_doi": resultado_metricas.get("total_sin_abstract_con_doi", 0),
         "total_sin_doi_ni_abstract": resultado_metricas.get("total_sin_doi_ni_abstract", 0),

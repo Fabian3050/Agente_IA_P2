@@ -87,6 +87,9 @@ def process_rabbitmq_request(payload: dict):
                 excluded_dois=payload.get("excluded_dois"),
                 excluded_titles=payload.get("excluded_titles"),
                 excluded_sources=payload.get("excluded_sources"),
+                alternative_titles=payload.get("alternative_titles"),
+                author=payload.get("author"),
+                year=payload.get("year"),
             )
         )
         loop.close()
@@ -326,7 +329,10 @@ async def retrieve_metadata(payload: RetrievalRequest, db: Session = Depends(get
             db=db,
             excluded_dois=payload.excluded_dois,
             excluded_titles=payload.excluded_titles,
-            excluded_sources=payload.excluded_sources
+            excluded_sources=payload.excluded_sources,
+            alternative_titles=payload.alternative_titles,
+            author=payload.author,
+            year=payload.year,
         )
         return result
     except Exception as e:

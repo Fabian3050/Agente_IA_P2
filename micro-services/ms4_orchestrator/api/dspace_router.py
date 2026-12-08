@@ -1179,7 +1179,7 @@ def reject_queue_item(
     Rechaza una publicación enriquecida o coincidencia dudosa, limpiando los metadatos
     propuestos y marcándola como RECHAZADO (Rechazada) para evitar reproceso en bucle.
     """
-    from sqlalchemy import text
+    from sqlalchemy import text, bindparam, Uuid
     import uuid as uuid_lib
 
     item = find_proposal_by_identifier(db, item_id)
@@ -1199,16 +1199,16 @@ def reject_queue_item(
 
     if dspace_uuid:
         try:
-            uuid_lib.UUID(str(dspace_uuid))
-            cm_rows = db.execute(
-                text("""
-                    SELECT cm.candidate_doi, cm.raw_metadata_json, eas.name
-                    FROM ms1_retrieval.candidate_match cm
-                    LEFT JOIN ms1_retrieval.external_api_source eas ON cm.id_external_source = eas.id
-                    WHERE cm.id_proposal IN (:uid, :pid) AND cm.query_result = 'exitosa'
-                """),
-                {"uid": str(dspace_uuid), "pid": str(item.id)}
-            ).fetchall()
+            uid_uuid = uuid_lib.UUID(str(dspace_uuid))
+            pid_uuid = item.id if isinstance(item.id, uuid_lib.UUID) else uuid_lib.UUID(str(item.id))
+            stmt_cm = text("""
+                SELECT cm.candidate_doi, cm.raw_metadata_json, eas.name
+                FROM ms1_retrieval.candidate_match cm
+                LEFT JOIN ms1_retrieval.external_api_source eas ON cm.id_external_source = eas.id
+                WHERE cm.id_proposal IN (:uid, :pid) AND cm.query_result = 'exitosa'
+            """).bindparams(bindparam("uid", type_=Uuid), bindparam("pid", type_=Uuid))
+            with db.begin_nested():
+                cm_rows = db.execute(stmt_cm, {"uid": uid_uuid, "pid": pid_uuid}).fetchall()
             for r_doi, r_json, r_src in cm_rows:
                 if r_doi:
                     excluded_dois.add(str(r_doi).strip())
@@ -1240,6 +1240,7 @@ def reject_queue_item(
     ).delete(synchronize_session=False)
     db.query(ProposalFunding).filter(ProposalFunding.id_proposal == item.id).delete(synchronize_session=False)
     db.query(ItemCategory).filter(ItemCategory.id_proposal == item.id).delete(synchronize_session=False)
+    db.expire(item, ["field_proposals", "fundings", "categories"])
 
     excl_payload = {
         "excluded_dois": sorted(excluded_dois),
@@ -1254,11 +1255,14 @@ def reject_queue_item(
 
     if dspace_uuid:
         try:
-            uuid_lib.UUID(str(dspace_uuid))
-            db.execute(
-                text("DELETE FROM ms1_retrieval.candidate_match WHERE id_proposal IN (:uid, :pid)"),
-                {"uid": str(dspace_uuid), "pid": str(item.id)}
+            uid_uuid = uuid_lib.UUID(str(dspace_uuid))
+            pid_uuid = item.id if isinstance(item.id, uuid_lib.UUID) else uuid_lib.UUID(str(item.id))
+            stmt_del = text("DELETE FROM ms1_retrieval.candidate_match WHERE id_proposal IN (:uid, :pid)").bindparams(
+                bindparam("uid", type_=Uuid),
+                bindparam("pid", type_=Uuid),
             )
+            with db.begin_nested():
+                db.execute(stmt_del, {"uid": uid_uuid, "pid": pid_uuid})
         except Exception as e_cm:
             print(f"[DSpaceRouter MS4] Advertencia limpiando candidate_match al rechazar: {e_cm}")
 

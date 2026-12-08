@@ -85,7 +85,7 @@
           <thead>
             <tr class="border-b border-gray-50 bg-slate-50/50">
               <th
-                v-for="h in ['ID & Título', 'DOI', 'Metadatos recuperados', 'Fuente', 'Confianza Enriquecimiento', 'Acciones']"
+                v-for="h in ['ID & Título', 'DOI', 'Metadatos recuperados', 'Fuente', 'Confianza Enriquecimiento', 'Completitud', 'Acciones']"
                 :key="h"
                 class="text-left px-4 py-3.5 text-[11px] font-semibold text-[#6b7a90] uppercase tracking-wide"
               >
@@ -95,13 +95,13 @@
           </thead>
           <tbody>
             <tr v-if="loading">
-              <td colspan="6" class="text-center py-12 text-slate-500 text-xs">
+              <td colspan="7" class="text-center py-12 text-slate-500 text-xs">
                 <div class="inline-block w-4 h-4 border-2 border-[#00aea7] border-t-transparent rounded-full animate-spin mr-2"></div>
                 Cargando propuestas reales de metadatos para validación...
               </td>
             </tr>
             <tr v-else-if="filtered.length === 0">
-              <td colspan="6" class="text-center py-12 text-slate-500 text-xs">
+              <td colspan="7" class="text-center py-12 text-slate-500 text-xs">
                 <p class="font-medium text-slate-600 mb-1">
                   {{ user?.role === 'Academico'
                     ? `No se encontraron publicaciones pendientes de validación asociadas a su ORCID (${user?.orcid || '0000-0001-9876-5432'}).`
@@ -172,6 +172,25 @@
                     :style="{ color: row.confianza >= 60 ? '#F57C00' : '#E53935' }"
                   >
                     {{ row.confianza }}%
+                  </span>
+                </div>
+              </td>
+              <td class="px-4 py-3.5 whitespace-nowrap">
+                <div class="flex items-center gap-2" :title="`${row.completitud}% - ${formatCompletitudDetalle(row)}`">
+                  <div class="w-16 h-1.5 bg-gray-100 rounded-full overflow-hidden">
+                    <div
+                      class="h-full rounded-full transition-all"
+                      :style="{
+                        width: `${row.completitud}%`,
+                        background: row.completitud >= 80 ? '#2E7D32' : row.completitud >= 50 ? '#00aea7' : '#F57C00'
+                      }"
+                    />
+                  </div>
+                  <span
+                    class="text-xs font-bold"
+                    :style="{ color: row.completitud >= 80 ? '#2E7D32' : row.completitud >= 50 ? '#00aea7' : '#F57C00' }"
+                  >
+                    {{ row.completitud }}%
                   </span>
                 </div>
               </td>
@@ -469,6 +488,7 @@ import SectionHeader from '../components/common/SectionHeader.vue'
 import Pagination from '../components/common/Pagination.vue'
 import { proposalService } from '../services/proposalService'
 import { authService } from '../services/authService'
+import { calculateRecordCompletitud, formatCompletitudDetalle } from '../utils/completitud'
 import type { User } from '../types'
 
 const props = defineProps<{
@@ -552,33 +572,40 @@ const loadProposals = async () => {
     const orcidParam = isAcademico && props.user?.orcid ? props.user.orcid : undefined
     const list = await proposalService.getValidationRecords(orcidParam)
     if (list && list.length > 0) {
-      validationRecords.value = list.map((p: any) => ({
-        id: String(p.id || '').substring(0, 8),
-        fullId: p.fullId || p.id,
-        rawId: p.id,
-        dspace_uuid: p.dspace_uuid || '',
-        title: String(p.title || 'Publicación Científica'),
-        doi: p.doi || p.candidate_doi || '',
-        campo: String(p.campo || 'Metadatos externos'),
-        camposLista: buildCamposLista(p),
-        propuestaIA: p.propuestaIA || 'Valor propuesto por fuente externa',
-        fuenteHerramienta: p.fuenteHerramienta || 'Fuente Académica',
-        sintaxis: p.sintaxis || 'Validación manual requerida (Confianza < 80%)',
-        confianza: p.confianza !== undefined ? p.confianza : Math.round((p.match_score || 0.5) * 100),
-        estado: 'Pendiente de Validación',
-        detalle: p.detalle || 'Requiere validación manual por coincidencia menor al 80%.',
-        orcid: p.orcid || null,
-        tipo_recurso: p.tipo_recurso || '',
-        tipo_falencia: p.tipo_falencia || '',
-        resumen_original: p.resumen_original || '',
-        abstract_enriquecido: p.abstract_enriquecido || '',
-        palabras_clave: p.palabras_clave || [],
-        area_ocde: p.area_ocde || [],
-        area_ods: p.area_ods || [],
-        derechos_acceso: p.derechos_acceso || '',
-        licencia: p.licencia || '',
-        fuente_financiamiento: p.fuente_financiamiento || [],
-      }))
+      validationRecords.value = list.map((p: any) => {
+        const kws = parsedKeywords(p.palabras_clave)
+        const fundArr = toArray(p.fuente_financiamiento)
+        const compData = calculateRecordCompletitud(p, p.metadatos_recuperados || {}, kws, fundArr)
+        return {
+          id: String(p.id || '').substring(0, 8),
+          fullId: p.fullId || p.id,
+          rawId: p.id,
+          dspace_uuid: p.dspace_uuid || '',
+          title: String(p.title || 'Publicación Científica'),
+          doi: p.doi || p.candidate_doi || '',
+          campo: String(p.campo || 'Metadatos externos'),
+          camposLista: buildCamposLista(p),
+          propuestaIA: p.propuestaIA || 'Valor propuesto por fuente externa',
+          fuenteHerramienta: p.fuenteHerramienta || 'Fuente Académica',
+          sintaxis: p.sintaxis || 'Validación manual requerida (Confianza < 80%)',
+          confianza: p.confianza !== undefined ? p.confianza : Math.round((p.match_score || 0.5) * 100),
+          completitud: p.completitud !== undefined ? p.completitud : compData.completitud,
+          completitudDetalle: compData.detalle,
+          estado: 'Pendiente de Validación',
+          detalle: p.detalle || 'Requiere validación manual por coincidencia menor al 80%.',
+          orcid: p.orcid || null,
+          tipo_recurso: p.tipo_recurso || '',
+          tipo_falencia: p.tipo_falencia || '',
+          resumen_original: p.resumen_original || '',
+          abstract_enriquecido: p.abstract_enriquecido || '',
+          palabras_clave: p.palabras_clave || [],
+          area_ocde: p.area_ocde || [],
+          area_ods: p.area_ods || [],
+          derechos_acceso: p.derechos_acceso || '',
+          licencia: p.licencia || '',
+          fuente_financiamiento: p.fuente_financiamiento || [],
+        }
+      })
     } else {
       validationRecords.value = []
     }

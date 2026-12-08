@@ -287,6 +287,7 @@ class TestDSpaceCacheMS4(unittest.IsolatedAsyncioTestCase):
 
         res = await service.count_missing_metadata_optimized(save_to_db=False, use_cache=True)
         self.assertGreaterEqual(res["total_candidatos_detectados"], 1)
+        self.assertEqual(res["total_sin_financiamiento"], 1)
         
         # Encontrar candidato
         candidato = next(c for c in res["candidatos_enriquecimiento"] if c["dspace_uuid"] == "uuid-item-multi")

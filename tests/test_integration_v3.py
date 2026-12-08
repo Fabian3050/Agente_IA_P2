@@ -669,6 +669,28 @@ class TestIntegrationV3(unittest.TestCase):
         self.assertIn("Crossref", excl_payload["excluded_sources"])
         self.assertIn("OpenAlex", excl_payload["excluded_sources"])
 
+        # 5. Endpoint POST /dspace/enrichment-queue/{item_id}/reject con UUID y metadatos_recuperados previo
+        from fastapi.testclient import TestClient
+        _, prop_ep = self._create_proposal(str(uuid.uuid4()), ProposalStatus.COINCIDENCIA_DUDOSA, title="Reject Endpoint Test")
+        self.db.add(FieldProposal(
+            id_proposal=prop_ep.id,
+            field_name="metadatos_recuperados",
+            proposed_value='{"doi": "10.9999/bad", "best_source": "Crossref"}',
+            source="Crossref",
+        ))
+        self.db.commit()
+        ms4_main = import_service_module("ms4_orchestrator", "main")
+        get_db = import_service_module("ms4_orchestrator", "common.database").get_db
+        ms4_main.app.dependency_overrides[get_db] = lambda: self.db
+        client = TestClient(ms4_main.app)
+        resp = client.post(
+            f"/dspace/enrichment-queue/{prop_ep.id}/reject",
+            json={"reason": "Coincidencia incorrecta", "user_id": str(uuid.uuid4())},
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["status"], "REJECTED")
+        ms4_main.app.dependency_overrides.clear()
+
 
 if __name__ == "__main__":
     unittest.main()
