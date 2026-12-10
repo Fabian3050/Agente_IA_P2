@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, Query, HTTPException
+from fastapi import APIRouter, Depends, Query, HTTPException, Request
 from sqlalchemy.orm import Session
 from typing import Optional
 from datetime import datetime
@@ -1615,6 +1615,85 @@ def download_vriic_sample(
         path=file_path,
         filename=filename,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+
+
+@router.post("/classify-excel")
+async def classify_excel_file(
+    request: Request,
+    input_filename: str = Query("muestra_clasificaciones_vriic.xlsx", description="Nombre del archivo Excel en la raíz del proyecto"),
+    overwrite: bool = Query(False, description="Si es True, sobrescribe el mismo archivo en la raíz del proyecto; si es False, guarda clasificado_<nombre>"),
+):
+    """
+    Clasifica áreas OCDE y ODS a partir de un Excel (plantilla VRIIC) usando MS2 sin guardar nada en BD,
+    respetando el formato y orden original de las publicaciones.
+    Si no se adjunta archivo en la petición, lee directamente 'input_filename' desde la raíz del proyecto.
+    """
+    import io
+    import os
+    from fastapi.responses import StreamingResponse
+    from services.enrichment_service import EnrichmentService
+
+    content_type = (request.headers.get("content-type") or "").lower()
+    excel_bytes = b""
+    safe_name = os.path.basename(input_filename) or "muestra_clasificaciones_vriic.xlsx"
+    out_filename = safe_name if overwrite else f"clasificado_{safe_name}"
+    output_disk_path: Optional[str] = None
+
+    if "multipart/form-data" in content_type:
+        form = await request.form()
+        upload = form.get("file")
+        if upload is None or not hasattr(upload, "read"):
+            raise HTTPException(status_code=400, detail="Debe adjuntar el archivo Excel en el campo 'file'.")
+        excel_bytes = await upload.read()
+        if getattr(upload, "filename", None):
+            base_up = os.path.basename(str(upload.filename))
+            out_filename = base_up if overwrite else f"clasificado_{base_up}"
+    else:
+        body_bytes = await request.body()
+        if body_bytes:
+            excel_bytes = body_bytes
+        else:
+            repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+            candidate_dirs = [
+                os.getenv("PROJECT_ROOT_DIR", ""),
+                "/app/project_root",
+                os.getcwd(),
+                repo_root,
+            ]
+            found_path = None
+            for base_dir in candidate_dirs:
+                if not base_dir:
+                    continue
+                candidate = os.path.join(base_dir, safe_name)
+                if os.path.isfile(candidate):
+                    found_path = candidate
+                    break
+            if not found_path:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"No se encontró '{safe_name}' en la raíz del proyecto.",
+                )
+            with open(found_path, "rb") as f_in:
+                excel_bytes = f_in.read()
+            target_dir = os.path.dirname(found_path)
+            output_disk_path = found_path if overwrite else os.path.join(target_dir, out_filename)
+
+    if not excel_bytes:
+        raise HTTPException(status_code=400, detail="El archivo Excel recibido está vacío.")
+
+    service = EnrichmentService()
+    try:
+        out_bytes = await service.classify_excel_template(excel_bytes, output_path=output_disk_path)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error clasificando Excel con MS2: {str(e)}")
+
+    return StreamingResponse(
+        io.BytesIO(out_bytes),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{out_filename}"'},
     )
 
 @router.get("/campaign/status")

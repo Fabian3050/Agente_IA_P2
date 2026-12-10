@@ -169,8 +169,10 @@ services:
       DSPACE_USERNAME: ${DSPACE_USERNAME:-agente-ia@usach.cl}
       DSPACE_PASSWORD: ${DSPACE_PASSWORD}
       DSPACE_CACHE_DIR: /app/cache_dspace
+      PROJECT_ROOT_DIR: /app/project_root
     volumes:
       - ./cache_dspace:/app/cache_dspace
+      - ./:/app/project_root
     ports:
       - "8000:8000"
     secrets:

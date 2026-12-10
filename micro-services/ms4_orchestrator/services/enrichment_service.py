@@ -1,10 +1,17 @@
 import asyncio
 import os
+import sys
 import uuid
 from sqlalchemy import func, and_, case
 from datetime import datetime
 from typing import Optional, List, Dict, Any
 from sqlalchemy.orm import Session
+
+_MS4_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+_MICRO_SERVICES_DIR = os.path.abspath(os.path.join(_MS4_DIR, ".."))
+for _path in (_MS4_DIR, _MICRO_SERVICES_DIR):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 from models import (
     DSpaceItem, EnrichmentProposal, Status, ProposalStatus,
@@ -296,7 +303,9 @@ class EnrichmentService:
             return None
         return await self.enrich_item(item, db, classify_with_ai=classify_with_ai)
 
-    async def enrich_batch(self, limit: int = 5, estado_filtro: str = "PENDIENTE", classify_with_ai: bool = True, db: Session = None) -> Dict[str, Any]:
+    async def enrich_batch(self, limit: int = 5, estado_filtro: str = "PENDIENTE", classify_with_ai: bool = True, db: Optional[Session] = None) -> Dict[str, Any]:
+        if db is None:
+            raise ValueError("Se requiere una sesión de base de datos válida.")
         from services.proposal_adapter import UI_TO_V4_ESTADOS
         filtro_upper = str(estado_filtro).upper()
         if filtro_upper == "PENDIENTE":
@@ -434,6 +443,7 @@ class EnrichmentService:
 
         wb = openpyxl.Workbook()
         ws = wb.active
+        assert ws is not None
         ws.title = "Muestra VRIIC"
         ws.views.sheetView[0].showGridLines = True
 
@@ -531,6 +541,10 @@ class EnrichmentService:
                         c_str = c.strip()
                         if " - " in c_str:
                             parts = c_str.split(" - ", 1)
+                            cod = parts[0].strip()
+                            nom = parts[1].strip()
+                        elif " " in c_str and c_str[0].isdigit():
+                            parts = c_str.split(None, 1)
                             cod = parts[0].strip()
                             nom = parts[1].strip()
                         else:
@@ -741,3 +755,131 @@ class EnrichmentService:
             "total_reseteados": len(items),
             "mensaje": f"Se eliminaron las clasificaciones de {len(items)} publicación(es) y se restableció su estado."
         }
+
+    async def classify_excel_template(
+        self,
+        excel_bytes: bytes,
+        output_path: Optional[str] = None,
+    ) -> bytes:
+        """
+        Lee una plantilla Excel (como muestra_clasificaciones_vriic.xlsx), extrae título y resumen
+        de cada publicación respetando su orden y formato, clasifica áreas OCDE y ODS mediante MS2
+        (sin persistir nada en BD: persist=False) y sobrescribe las columnas de clasificación y
+        justificación generada por el modelo dentro de la misma plantilla.
+        """
+        import io
+        try:
+            import openpyxl
+            from openpyxl.styles import Alignment
+        except ImportError:
+            raise RuntimeError("openpyxl no está instalado en el entorno.")
+
+        wb = openpyxl.load_workbook(io.BytesIO(excel_bytes))
+        ws = wb.active
+        if ws is None:
+            raise ValueError("El archivo Excel no contiene una hoja activa.")
+
+        # Localizar fila de encabezados buscando columnas de Título y Resumen
+        header_row_idx = None
+        col_map: Dict[str, int] = {}
+        for r in range(1, min(20, ws.max_row + 1)):
+            row_vals: Dict[str, int] = {}
+            for c in range(1, ws.max_column + 1):
+                val = ws.cell(row=r, column=c).value
+                if val is not None:
+                    row_vals[str(val).strip()] = c
+            has_title = any("título" in k.lower() or "titulo" in k.lower() for k in row_vals)
+            has_abs = any("resumen" in k.lower() or "abstract" in k.lower() for k in row_vals)
+            if has_title and has_abs:
+                header_row_idx = r
+                col_map = row_vals
+                break
+
+        if header_row_idx is None:
+            raise ValueError("No se encontró la fila de encabezados con Título y Resumen en el Excel.")
+
+        def _find_col(candidates: List[str]) -> Optional[int]:
+            for cand in candidates:
+                for k, idx in col_map.items():
+                    if k.lower() == cand.lower():
+                        return idx
+            for cand in candidates:
+                for k, idx in col_map.items():
+                    if cand.lower() in k.lower():
+                        return idx
+            return None
+
+        col_title = _find_col(["Título de la Publicación", "Título", "Titulo"])
+        col_abstract = _find_col(["Resumen (Abstract Original)", "Resumen", "Abstract"])
+        col_ocde_code = _find_col(["Código Disciplina OCDE"])
+        col_ocde_name = _find_col(["Área / Disciplina OCDE", "Área OCDE"])
+        col_ocde_just = _find_col(["Justificación OCDE (Modelo)", "Justificación OCDE"])
+        col_ods_code = _find_col(["Código ODS"])
+        col_ods_name = _find_col(["Nombre ODS", "Área ODS"])
+        col_ods_just = _find_col(["Justificación ODS (Modelo)", "Justificación ODS"])
+
+        if not col_title or not col_abstract:
+            raise ValueError("La plantilla Excel debe contener columnas de Título y Resumen.")
+
+        for r in range(header_row_idx + 1, ws.max_row + 1):
+            raw_title = ws.cell(row=r, column=col_title).value
+            raw_abstract = ws.cell(row=r, column=col_abstract).value
+            title_str = str(raw_title).strip() if raw_title is not None else ""
+            abstract_str = str(raw_abstract).strip() if raw_abstract is not None else ""
+            if not title_str and not abstract_str:
+                continue
+
+            res_ms2 = await self.ms2_client.classify(
+                item_id=uuid.uuid4(),
+                title=title_str or None,
+                abstract=abstract_str or None,
+                keywords=None,
+                persist=False,
+            )
+
+            ocde_cats = res_ms2.get("ocde_categories") or []
+            ods_cats = res_ms2.get("ods_categories") or []
+
+            ocde_codes = [str(c.get("codigo_disciplina") or c.get("codigo_area") or "").strip() for c in ocde_cats if isinstance(c, dict)]
+            ocde_names = [str(c.get("nombre_disciplina") or c.get("nombre_area") or "").strip() for c in ocde_cats if isinstance(c, dict)]
+            ocde_justs = [str(c.get("justificacion") or "").strip() for c in ocde_cats if isinstance(c, dict) and str(c.get("justificacion") or "").strip()]
+            if not ocde_justs and res_ms2.get("ocde_reasoning"):
+                ocde_justs = [str(res_ms2["ocde_reasoning"]).strip()]
+
+            ods_codes = []
+            for o in ods_cats:
+                if isinstance(o, dict):
+                    num = str(o.get("numero_ods") or "").strip()
+                    if num:
+                        ods_codes.append(num if num.upper().startswith("ODS") else f"ODS {num}")
+            ods_names = [str(o.get("nombre_ods") or "").strip() for o in ods_cats if isinstance(o, dict) and str(o.get("nombre_ods") or "").strip()]
+            ods_justs = [str(o.get("justificacion") or "").strip() for o in ods_cats if isinstance(o, dict) and str(o.get("justificacion") or "").strip()]
+            if not ods_justs and res_ms2.get("ods_reasoning"):
+                ods_justs = [str(res_ms2["ods_reasoning"]).strip()]
+
+            updates = [
+                (col_ocde_code, "\n".join([x for x in ocde_codes if x])),
+                (col_ocde_name, "\n".join([x for x in ocde_names if x])),
+                (col_ocde_just, "\n---\n".join(ocde_justs)),
+                (col_ods_code, "\n".join(ods_codes)),
+                (col_ods_name, "\n".join(ods_names)),
+                (col_ods_just, "\n---\n".join(ods_justs)),
+            ]
+            for c_idx, val in updates:
+                if c_idx:
+                    cell = ws.cell(row=r, column=c_idx)
+                    cell.value = val
+                    if cell.alignment is None or not cell.alignment.wrap_text:
+                        cell.alignment = Alignment(
+                            horizontal=cell.alignment.horizontal if cell.alignment else "left",
+                            vertical="top",
+                            wrap_text=True,
+                        )
+
+        buf = io.BytesIO()
+        wb.save(buf)
+        out_bytes = buf.getvalue()
+        if output_path:
+            with open(output_path, "wb") as f_out:
+                f_out.write(out_bytes)
+        return out_bytes

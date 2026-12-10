@@ -357,6 +357,83 @@ class TestDSpaceCacheMS4(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["metadatos_recuperados"]["license"], "cc-by")
         db.close()
 
+    async def test_classify_excel_template_without_persistence(self):
+        """Verifica clasificación OCDE y ODS desde plantilla Excel respetando orden/formato y persist=False."""
+        import io
+        import openpyxl
+        from fastapi.testclient import TestClient
+
+        EnrichmentService = import_service_module("ms4_orchestrator", "services.enrichment_service").EnrichmentService
+        ms4_main = import_service_module("ms4_orchestrator", "main")
+
+        wb_in = openpyxl.Workbook()
+        ws_in = wb_in.active
+        ws_in.title = "Muestra VRIIC"
+        ws_in["A1"] = "MUESTRA DE CLASIFICACIÓN"
+        ws_in["A2"] = "Subtítulo"
+        ws_in.append([])
+        ws_in.append([
+            "N°", "UUID DSpace", "DOI", "Título de la Publicación", "Resumen (Abstract Original)",
+            "Código Disciplina OCDE", "Área / Disciplina OCDE", "Justificación OCDE (Modelo)",
+            "Código ODS", "Nombre ODS", "Justificación ODS (Modelo)",
+            "Validación VRIIC - OCDE", "Validación VRIIC - ODS", "Observaciones VRIIC",
+        ])
+        ws_in.append([1, "u-1", "10.1/a", "Pub Uno", "Resumen largo uno sobre agua y energía.", "old", "old", "old", "old", "old", "explicación", None, None, None])
+        ws_in.append([2, "u-2", "10.1/b", "Pub Dos", "Resumen largo dos sobre salud pública.", None, None, None, None, None, None, None, None, None])
+        buf_in = io.BytesIO()
+        wb_in.save(buf_in)
+        in_bytes = buf_in.getvalue()
+
+        mock_ms2 = AsyncMock(side_effect=[
+            {
+                "ocde_categories": [{"codigo_disciplina": "1.05.11", "nombre_disciplina": "Water resources", "justificacion": "Razón OCDE 1"}],
+                "ods_categories": [{"numero_ods": "6", "nombre_ods": "Agua limpia y saneamiento", "justificacion": "Razón ODS 1"}],
+            },
+            {
+                "ocde_categories": [{"codigo_disciplina": "3.03.01", "nombre_disciplina": "Public health", "justificacion": "Razón OCDE 2"}],
+                "ods_categories": [{"numero_ods": "3", "nombre_ods": "Salud y Bienestar", "justificacion": "Razón ODS 2"}],
+            },
+        ])
+
+        svc = EnrichmentService()
+        svc.ms2_client.classify = mock_ms2
+        out_bytes = await svc.classify_excel_template(in_bytes)
+
+        self.assertEqual(mock_ms2.call_count, 2)
+        for call in mock_ms2.call_args_list:
+            self.assertFalse(call.kwargs.get("persist", True))
+
+        wb_out = openpyxl.load_workbook(io.BytesIO(out_bytes))
+        ws_out = wb_out["Muestra VRIIC"]
+        self.assertEqual(ws_out.cell(5, 2).value, "u-1")
+        self.assertEqual(ws_out.cell(5, 6).value, "1.05.11")
+        self.assertEqual(ws_out.cell(5, 7).value, "Water resources")
+        self.assertEqual(ws_out.cell(5, 8).value, "Razón OCDE 1")
+        self.assertEqual(ws_out.cell(5, 9).value, "ODS 6")
+        self.assertEqual(ws_out.cell(5, 10).value, "Agua limpia y saneamiento")
+        self.assertEqual(ws_out.cell(5, 11).value, "Razón ODS 1")
+        self.assertEqual(ws_out.cell(6, 2).value, "u-2")
+        self.assertEqual(ws_out.cell(6, 9).value, "ODS 3")
+
+        # Verificar endpoint POST /dspace/classify-excel con cuerpo binario y desde raíz del proyecto
+        with patch.object(EnrichmentService, "classify_excel_template", new=AsyncMock(return_value=out_bytes)):
+            client = TestClient(ms4_main.app)
+            resp = client.post(
+                "/dspace/classify-excel",
+                content=in_bytes,
+                headers={"Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.content, out_bytes)
+
+            sample_path = os.path.join(self.test_cache_dir, "muestra_test.xlsx")
+            with open(sample_path, "wb") as f_s:
+                f_s.write(in_bytes)
+            with patch.dict(os.environ, {"PROJECT_ROOT_DIR": self.test_cache_dir}):
+                resp2 = client.post("/dspace/classify-excel?input_filename=muestra_test.xlsx&overwrite=true")
+                self.assertEqual(resp2.status_code, 200)
+                self.assertEqual(resp2.content, out_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()
