@@ -1,14 +1,15 @@
 import uuid
 from typing import Optional, List, Dict, Any
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fastapi.responses import RedirectResponse, HTMLResponse
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Query, Response, status
+from fastapi.responses import JSONResponse, RedirectResponse, HTMLResponse
 from sqlalchemy.orm import Session
 
 from common.database import get_db
 from common.rbac import require_admin
+from config import auth_config
 from models import (
     User, Role, UserDTO, TokenResponseDTO,
-    OIDCTokenExchangeRequest, MockLoginRequest,
+    OIDCCallbackRequest, MockLoginRequest,
     TokenIntrospectRequest, TokenIntrospectResponse,
     CreateUserRequest, UpdateUserRequest, ApproveUserRequest
 )
@@ -18,31 +19,61 @@ from security import get_current_user
 
 router = APIRouter(prefix="/auth", tags=["Authentication & RBAC"])
 audit_worker = MS3AuditWorker()
+OIDC_TX_COOKIE = "ms3_oidc_tx"
+
+
+def _require_mock_enabled() -> None:
+    """Rechaza con HTTP 404 cualquier endpoint de autenticación simulada si no está habilitado en dev/test."""
+    if not auth_config.is_mock_allowed:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
 
 
 # -----------------------------------------------------------------------------
-# 1. FLUJO OAUTH 2.0 / OPENID CONNECT (AUTHORIZATION CODE)
+# 1. FLUJO OAUTH 2.0 / OPENID CONNECT (AUTHORIZATION CODE + PKCE + STATE + NONCE)
 # -----------------------------------------------------------------------------
 
 @router.get("/login")
 def login(
-    state: Optional[str] = Query(None, description="Estado de seguridad anti-CSRF"),
     redirect_uri: Optional[str] = Query(None, description="URI de redirección post-login"),
     auto_redirect: bool = Query(False, description="Redirigir automáticamente (HTTP 307) o retornar URL JSON")
 ):
     """
-    Inicia el flujo de autenticación OpenID Connect (OIDC) con el proveedor institucional (USACH SSO).
-    Retorna la URL de autorización hacia el IdP o ejecuta la redirección HTTP directa.
+    Inicia el flujo de autenticación OpenID Connect (OIDC) con el proveedor institucional.
+    Genera state, nonce y PKCE (S256), valida redirect_uri y vincula la transacción mediante cookie HttpOnly.
     """
-    auth_url = oidc_service.get_authorization_url(state=state, redirect_uri=redirect_uri)
+    try:
+        tx = oidc_service.create_auth_transaction(redirect_uri=redirect_uri)
+    except ValueError as ex:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ex))
+
+    auth_url = oidc_service.get_authorization_url(
+        state=tx["state"],
+        redirect_uri=tx["redirect_uri"],
+        nonce=tx["nonce"],
+        code_challenge=tx["code_challenge"],
+        code_challenge_method=tx["code_challenge_method"],
+    )
+
     if auto_redirect:
-        return RedirectResponse(url=auth_url, status_code=status.HTTP_307_TEMPORARY_REDIRECT)
-    return {
-        "authorization_url": auth_url,
-        "protocol": "OpenID Connect 1.0 / OAuth 2.0",
-        "response_type": "code",
-        "scope": oidc_service.scopes
-    }
+        resp: Response = RedirectResponse(url=auth_url, status_code=status.HTTP_307_TEMPORARY_REDIRECT)
+    else:
+        resp = JSONResponse(content={
+            "authorization_url": auth_url,
+            "protocol": "OpenID Connect 1.0 / OAuth 2.0 + PKCE",
+            "response_type": "code",
+            "scope": oidc_service.scopes,
+        })
+
+    resp.set_cookie(
+        key=OIDC_TX_COOKIE,
+        value=tx["tx_binding_id"],
+        max_age=300,
+        httponly=True,
+        samesite="lax",
+        secure=auth_config.is_production,
+        path="/",
+    )
+    return resp
 
 
 # -----------------------------------------------------------------------------
@@ -53,14 +84,19 @@ def login(
 def sso_login_page(
     redirect_uri: str = Query("http://localhost:5173/", description="URI de redirección"),
     state: Optional[str] = Query(None, description="Estado de seguridad anti-CSRF"),
+    nonce: Optional[str] = Query(None, description="Nonce OIDC"),
+    code_challenge: Optional[str] = Query(None, description="PKCE code_challenge"),
     client_id: Optional[str] = Query("agente-ia-dspace-cris", description="ID de cliente OAuth"),
     scope: Optional[str] = Query("openid profile email", description="Scopes solicitados")
 ):
     """
-    Renderiza la interfaz web institucional del Servicio de Autenticación Centralizada (SSO USACH).
-    Permite al usuario ingresar sus credenciales institucionales, seleccionar su rol en el sistema
-    y autorizar el acceso del Agente IA (DSpace-CRIS) bajo el estándar OpenID Connect.
+    Portal interactivo SSO institucional (exclusivo para desarrollo/testing con MOCK_OIDC_ENABLED=true).
     """
+    _require_mock_enabled()
+    try:
+        redirect_uri = oidc_service.validate_redirect_uri(redirect_uri)
+    except ValueError as ex:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ex))
     html_content = f"""<!DOCTYPE html>
 <html lang="es">
 <head>
@@ -324,6 +360,8 @@ def sso_login_page(
       <form method="GET" action="/auth/sso/authorize" id="ssoForm">
         <input type="hidden" name="redirect_uri" value="{redirect_uri}">
         <input type="hidden" name="state" value="{state or ''}">
+        <input type="hidden" name="nonce" value="{nonce or ''}">
+        <input type="hidden" name="code_challenge" value="{code_challenge or ''}">
 
         <div class="form-group">
           <label class="form-label">Correo Electrónico Institucional (@usach.cl)</label>
@@ -395,6 +433,8 @@ def sso_login_page(
 def sso_authorize(
     redirect_uri: str = Query("http://localhost:5173/", description="URI de redirección post-login"),
     state: Optional[str] = Query(None, description="Estado de seguridad anti-CSRF"),
+    nonce: Optional[str] = Query(None, description="Nonce OIDC"),
+    code_challenge: Optional[str] = Query(None, description="PKCE code_challenge"),
     email: str = Query("curador.vriic@usach.cl", description="Correo del usuario autenticado en SSO"),
     name: str = Query("Fabián", description="Nombre"),
     last_name: str = Query("Escobedo", description="Apellido"),
@@ -402,25 +442,35 @@ def sso_authorize(
     orcid: Optional[str] = Query(None, description="ORCID del investigador")
 ):
     """
-    Endpoint de autorización del portal interactivo SSO de USACH.
-    Emite un código de autorización temporal, registra la identidad autorizada en memoria
-    y ejecuta la redirección HTTP 303 hacia el redirect_uri configurado por el frontend con ?code=...&state=...
+    Endpoint de autorización del portal interactivo SSO simulado (solo dev/test).
     """
+    _require_mock_enabled()
+    try:
+        redirect_uri = oidc_service.validate_redirect_uri(redirect_uri)
+    except ValueError as ex:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ex))
+
     clean_email = email.strip().lower()
-    if not clean_email.endswith("@usach.cl"):
+    if not clean_email.endswith(f"@{auth_config.OIDC_ALLOWED_DOMAIN}"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Acceso denegado: El correo '{clean_email}' no pertenece al dominio institucional (@usach.cl)."
+            detail=f"Acceso denegado: El correo '{clean_email}' no pertenece al dominio institucional (@{auth_config.OIDC_ALLOWED_DOMAIN})."
         )
 
     auth_code = f"usach_code_{uuid.uuid4().hex}"
-    oidc_service.register_auth_code(auth_code, {
-        "email": clean_email,
-        "name": name,
-        "last_name": last_name,
-        "role": role,
-        "orcid": orcid or "0000-0002-1825-0097",
-    })
+    oidc_service.register_auth_code(
+        auth_code,
+        {
+            "email": clean_email,
+            "name": name,
+            "last_name": last_name,
+            "orcid": orcid,
+        },
+        state=state,
+        nonce=nonce,
+        code_challenge=code_challenge,
+        redirect_uri=redirect_uri,
+    )
 
     sep = "&" if "?" in redirect_uri else "?"
     target_url = f"{redirect_uri}{sep}code={auth_code}"
@@ -468,22 +518,35 @@ def _verify_user_access_allowed(db: Session, user: User) -> None:
         )
 
 
-@router.get("/callback", response_model=TokenResponseDTO)
-async def auth_callback(
-    code: str = Query(..., description="Código de autorización emitido por el IdP"),
-    state: Optional[str] = Query(None, description="Estado anti-CSRF retornado"),
-    redirect_uri: Optional[str] = Query(None, description="URI de redirección configurada"),
-    db: Session = Depends(get_db)
-):
+async def _process_oidc_callback(
+    code: str,
+    state: Optional[str],
+    redirect_uri: Optional[str],
+    tx_binding_id: Optional[str],
+    db: Session,
+    response: Response,
+) -> TokenResponseDTO:
     """
-    Callback del flujo Authorization Code de OIDC:
-    1. Intercambia el código por tokens con el IdP institucional.
-    2. Valida las claims del ID Token (sub, email, nombre, rol, ORCID).
-    3. Aprovisiona o actualiza el usuario en la BD de MS3 (Just-in-Time).
-    4. Emite un JWT firmado de sesión interna para el Agente IA.
+    Procesa el callback del flujo Authorization Code de OIDC:
+    1. Valida y consume (Single-Use) la transacción (state + cookie HttpOnly + redirect_uri).
+    2. Intercambia el código por tokens enviando code_verifier (PKCE S256).
+    3. Valida criptográficamente el ID Token (JWKS, firma, iss, aud, exp, iat, sub, nonce, azp, email_verified, hd).
+    4. Aprovisiona o localiza al usuario en PostgreSQL sin asignación automática de privilegios.
+    5. Verifica approval_status == 'APPROVED' e is_active == True y emite JWT interno.
     """
+    response.delete_cookie(key=OIDC_TX_COOKIE, path="/")
     try:
-        token_payload = await oidc_service.exchange_code_for_tokens(code=code, redirect_uri=redirect_uri)
+        tx = oidc_service.consume_auth_transaction(
+            state=state,
+            tx_binding_id=tx_binding_id,
+            redirect_uri=redirect_uri,
+        )
+        token_payload = await oidc_service.exchange_code_for_tokens(
+            code=code,
+            redirect_uri=tx["redirect_uri"],
+            code_verifier=tx["code_verifier"],
+            state=state,
+        )
         id_token = token_payload.get("id_token")
         if not id_token:
             raise HTTPException(
@@ -491,7 +554,7 @@ async def auth_callback(
                 detail="El proveedor OIDC no retornó un id_token válido"
             )
 
-        claims = oidc_service.parse_id_token_unverified(id_token)
+        claims = oidc_service.verify_id_token(id_token, expected_nonce=tx["nonce"])
         user = oidc_service.provision_user_from_claims(db, claims, require_approval_for_new=True)
         _verify_user_access_allowed(db, user)
         jwt_token, expires_in = oidc_service.create_session_jwt(user)
@@ -539,59 +602,33 @@ async def auth_callback(
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Fallo en callback OIDC: {str(ex)}")
 
 
-@router.post("/oidc/token", response_model=TokenResponseDTO)
-def exchange_oidc_id_token(
-    payload: OIDCTokenExchangeRequest,
+@router.get("/callback", response_model=TokenResponseDTO)
+async def auth_callback(
+    response: Response,
+    code: str = Query(..., description="Código de autorización emitido por el IdP"),
+    state: Optional[str] = Query(None, description="Estado anti-CSRF retornado"),
+    redirect_uri: Optional[str] = Query(None, description="URI de redirección configurada"),
+    ms3_oidc_tx: Optional[str] = Cookie(default=None),
     db: Session = Depends(get_db)
 ):
-    """
-    Intercambio directo de un ID Token OIDC emitido por el IdP por un JWT de sesión del Agente IA.
-    Utilizado por SPAs o aplicaciones móviles que manejan el flujo OIDC del lado del cliente.
-    """
-    try:
-        claims = oidc_service.parse_id_token_unverified(payload.id_token)
-        user = oidc_service.provision_user_from_claims(db, claims, require_approval_for_new=True)
-        _verify_user_access_allowed(db, user)
-        jwt_token, expires_in = oidc_service.create_session_jwt(user)
+    return await _process_oidc_callback(code, state, redirect_uri, ms3_oidc_tx, db, response)
 
-        try:
-            audit_worker.record_action(
-                db=db,
-                user_id=user.id,
-                item_id=None,
-                action="Inicio de sesión",
-                new_value={
-                    "email": user.email,
-                    "role": user.role.name if user.role else "Academico",
-                    "method": "OIDC Institutional Callback"
-                }
-            )
-        except Exception as e_aud:
-            print(f"[AuthRouter] Advertencia registrando auditoría OIDC callback: {e_aud}")
 
-        user_dto = UserDTO(
-            id=user.id,
-            name=user.name,
-            last_name=user.last_name,
-            email=user.email,
-            role_name=user.role.name if user.role else "Academico",
-            sub=user.sub,
-            orcid=user.orcid,
-            dspace_person_id=user.dspace_person_id,
-            is_active=user.is_active,
-            last_login=user.last_login
-        )
-
-        return TokenResponseDTO(
-            access_token=jwt_token,
-            token_type="bearer",
-            expires_in=expires_in,
-            user=user_dto
-        )
-    except HTTPException:
-        raise
-    except Exception as ex:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Token OIDC inválido: {str(ex)}")
+@router.post("/callback", response_model=TokenResponseDTO)
+async def auth_callback_post(
+    payload: OIDCCallbackRequest,
+    response: Response,
+    ms3_oidc_tx: Optional[str] = Cookie(default=None),
+    db: Session = Depends(get_db)
+):
+    return await _process_oidc_callback(
+        payload.code,
+        payload.state,
+        payload.redirect_uri,
+        ms3_oidc_tx,
+        db,
+        response,
+    )
 
 
 # -----------------------------------------------------------------------------
@@ -604,16 +641,15 @@ def mock_login(
     db: Session = Depends(get_db)
 ):
     """
-    Autenticación institucional simulada (Sandbox USACH SSO).
-    Permite generar tokens JWT válidos para testing y desarrollo local sin requerir
-    un IdP OIDC activo en red, asignando el rol especificado ('Curador_VRIIC', 'Academico', 'Admin').
+    Autenticación institucional simulada (exclusiva para desarrollo/testing con MOCK_OIDC_ENABLED=true).
     """
+    _require_mock_enabled()
     simulated_claims = {
-        "sub": f"usach-sso-{uuid.uuid5(uuid.NAMESPACE_DNS, payload.email)}",
+        "sub": f"usach-seed-{payload.email.strip().lower()}",
         "email": payload.email,
+        "email_verified": True,
         "name": payload.name,
         "family_name": payload.last_name,
-        "role": payload.role_name,
         "orcid": payload.orcid,
         "dspace_person_id": payload.dspace_person_id
     }

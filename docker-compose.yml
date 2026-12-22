@@ -136,9 +136,13 @@ services:
     restart: unless-stopped
     environment:
       DATABASE_URL: postgresql://agente_user:postgres@postgres:5432/agente_ia
+      APP_ENV: ${APP_ENV:-production}
       OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-https://accounts.google.com}
       OIDC_CLIENT_ID: ${OIDC_CLIENT_ID}
       OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET}
+      OIDC_REDIRECT_URI: ${OIDC_REDIRECT_URI:-http://localhost:5173/}
+      OIDC_ALLOWED_REDIRECT_URIS: ${OIDC_ALLOWED_REDIRECT_URIS:-http://localhost:5173/}
+      OIDC_ALLOWED_DOMAIN: ${OIDC_ALLOWED_DOMAIN:-usach.cl}
       OIDC_SCOPES: ${OIDC_SCOPES:-openid profile email}
       MOCK_OIDC_ENABLED: ${MOCK_OIDC_ENABLED:-false}
     ports:

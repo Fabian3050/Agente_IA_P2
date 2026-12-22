@@ -122,6 +122,7 @@ class TokenResponseDTO(BaseModel):
 class OIDCCallbackRequest(BaseModel):
     code: str
     state: Optional[str] = None
+    redirect_uri: Optional[str] = None
 
 
 class OIDCTokenExchangeRequest(BaseModel):

@@ -120,8 +120,8 @@
 
     
 
-        <!-- Sandbox OIDC / Selector Rápido de Roles de MS3 Auth -->
-        <div class="mt-5 pt-4 border-t border-gray-100">
+        <!-- Acceso rápido simulado exclusivo para entorno de desarrollo -->
+        <div v-if="showDevMockLogin" class="mt-5 pt-4 border-t border-gray-100">
           <p class="text-[11px] font-semibold text-gray-500 mb-2 uppercase tracking-wide flex items-center justify-between">
             <span>Roles Institucionales RBAC (MS3 Auth)</span>
             <span class="text-[10px] text-teal-600 font-mono">/auth/mock-login</span>
@@ -163,7 +163,7 @@
 
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
-import { User, ShieldCheck, ArrowRight, AlertCircle, ExternalLink, Lock } from 'lucide-vue-next'
+import { AlertCircle, ExternalLink, Lock } from 'lucide-vue-next'
 import { authService } from '../services/authService'
 import type { User as UserType } from '../types'
 
@@ -171,20 +171,13 @@ const emit = defineEmits<{
   (e: 'login-success', user: UserType): void
 }>()
 
-const email = ref('curador.vriic@usach.cl')
-const password = ref('CuradorVriic2025!')
-const remember = ref(true)
+const showDevMockLogin = import.meta.env.DEV && import.meta.env.VITE_ENABLE_MOCK_AUTH === 'true'
 const error = ref('')
 const loading = ref(false)
 const loadingCallback = ref(false)
 
-const showForgotDialog = () => {
-  alert('Para restablecer sus credenciales institucionales, contacte a soporte.cris@usach.cl o al portal de identidad USACH.')
-}
-
 /**
- * Inicia el flujo de autorización OAuth 2.0 / OpenID Connect hacia el SSO institucional USACH.
- * Redirige al navegador hacia el portal de login institucional (SSO).
+ * Inicia el flujo de autorización OAuth 2.0 / OpenID Connect hacia el proveedor institucional.
  */
 const handleOidcLogin = async () => {
   error.value = ''
@@ -192,45 +185,19 @@ const handleOidcLogin = async () => {
   try {
     const redirectUri = window.location.origin + window.location.pathname
     const authUrl = await authService.getOidcAuthorizeUrl(redirectUri)
-
-    // Redirigir el navegador hacia el portal SSO
     window.location.href = authUrl
   } catch (err: any) {
     console.error('Error en login OIDC:', err)
-    error.value = err.response?.data?.detail || 'No se pudo iniciar el flujo OpenID Connect con el microservicio MS3 Auth.'
+    error.value = err.response?.data?.detail || err.message || 'No se pudo iniciar el flujo OpenID Connect con el microservicio MS3 Auth.'
     loading.value = false
   }
 }
 
 /**
- * Login tradicional con correo/usuario.
- */
-const handleDirectLogin = async () => {
-  error.value = ''
-  if (!email.value) {
-    error.value = 'Por favor ingrese su correo o usuario institucional.'
-    return
-  }
-  if (!email.value.trim().toLowerCase().endsWith('@usach.cl')) {
-    error.value = 'Acceso restringido: Solo se permiten cuentas de correo institucional (@usach.cl).'
-    return
-  }
-
-  loading.value = true
-  try {
-    const user = await authService.login(email.value, password.value)
-    emit('login-success', user)
-  } catch (err: any) {
-    error.value = err.response?.data?.detail || 'Error de autenticación con el servidor MS3.'
-  } finally {
-    loading.value = false
-  }
-}
-
-/**
- * Autenticación simulada (Sandbox OIDC) que solicita un token JWT real a MS3 Auth (/auth/mock-login).
+ * Autenticación simulada exclusiva para desarrollo local.
  */
 const quickLogin = async (userEmail: string, roleName: 'Admin' | 'Curador_VRIIC' | 'Academico') => {
+  if (!showDevMockLogin) return
   if (!userEmail.trim().toLowerCase().endsWith('@usach.cl')) {
     error.value = 'Acceso restringido: Solo se permiten cuentas de correo institucional (@usach.cl).'
     return
@@ -243,7 +210,6 @@ const quickLogin = async (userEmail: string, roleName: 'Admin' | 'Curador_VRIIC'
       name: userEmail.split('.')[0],
       last_name: 'USACH',
       role_name: roleName,
-      orcid: roleName === 'Academico' ? '0000-0001-9876-5432' : '0000-0002-1825-0097'
     })
     emit('login-success', user)
   } catch (err: any) {
@@ -261,9 +227,12 @@ onMounted(async () => {
   const code = urlParams.get('code')
   const state = urlParams.get('state')
   const oidcError = urlParams.get('error')
+  const oidcErrorDesc = urlParams.get('error_description')
 
   if (oidcError) {
-    error.value = `Error reportado por el proveedor de identidad: ${oidcError}`
+    error.value = oidcErrorDesc
+      ? `Error del proveedor de identidad (${oidcError}): ${oidcErrorDesc}`
+      : `Error reportado por el proveedor de identidad: ${oidcError}`
     window.history.replaceState({}, document.title, window.location.pathname)
     return
   }
@@ -273,13 +242,12 @@ onMounted(async () => {
     try {
       const redirectUri = window.location.origin + window.location.pathname
       const user = await authService.handleOidcCallback(code, state || undefined, redirectUri)
-      // Limpiar el código de la URL para evitar re-ejecución accidental
-      window.history.replaceState({}, document.title, window.location.pathname)
       emit('login-success', user)
     } catch (err: any) {
+      authService.logout()
       error.value = err.response?.data?.detail || 'No se pudo validar el código de autorización OIDC con MS3 Auth.'
-      window.history.replaceState({}, document.title, window.location.pathname)
     } finally {
+      window.history.replaceState({}, document.title, window.location.pathname)
       loadingCallback.value = false
     }
   }

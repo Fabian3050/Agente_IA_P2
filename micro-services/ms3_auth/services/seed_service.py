@@ -3,6 +3,7 @@ import json
 import logging
 from sqlalchemy.orm import Session
 
+from config import auth_config
 from models import Role, User
 
 logger = logging.getLogger(__name__)
@@ -13,7 +14,7 @@ def seed_roles(db: Session) -> int:
     roles_data = [
         ("Admin", "Administrador de la plataforma y gobierno de datos."),
         ("Curador_VRIIC", "Curador autorizado de la Vicerrectoría de Investigación, Innovación y Creación."),
-        ("Academico", "Investigador o académico de la Universidad de Santiago de Chile.")
+        ("Academico", "Investigador o académico de la Universidad de Santiago de Chile."),
     ]
     created = 0
     for name, desc in roles_data:
@@ -27,11 +28,11 @@ def seed_roles(db: Session) -> int:
 
 def seed_initial_users(db: Session) -> int:
     """
-    Carga o sincroniza usuarios iniciales durante el arranque del despliegue:
-    1. Lee variables de entorno (INITIAL_ADMIN_*, INITIAL_CURATOR_*).
-    2. Si existe un archivo JSON en INITIAL_USERS_FILE o variable INITIAL_USERS_JSON, los carga.
-    3. Si la base de datos está limpia y no se pasaron variables, carga usuarios institucionales base por defecto.
-    Garantiza idempotencia (no duplica si el email ya existe) y restringe a correos institucionales @usach.cl.
+    Inicializa usuarios de forma idempotente sin sobrescribir roles existentes:
+    - En producción: solo crea usuarios configurados explícitamente (INITIAL_ADMIN_EMAIL,
+      INITIAL_USERS_FILE, INITIAL_USERS_JSON). Nunca crea cuentas predeterminadas.
+    - En desarrollo/testing: si no hay configuración explícita, crea usuarios representativos de prueba.
+    - Nunca modifica el rol ni los permisos de un usuario ya existente al reiniciar MS3.
     """
     roles_map = {r.name: r for r in db.query(Role).all()}
     if not roles_map:
@@ -70,22 +71,22 @@ def seed_initial_users(db: Session) -> int:
             "last_name": os.getenv("INITIAL_ADMIN_LAST_NAME", "VRIIC"),
             "role": "Admin",
             "orcid": os.getenv("INITIAL_ADMIN_ORCID", None),
-            "dspace_person_id": os.getenv("INITIAL_ADMIN_DSPACE_ID", None)
+            "dspace_person_id": os.getenv("INITIAL_ADMIN_DSPACE_ID", None),
         })
 
     curator_email = os.getenv("INITIAL_CURATOR_EMAIL")
-    if curator_email:
+    if curator_email and auth_config.is_dev_or_test:
         users_to_seed.append({
             "email": curator_email.strip().lower(),
             "name": os.getenv("INITIAL_CURATOR_NAME", "Curador"),
             "last_name": os.getenv("INITIAL_CURATOR_LAST_NAME", "VRIIC"),
             "role": "Curador_VRIIC",
-            "orcid": os.getenv("INITIAL_CURATOR_ORCID", "0000-0002-1825-0097"),
-            "dspace_person_id": os.getenv("INITIAL_CURATOR_DSPACE_ID", None)
+            "orcid": os.getenv("INITIAL_CURATOR_ORCID", None),
+            "dspace_person_id": os.getenv("INITIAL_CURATOR_DSPACE_ID", None),
         })
 
-    # Si no se configuró nada, asegurar usuarios institucionales representativos por defecto
-    if not users_to_seed:
+    # Usuarios simulados predeterminados ÚNICAMENTE en desarrollo o pruebas
+    if not users_to_seed and auth_config.is_dev_or_test:
         users_to_seed = [
             {
                 "email": "admin.vriic@usach.cl",
@@ -93,15 +94,7 @@ def seed_initial_users(db: Session) -> int:
                 "last_name": "VRIIC",
                 "role": "Admin",
                 "orcid": None,
-                "dspace_person_id": "admin-person-001"
-            },
-            {
-                "email": "fabian.escobedo@usach.cl",
-                "name": "Fabián",
-                "last_name": "Escobedo",
-                "role": "Admin",
-                "orcid": "0000-0002-1825-0097",
-                "dspace_person_id": "fabian-person-001"
+                "dspace_person_id": "admin-person-001",
             },
             {
                 "email": "curador.vriic@usach.cl",
@@ -109,7 +102,7 @@ def seed_initial_users(db: Session) -> int:
                 "last_name": "VRIIC",
                 "role": "Curador_VRIIC",
                 "orcid": "0000-0002-1825-0097",
-                "dspace_person_id": "curator-person-002"
+                "dspace_person_id": "curator-person-002",
             },
             {
                 "email": "investigador@usach.cl",
@@ -117,42 +110,43 @@ def seed_initial_users(db: Session) -> int:
                 "last_name": "Investigador",
                 "role": "Academico",
                 "orcid": "0000-0001-5000-2000",
-                "dspace_person_id": "academic-person-003"
-            }
+                "dspace_person_id": "academic-person-003",
+            },
         ]
 
+    allowed_domain = auth_config.OIDC_ALLOWED_DOMAIN
     created = 0
     for u_data in users_to_seed:
         email = u_data.get("email", "").strip().lower()
         if not email:
             continue
 
-        if not email.endswith("@usach.cl"):
-            logger.warning(f"[MS3 Seed] Omitiendo usuario con correo no institucional (se requiere @usach.cl): {email}")
+        if not email.endswith(f"@{allowed_domain}"):
+            logger.warning(f"[MS3 Seed] Omitiendo usuario con correo no institucional (@{allowed_domain}): {email}")
             continue
 
         existing = db.query(User).filter(User.email == email).first()
+        if existing:
+            # Preservar siempre el rol y permisos actuales asignados por el Administrador
+            continue
+
         role_name = u_data.get("role", "Academico")
         target_role = roles_map.get(role_name) or roles_map.get("Academico")
 
-        if not existing:
-            new_user = User(
-                id_role=target_role.id,
-                name=u_data.get("name", "Usuario"),
-                last_name=u_data.get("last_name", "Institucional"),
-                email=email,
-                sub=u_data.get("sub", f"usach-seed-{email}"),
-                orcid=u_data.get("orcid"),
-                dspace_person_id=u_data.get("dspace_person_id"),
-                is_active=True
-            )
-            db.add(new_user)
-            created += 1
-            logger.info(f"[MS3 Seed] Usuario inicial creado: {email} ({role_name})")
-        else:
-            # Asegurar que tenga el rol indicado si es el seed oficial
-            if target_role and existing.id_role != target_role.id:
-                existing.id_role = target_role.id
+        new_user = User(
+            id_role=target_role.id,
+            name=u_data.get("name", "Usuario"),
+            last_name=u_data.get("last_name", "Institucional"),
+            email=email,
+            sub=u_data.get("sub") or f"usach-seed-{email}",
+            orcid=u_data.get("orcid"),
+            dspace_person_id=u_data.get("dspace_person_id"),
+            is_active=True,
+            approval_status="APPROVED",
+        )
+        db.add(new_user)
+        created += 1
+        logger.info(f"[MS3 Seed] Usuario inicial creado: {email} ({role_name})")
 
     db.commit()
     return created

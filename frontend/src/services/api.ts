@@ -5,13 +5,14 @@ export const MS_ENDPOINTS = {
   MS4_ORCHESTRATOR: import.meta.env.VITE_MS4_URL || 'http://localhost:8000',
   MS1_RETRIEVAL: import.meta.env.VITE_MS1_URL || 'http://localhost:8001',
   MS2_CLASSIFICATION: import.meta.env.VITE_MS2_URL || 'http://localhost:8002',
-  MS3_AUTH: import.meta.env.VITE_MS3_URL || 'http://localhost:8003',
+  MS3_AUTH: import.meta.env.VITE_MS3_URL || '/api/ms3',
 }
 
 export function createApiClient(baseURL: string, defaultTimeout: number = 180000) {
   const client = axios.create({
     baseURL,
     timeout: defaultTimeout, // 180 segundos (3 minutos) para permitir búsqueda en fuentes académicas e inferencia LLM
+    withCredentials: true,
     headers: {
       'Content-Type': 'application/json',
     },

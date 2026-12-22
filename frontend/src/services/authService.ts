@@ -1,4 +1,4 @@
-import { ms3Client, MS_ENDPOINTS } from './api'
+import { ms3Client } from './api'
 import type { User } from '../types'
 
 export interface TokenResponseDTO {
@@ -59,57 +59,38 @@ export const authService = {
   /**
    * Obtiene la URL de autorización OpenID Connect (OIDC) desde el microservicio MS3 Auth.
    */
-  async getOidcAuthorizeUrl(redirectUri: string = window.location.origin): Promise<string> {
-    try {
-      const res = await ms3Client.get<{ authorization_url: string }>('/auth/login', {
-        params: {
-          redirect_uri: redirectUri,
-          auto_redirect: false,
-          state: `st_${Date.now()}_${Math.random().toString(36).substring(7)}`,
-        },
-      })
-      if (res.data?.authorization_url) {
-        return res.data.authorization_url
-      }
-    } catch (err) {
-      console.warn('MS3 /auth/login falló o no respondió, usando endpoint directo:', err)
+  async getOidcAuthorizeUrl(redirectUri: string = window.location.origin + window.location.pathname): Promise<string> {
+    const res = await ms3Client.get<{ authorization_url: string }>('/auth/login', {
+      params: {
+        redirect_uri: redirectUri,
+        auto_redirect: false,
+      },
+    })
+    if (!res.data?.authorization_url) {
+      throw new Error('MS3 Auth no retornó una URL de autorización OIDC válida.')
     }
-    // Fallback directo a endpoint de autorización OIDC
-    return `${MS_ENDPOINTS.MS3_AUTH}/auth/login?redirect_uri=${encodeURIComponent(redirectUri)}&auto_redirect=true`
+    return res.data.authorization_url
   },
 
   /**
-   * Procesa el callback OAuth 2.0 / OIDC intercambiando el código de autorización por tokens.
+   * Procesa el callback OAuth 2.0 / OIDC intercambiando el código de autorización por tokens vía POST.
    */
   async handleOidcCallback(
     code: string,
     state?: string,
-    redirectUri: string = window.location.origin
+    redirectUri: string = window.location.origin + window.location.pathname
   ): Promise<User> {
-    const res = await ms3Client.get<TokenResponseDTO>('/auth/callback', {
-      params: {
-        code,
-        state: state || undefined,
-        redirect_uri: redirectUri,
-      },
+    const res = await ms3Client.post<TokenResponseDTO>('/auth/callback', {
+      code,
+      state: state || undefined,
+      redirect_uri: redirectUri,
     })
     this.storeSession(res.data)
     return normalizeUser(res.data.user)
   },
 
   /**
-   * Intercambio directo de ID Token OIDC del lado del cliente.
-   */
-  async exchangeIdToken(idToken: string): Promise<User> {
-    const res = await ms3Client.post<TokenResponseDTO>('/auth/oidc/token', {
-      id_token: idToken,
-    })
-    this.storeSession(res.data)
-    return normalizeUser(res.data.user)
-  },
-
-  /**
-   * Autenticación simulada (Sandbox USACH SSO OIDC) para testing y desarrollo.
+   * Autenticación simulada (exclusiva para desarrollo local con VITE_ENABLE_MOCK_AUTH=true).
    */
   async mockLogin(params: {
     email: string
@@ -124,37 +105,11 @@ export const authService = {
       name: params.name || 'Usuario',
       last_name: params.last_name || 'Institucional',
       role_name: params.role_name,
-      orcid: params.orcid || '0000-0002-1825-0097',
-      dspace_person_id: params.dspace_person_id || 'person-usach-01',
+      orcid: params.orcid,
+      dspace_person_id: params.dspace_person_id,
     })
     this.storeSession(res.data)
     return normalizeUser(res.data.user)
-  },
-
-  /**
-   * Login por formulario tradicional (correo / usuario).
-   * Intenta autenticarse contra MS3 Auth mapeando credenciales a una sesión institucional.
-   */
-  async login(usernameOrEmail: string, _password?: string): Promise<User> {
-    const cleanEmail = usernameOrEmail.includes('@')
-      ? usernameOrEmail.trim().toLowerCase()
-      : `${usernameOrEmail.trim().toLowerCase()}@usach.cl`
-
-    // Determinar rol inicial sugerido según prefijo de email o cuenta
-    let role: 'Admin' | 'Curador_VRIIC' | 'Academico' = 'Curador_VRIIC'
-    if (cleanEmail.includes('admin')) {
-      role = 'Admin'
-    } else if (cleanEmail.includes('auditor') || cleanEmail.includes('investigador') || cleanEmail.includes('academico')) {
-      role = 'Academico'
-    }
-
-    const name = cleanEmail.split('@')[0].replace('.', ' ')
-    return await this.mockLogin({
-      email: cleanEmail,
-      name: name.charAt(0).toUpperCase() + name.slice(1),
-      last_name: 'USACH',
-      role_name: role,
-    })
   },
 
   /**
