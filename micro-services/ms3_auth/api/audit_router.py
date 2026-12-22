@@ -2,7 +2,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from common.database import get_db
-from common.rbac import require_admin
+from security import require_admin
 from models import AuditLogCreateRequest, AuditLogDTO
 from services.audit_service import MS3AuditWorker
 

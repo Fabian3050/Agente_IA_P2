@@ -17,6 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
 from common.session_jwt import validate_jwt_configuration
+from common.route_authorization import validate_route_authorization
 from common.database import get_db, Base, engine, SessionLocal, init_schemas
 from common.messaging import start_background_consumer
 from models import DetectItemRequest, CurateDecisionRequest, EnrichmentProposal, Status
@@ -62,6 +63,7 @@ def process_rabbitmq_response(payload: dict):
 
 @app.on_event("startup")
 def startup():
+    validate_route_authorization(app, "ms4")
     validate_jwt_configuration()
     init_schemas(engine)
     Base.metadata.create_all(bind=engine)

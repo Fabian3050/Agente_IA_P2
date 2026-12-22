@@ -255,6 +255,44 @@ class TestMS3OIDC(unittest.TestCase):
             curator_checker(current_user=user_acad)
         self.assertEqual(ctx_403.exception.status_code, 403)
 
+    def test_seg04_admin_routes_check_current_database_role(self):
+        from common.rbac import create_signed_jwt
+        admin_role = self.db.query(Role).filter(Role.name == "Admin").first()
+        curator_role = self.db.query(Role).filter(Role.name == "Curador_VRIIC").first()
+        user = User(id_role=admin_role.id, name="Admin", last_name="Prueba",
+                    email="admin.seg04@usach.cl", is_active=True, approval_status="APPROVED")
+        self.db.add(user)
+        self.db.commit()
+        token, _ = self.oidc.create_session_jwt(user)
+        headers = {"Authorization": f"Bearer {token}"}
+        for path in ("/auth/users", "/audit/"):
+            self.assertEqual(self.client.get(path, headers=headers).status_code, 200)
+            self.assertEqual(self.client.get(path).status_code, 401)
+
+        # Un JWT administrativo no permite operar tras cambiar el rol institucional.
+        user.id_role = curator_role.id
+        self.db.commit()
+        self.db.refresh(user)
+        for path in ("/auth/users", "/audit/", "/auth/me"):
+            self.assertEqual(self.client.get(path, headers=headers).status_code, 403)
+
+        curator_token, _ = self.oidc.create_session_jwt(user)
+        curator_headers = {"Authorization": f"Bearer {curator_token}"}
+        self.assertEqual(self.client.get("/auth/me", headers=curator_headers).status_code, 200)
+        self.assertEqual(self.client.get("/audit/", headers=curator_headers).status_code, 403)
+        self.assertEqual(self.client.get("/auth/users", headers=curator_headers).status_code, 403)
+
+        for invalid_role in (None, "Invitado"):
+            forged = create_signed_jwt(invalid_role, user_id=str(user.id))
+            self.assertEqual(self.client.get("/auth/me", headers={
+                "Authorization": f"Bearer {forged}"
+            }).status_code, 403)
+
+        unknown = create_signed_jwt("Admin")
+        self.assertEqual(self.client.get("/auth/users", headers={
+            "Authorization": f"Bearer {unknown}"
+        }).status_code, 401)
+
     # -------------------------------------------------------------------------
     # 17 Casos de Seguridad OIDC (SEG-02)
     # -------------------------------------------------------------------------

@@ -13,6 +13,7 @@ from fastapi import FastAPI, Depends, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
+from common.route_authorization import validate_route_authorization
 from common.database import get_db, Base, engine, init_schemas
 from models import ClassificationRequest, ClassificationResultResponse, Category
 from services.classification_service import MS2ClassificationWorker
@@ -42,6 +43,7 @@ app.include_router(ollama_router)
 
 @app.on_event("startup")
 def startup():
+    validate_route_authorization(app, "ms2")
     init_schemas(engine)
     Base.metadata.create_all(bind=engine)
 

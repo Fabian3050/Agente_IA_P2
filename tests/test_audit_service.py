@@ -157,7 +157,14 @@ class TestAuditSystem(unittest.TestCase):
         self.assertEqual(data["status"], "recorded")
 
         create_signed_jwt = import_service_module("ms3_auth", "common.rbac").create_signed_jwt
-        admin_headers = {"Authorization": f"Bearer {create_signed_jwt('Admin')}"}
+        role_admin = self.db.query(Role).filter(Role.name == "Admin").first()
+        admin = User(
+            id_role=role_admin.id, name="Admin", last_name="Prueba",
+            email="admin.auditoria@usach.cl", is_active=True, approval_status="APPROVED",
+        )
+        self.db.add(admin)
+        self.db.commit()
+        admin_headers = {"Authorization": f"Bearer {create_signed_jwt('Admin', user_id=str(admin.id))}"}
 
         # GET /audit/
         res_get = test_client.get("/audit/?limit=10", headers=admin_headers)

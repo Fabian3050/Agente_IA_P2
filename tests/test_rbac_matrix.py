@@ -2,6 +2,7 @@ import os
 import sys
 import unittest
 import uuid
+from contextlib import contextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import sessionmaker
@@ -77,6 +78,86 @@ class TestRBACMatrix(unittest.TestCase):
         self.ms4_main.app.dependency_overrides.clear()
         self.db.close()
 
+    @contextmanager
+    def ms3_client(self):
+        """Crea usuarios reales de prueba correspondientes a los JWT de la matriz."""
+        ms3_main = import_service_module("ms3_auth", "main")
+        ms3_models = import_service_module("ms3_auth", "models")
+        get_db = import_service_module("ms3_auth", "common.database").get_db
+        seed_roles = import_service_module("ms3_auth", "services.seed_service").seed_roles
+        verify_token = import_service_module("ms3_auth", "common.rbac").verify_jwt_token
+        engine = create_sqlite_test_engine(
+            "sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool,
+        )
+        ms3_models.Role.metadata.create_all(bind=engine)
+        db = sessionmaker(autocommit=False, autoflush=False, bind=engine)()
+        try:
+            seed_roles(db)
+            for headers, role_name in (
+                (self.h_admin, "Admin"), (self.h_curator, "Curador_VRIIC"),
+                (self.h_acad_a, "Academico"),
+            ):
+                claims = verify_token(headers["Authorization"].split(" ", 1)[1])
+                role = db.query(ms3_models.Role).filter(ms3_models.Role.name == role_name).first()
+                db.add(ms3_models.User(
+                    id=uuid.UUID(claims["sub"]), id_role=role.id,
+                    name="Usuario", last_name="Prueba",
+                    email=f"{role_name.lower()}@usach.cl", is_active=True,
+                    approval_status="APPROVED",
+                ))
+            db.commit()
+            ms3_main.app.dependency_overrides[get_db] = lambda: db
+            yield TestClient(ms3_main.app)
+        finally:
+            ms3_main.app.dependency_overrides.pop(get_db, None)
+            db.close()
+            engine.dispose()
+
+    def test_seg04_registered_routes_match_reference_policy(self):
+        """Inspecciona las rutas efectivas de las cuatro aplicaciones reales."""
+        from common.route_authorization import validate_route_authorization
+        for key, module in (("ms1", "ms1_retrieval"), ("ms2", "ms2_classification"),
+                            ("ms3", "ms3_auth"), ("ms4", "ms4_orchestrator")):
+            with self.subTest(service=key):
+                main = import_service_module(module, "main")
+                validate_route_authorization(main.app, key)
+
+    def test_seg04_all_protected_routes_reject_unauthorized_requests(self):
+        """Las rutas reales deben rechazar antes de ejecutar lógica de negocio."""
+        import re
+        from common.route_authorization import ROUTE_POLICIES, validate_route_authorization
+
+        def check(client, key):
+            for (method, path), roles in ROUTE_POLICIES[key].items():
+                if not isinstance(roles, frozenset):
+                    continue
+                url = re.sub(r"\{[^}]+\}", str(uuid.uuid4()), path)
+                request_args = {"json": {}} if method in ("POST", "PATCH", "PUT") else {}
+                with self.subTest(service=key, method=method, path=path, role="anonymous"):
+                    self.assertEqual(client.request(method, url, **request_args).status_code, 401)
+                for role, headers in (
+                    ("Curador_VRIIC", self.h_curator), ("Academico", self.h_acad_a),
+                ):
+                    if role not in roles:
+                        with self.subTest(service=key, method=method, path=path, role=role):
+                            self.assertEqual(client.request(
+                                method, url, headers=headers, **request_args
+                            ).status_code, 403)
+
+        validate_route_authorization(self.ms4_main.app, "ms4")
+        check(self.client_ms4, "ms4")
+        ms1_main = import_service_module("ms1_retrieval", "main")
+        validate_route_authorization(ms1_main.app, "ms1")
+        get_db = import_service_module("ms1_retrieval", "common.database").get_db
+        # Las solicitudes denegadas no deben consultar la base de datos.
+        ms1_main.app.dependency_overrides[get_db] = lambda: self.db
+        try:
+            check(TestClient(ms1_main.app), "ms1")
+        finally:
+            ms1_main.app.dependency_overrides.pop(get_db, None)
+        with self.ms3_client() as client:
+            check(client, "ms3")
+
     def test_ms4_rbac_matrix_permissions(self):
         # 1. Sin token -> 401 Unauthorized
         self.assertEqual(self.client_ms4.get("/dspace/dashboard-stats").status_code, 401)
@@ -116,12 +197,11 @@ class TestRBACMatrix(unittest.TestCase):
         self.assertEqual(self.client_ms4.post(f"/dspace/enrichment-queue/{self.prop_b.id}/reject", json={"reason": "test"}, headers=self.h_curator).status_code, 200)
 
     def test_ms3_and_ms1_admin_only_endpoints(self):
-        ms3_main = import_service_module("ms3_auth", "main")
-        client_ms3 = TestClient(ms3_main.app)
-        self.assertEqual(client_ms3.get("/auth/users", headers=self.h_curator).status_code, 403)
-        self.assertEqual(client_ms3.get("/auth/users", headers=self.h_acad_a).status_code, 403)
-        self.assertEqual(client_ms3.get("/audit/", headers=self.h_curator).status_code, 403)
-        self.assertEqual(client_ms3.get("/audit/", headers=self.h_acad_a).status_code, 403)
+        with self.ms3_client() as client_ms3:
+            self.assertEqual(client_ms3.get("/auth/users", headers=self.h_curator).status_code, 403)
+            self.assertEqual(client_ms3.get("/auth/users", headers=self.h_acad_a).status_code, 403)
+            self.assertEqual(client_ms3.get("/audit/", headers=self.h_curator).status_code, 403)
+            self.assertEqual(client_ms3.get("/audit/", headers=self.h_acad_a).status_code, 403)
 
         ms1_main = import_service_module("ms1_retrieval", "main")
         client_ms1 = TestClient(ms1_main.app)
@@ -187,10 +267,9 @@ class TestRBACMatrix(unittest.TestCase):
         self.assertEqual(r_cur_precheck.status_code, 403)
 
         # 5 y 6. Curador y Académico consultan auditoría de una publicación -> 403
-        ms3_main = import_service_module("ms3_auth", "main")
-        client_ms3 = TestClient(ms3_main.app)
-        self.assertEqual(client_ms3.get(f"/audit/{self.prop_a.id}", headers=self.h_curator).status_code, 403)
-        self.assertEqual(client_ms3.get(f"/audit/{self.prop_a.id}", headers=self.h_acad_a).status_code, 403)
+        with self.ms3_client() as client_ms3:
+            self.assertEqual(client_ms3.get(f"/audit/{self.prop_a.id}", headers=self.h_curator).status_code, 403)
+            self.assertEqual(client_ms3.get(f"/audit/{self.prop_a.id}", headers=self.h_acad_a).status_code, 403)
 
         # 7 y 8. Usuario sin token ejecuta /pipeline/{id} y /curate/{id} -> 401
         self.assertEqual(self.client_ms4.post(f"/pipeline/{self.prop_a.id}").status_code, 401)
@@ -218,24 +297,9 @@ class TestRBACMatrix(unittest.TestCase):
         self.assertEqual(r_curate.status_code, 200)
 
         # 10. Administrador consulta auditoría (/audit/ y /audit/{id}) -> 200
-        ms3_base = import_service_module("ms3_auth", "common.database").Base
-        import_service_module("ms3_auth", "models")
-        ms3_engine = create_sqlite_test_engine(
-            "sqlite:///:memory:",
-            connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
-        )
-        MS3SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=ms3_engine)
-        ms3_base.metadata.create_all(bind=ms3_engine)
-        ms3_db = MS3SessionLocal()
-        ms3_get_db = import_service_module("ms3_auth", "common.database").get_db
-        ms3_main.app.dependency_overrides[ms3_get_db] = lambda: ms3_db
-        try:
+        with self.ms3_client() as client_ms3:
             self.assertEqual(client_ms3.get("/audit/", headers=self.h_admin).status_code, 200)
             self.assertEqual(client_ms3.get(f"/audit/{self.prop_a.id}", headers=self.h_admin).status_code, 200)
-        finally:
-            ms3_main.app.dependency_overrides.pop(ms3_get_db, None)
-            ms3_db.close()
 
 
 if __name__ == "__main__":

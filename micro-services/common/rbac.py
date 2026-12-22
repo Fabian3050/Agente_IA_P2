@@ -7,6 +7,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from common.session_jwt import (
     JWTConfigurationError, JWTValidationError, issue_session_token, verify_session_token,
 )
+from common.route_authorization import mark_role_dependency
+
 http_bearer_scheme = HTTPBearer(auto_error=False)
 
 ROLE_ALIASES = {
@@ -20,7 +22,7 @@ ROLE_ALIASES = {
 
 
 def normalize_role(role_name: Optional[str]) -> Optional[str]:
-    if not role_name:
+    if not isinstance(role_name, str) or not role_name.strip():
         return None
     return ROLE_ALIASES.get(str(role_name).strip().lower())
 
@@ -74,21 +76,31 @@ def get_current_claims(
     return claims
 
 
-def require_roles(*allowed_roles: str) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
-    normalized_allowed = {nr for r in allowed_roles if (nr := normalize_role(r)) is not None}
+def normalize_allowed_roles(*roles: str):
+    """Rechaza políticas mal configuradas en lugar de omitir roles."""
+    normalized = frozenset(normalize_role(role) for role in roles)
+    if not normalized or None in normalized:
+        raise ValueError("La política RBAC debe especificar roles válidos.")
+    return normalized
 
-    def _checker(claims: Dict[str, Any] = Security(get_current_claims)) -> Dict[str, Any]:
-        user_role = claims.get("normalized_role")
-        if user_role is None:
-            user_role = normalize_role(claims.get("role"))
-        if user_role and user_role in normalized_allowed:
-            return claims
+
+def ensure_role_allowed(role: Optional[str], allowed_roles) -> None:
+    if normalize_role(role) not in allowed_roles:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Acceso denegado para el rol '{claims.get('role')}'. Se requiere: {sorted(normalized_allowed)}",
+            detail="Acceso denegado: rol sin permisos para esta operación",
         )
 
-    return _checker
+
+def require_roles(*allowed_roles: str) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
+    normalized_allowed = normalize_allowed_roles(*allowed_roles)
+
+    def _checker(claims: Dict[str, Any] = Security(get_current_claims)) -> Dict[str, Any]:
+        # El rol procede exclusivamente del JWT verificado.
+        ensure_role_allowed(claims.get("role"), normalized_allowed)
+        return claims
+
+    return mark_role_dependency(_checker, normalized_allowed)
 
 
 require_admin = require_roles("Admin")

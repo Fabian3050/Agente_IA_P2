@@ -7,7 +7,6 @@ from fastapi.responses import JSONResponse, RedirectResponse, HTMLResponse
 from sqlalchemy.orm import Session
 
 from common.database import get_db
-from common.rbac import require_admin
 from config import auth_config
 from models import (
     User, Role, UserDTO, TokenResponseDTO,
@@ -17,7 +16,7 @@ from models import (
 )
 from services.audit_service import MS3AuditWorker
 from services.oidc_service import oidc_service
-from security import get_current_user
+from security import require_admin, require_any_authenticated
 
 router = APIRouter(prefix="/auth", tags=["Authentication & RBAC"])
 audit_worker = MS3AuditWorker()
@@ -724,7 +723,7 @@ def mock_login(
 # -----------------------------------------------------------------------------
 
 @router.get("/me", response_model=UserDTO)
-def get_authenticated_profile(current_user: User = Depends(get_current_user)):
+def get_authenticated_profile(current_user: User = Depends(require_any_authenticated)):
     """
     Retorna el perfil del usuario autenticado a partir del Bearer JWT Token.
     """
