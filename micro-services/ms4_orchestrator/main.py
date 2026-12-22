@@ -23,7 +23,6 @@ from services.orchestrator_service import MS4Orchestrator
 from services.seed_service import run_full_seeding
 from api.proposals_v3_router import router as proposals_v3_router
 from api.dspace_router import router as dspace_router
-from api.item_router import router as item_router
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +45,6 @@ orchestrator = MS4Orchestrator()
 # Registrar routers trasladados desde app/
 app.include_router(proposals_v3_router)
 app.include_router(dspace_router)
-app.include_router(item_router)
 
 
 def process_rabbitmq_response(payload: dict):
@@ -98,7 +96,7 @@ def health():
     return {"service": "ms4_orchestrator", "status": "healthy", "port": 8000}
 
 
-@app.post("/detect")
+@app.post("/detect", dependencies=[Depends(require_curator_or_admin)])
 def detect_publication(payload: DetectItemRequest, db: Session = Depends(get_db)):
     """
     Bloque 1: Monitoreo e Idempotencia temprana.
@@ -120,7 +118,7 @@ def detect_publication(payload: DetectItemRequest, db: Session = Depends(get_db)
     }
 
 
-@app.post("/pipeline/{item_id}")
+@app.post("/pipeline/{item_id}", dependencies=[Depends(require_curator_or_admin)])
 async def execute_pipeline(item_id: uuid.UUID, db: Session = Depends(get_db)):
     """
     Orquesta las llamadas a MS1 (Recuperación) y MS2 (Clasificación).
@@ -133,7 +131,7 @@ async def execute_pipeline(item_id: uuid.UUID, db: Session = Depends(get_db)):
     return result
 
 
-@app.post("/curate/{item_id}")
+@app.post("/curate/{item_id}", dependencies=[Depends(require_curator_or_admin)])
 async def curate_publication(
     item_id: uuid.UUID,
     payload: CurateDecisionRequest,

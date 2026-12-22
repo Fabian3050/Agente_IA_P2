@@ -1623,7 +1623,7 @@ async def enrich_item_by_uuid(
         raise HTTPException(status_code=404, detail=f"No se encontró el registro con UUID {dspace_uuid} en la cola de enriquecimiento.")
     return resultado
 
-@router.post("/enrich-next", dependencies=[Depends(require_curator_or_admin)])
+@router.post("/enrich-next", dependencies=[Depends(require_admin)])
 async def enrich_next_batch(
     limit: int = Query(1, ge=1, le=50, description="Cantidad de registros pendientes a enriquecer en este lote"),
     classify_with_ai: bool = Query(True, description="Ejecutar clasificación temática OCDE y ODS con IA (Ollama)"),

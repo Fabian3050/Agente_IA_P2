@@ -127,6 +127,38 @@ class TestRBACMatrix(unittest.TestCase):
         self.assertEqual(client_ms1.patch("/sources/Crossref/status", json={"is_active": False}, headers=self.h_curator).status_code, 403)
         self.assertEqual(client_ms1.patch("/sources/Crossref/status", json={"is_active": False}, headers=self.h_acad_a).status_code, 403)
 
+    def test_seg01_alternative_routes_bulk_admin_default_deny_and_legacy_removed(self):
+        # 1. Endpoints heredados /items/ eliminados (404)
+        self.assertEqual(self.client_ms4.get("/items/", headers=self.h_admin).status_code, 404)
+        self.assertEqual(self.client_ms4.post("/items/", json={}, headers=self.h_admin).status_code, 404)
+
+        # 2. Denegación por defecto: token sin rol o con rol desconocido -> 403
+        h_no_role = {"Authorization": f"Bearer {create_signed_jwt(role=None)}"}
+        h_unknown_role = {"Authorization": f"Bearer {create_signed_jwt(role='Invitado')}"}
+        for hdrs in (h_no_role, h_unknown_role):
+            self.assertEqual(self.client_ms4.get("/dspace/dashboard-stats", headers=hdrs).status_code, 403)
+            self.assertEqual(self.client_ms4.get("/dspace/validation-records", headers=hdrs).status_code, 403)
+            self.assertEqual(self.client_ms4.post("/detect", json={"uuid_dspace": "u-x"}, headers=hdrs).status_code, 403)
+
+        # 3. Rutas alternativas de MS4 (/detect, /pipeline/{id}, /curate/{id}) bloqueadas para sin auth (401) y Académico (403)
+        self.assertEqual(self.client_ms4.post("/detect", json={"uuid_dspace": "u-x"}).status_code, 401)
+        self.assertEqual(self.client_ms4.post("/detect", json={"uuid_dspace": "u-x"}, headers=self.h_acad_a).status_code, 403)
+        self.assertEqual(self.client_ms4.post(f"/pipeline/{self.prop_a.id}", headers=self.h_acad_a).status_code, 403)
+        self.assertEqual(self.client_ms4.post(f"/curate/{self.prop_a.id}", json={"user_id": str(uuid.uuid4()), "decision": "Aprobar"}, headers=self.h_acad_a).status_code, 403)
+
+        # Curador SÍ puede ejecutar /detect y /curate/{id}
+        r_det = self.client_ms4.post("/detect", json={"uuid_dspace": "uuid-cur-det", "title": "Det Cur"}, headers=self.h_curator)
+        self.assertEqual(r_det.status_code, 200)
+
+        # 4. Operaciones masivas y confirmación de carga restringidas a Admin (Curador -> 403)
+        self.assertEqual(self.client_ms4.post("/v3/proposals/detect-missing", json={"items": []}, headers=self.h_curator).status_code, 403)
+        self.assertEqual(self.client_ms4.post("/dspace/enrich-next", headers=self.h_curator).status_code, 403)
+        self.assertEqual(self.client_ms4.post(f"/v3/proposals/{self.prop_a.id}/mark-loaded", headers=self.h_curator).status_code, 403)
+        self.assertEqual(self.client_ms4.post(f"/v3/proposals/{self.prop_a.id}/mark-closed", headers=self.h_curator).status_code, 403)
+
+        # Admin SÍ puede ejecutar /v3/proposals/detect-missing
+        self.assertEqual(self.client_ms4.post("/v3/proposals/detect-missing", json={"items": []}, headers=self.h_admin).status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

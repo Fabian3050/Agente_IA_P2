@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from common.database import get_db
-from common.rbac import require_curator_or_admin
+from common.rbac import require_admin, require_curator_or_admin
 from models import (
     DSpaceItem, EnrichmentProposal, Status, ProposalStatus, FieldProposal, ItemCategory,
     Job, DSpaceSyncLog
@@ -80,7 +80,7 @@ def detect_item(payload: DetectItemRequest, db: Session = Depends(get_db)):
     }
 
 
-@router.post("/detect-missing")
+@router.post("/detect-missing", dependencies=[Depends(require_admin)])
 async def detect_missing_batch(payload: DetectMissingBatchRequest, db: Session = Depends(get_db)):
     """
     Recibe un lote de registros con metadatos faltantes detectados y ejecuta
@@ -284,7 +284,7 @@ def export_approved_proposals(db: Session = Depends(get_db)):
     }
 
 
-@router.post("/{item_id}/mark-loaded")
+@router.post("/{item_id}/mark-loaded", dependencies=[Depends(require_admin)])
 def mark_as_loaded(item_id: uuid.UUID, http_status_code: int = 200, db: Session = Depends(get_db)):
     """Transita una propuesta desde 'Exportada' a 'Cargada' tras importación en DSpace-CRIS."""
     res = orchestrator.mark_as_loaded(db, item_id, http_status_code=http_status_code)
@@ -293,7 +293,7 @@ def mark_as_loaded(item_id: uuid.UUID, http_status_code: int = 200, db: Session 
     return res
 
 
-@router.post("/{item_id}/mark-closed")
+@router.post("/{item_id}/mark-closed", dependencies=[Depends(require_admin)])
 def mark_as_closed(item_id: uuid.UUID, db: Session = Depends(get_db)):
     """Transita una propuesta desde 'Cargada' a 'Cerrada' completando el ciclo formal."""
     res = orchestrator.mark_as_closed(db, item_id)

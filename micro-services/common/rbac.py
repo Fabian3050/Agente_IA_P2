@@ -23,10 +23,10 @@ ROLE_ALIASES = {
 }
 
 
-def normalize_role(role_name: Optional[str]) -> str:
+def normalize_role(role_name: Optional[str]) -> Optional[str]:
     if not role_name:
-        return "Academico"
-    return ROLE_ALIASES.get(str(role_name).strip().lower(), str(role_name).strip())
+        return None
+    return ROLE_ALIASES.get(str(role_name).strip().lower())
 
 
 def _b64url_decode(data: str) -> bytes:
@@ -56,7 +56,7 @@ def verify_jwt_token(token: str) -> Dict[str, Any]:
 
 
 def create_signed_jwt(
-    role: str = "Admin",
+    role: Optional[str] = "Admin",
     user_id: Optional[str] = None,
     orcid: Optional[str] = None,
     email: str = "test@usach.cl",
@@ -65,11 +65,12 @@ def create_signed_jwt(
 ) -> str:
     now = int(time.time())
     header = {"alg": "HS256", "typ": "JWT"}
+    resolved_role = normalize_role(role) or role
     payload = {
         "sub": user_id or str(uuid.uuid4()),
         "email": email,
         "name": name,
-        "role": normalize_role(role),
+        "role": resolved_role,
         "orcid": orcid,
         "iss": "agente-ia-ms3-auth",
         "iat": now,
@@ -104,15 +105,17 @@ def get_current_claims(
 
 
 def require_roles(*allowed_roles: str) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
-    normalized_allowed = {normalize_role(r) for r in allowed_roles}
+    normalized_allowed = {nr for r in allowed_roles if (nr := normalize_role(r)) is not None}
 
     def _checker(claims: Dict[str, Any] = Security(get_current_claims)) -> Dict[str, Any]:
-        user_role = claims.get("normalized_role") or normalize_role(claims.get("role"))
-        if user_role == "Admin" or user_role in normalized_allowed:
+        user_role = claims.get("normalized_role")
+        if user_role is None:
+            user_role = normalize_role(claims.get("role"))
+        if user_role and user_role in normalized_allowed:
             return claims
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Acceso denegado para el rol '{user_role}'. Se requiere: {sorted(normalized_allowed)}",
+            detail=f"Acceso denegado para el rol '{claims.get('role')}'. Se requiere: {sorted(normalized_allowed)}",
         )
 
     return _checker
