@@ -18,6 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
 from sqlalchemy import func, case
+from common.session_jwt import validate_jwt_configuration
 from common.database import get_db, Base, engine, SessionLocal, init_schemas
 from common.messaging import publish_event, start_background_consumer
 from common.rbac import require_admin, require_curator_or_admin
@@ -134,6 +135,7 @@ def process_rabbitmq_request(payload: dict):
 
 @app.on_event("startup")
 def startup():
+    validate_jwt_configuration()
     init_schemas(engine)
     Base.metadata.create_all(bind=engine)
     try:

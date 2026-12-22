@@ -12,6 +12,7 @@ if os.path.exists(COMMON_DIR) and COMMON_DIR not in sys.path:
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
+from common.session_jwt import validate_jwt_configuration
 from common.database import Base, engine, SessionLocal, init_schemas
 from config import auth_config
 from api.audit_router import router as audit_router
@@ -39,6 +40,7 @@ app.include_router(auth_router)
 
 @app.on_event("startup")
 def startup():
+    validate_jwt_configuration()
     auth_config.validate_startup_security()
     init_schemas(engine)
     Base.metadata.create_all(bind=engine)

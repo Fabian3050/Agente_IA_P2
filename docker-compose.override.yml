@@ -3,6 +3,9 @@
 services:
   ms3-auth:
     environment:
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Define JWT_SECRET_KEY con una clave aleatoria}
+      JWT_ALGORITHM: HS256
+      JWT_EXPIRATION_MINUTES: ${JWT_EXPIRATION_MINUTES:-60}
       OIDC_ALLOWED_REDIRECT_URIS: ${OIDC_ALLOWED_REDIRECT_URIS:-}
       INITIAL_ADMIN_EMAIL: ${INITIAL_ADMIN_EMAIL:-}
       INITIAL_ADMIN_NAME: ${INITIAL_ADMIN_NAME:-Administrador}
@@ -10,3 +13,13 @@ services:
       INITIAL_ADMIN_ORCID: ${INITIAL_ADMIN_ORCID:-}
       INITIAL_ADMIN_DSPACE_ID: ${INITIAL_ADMIN_DSPACE_ID:-}
       INITIAL_USERS_JSON: ${INITIAL_USERS_JSON:-}
+  ms1-retrieval:
+    environment:
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Define JWT_SECRET_KEY con una clave aleatoria}
+      JWT_ALGORITHM: HS256
+      JWT_EXPIRATION_MINUTES: ${JWT_EXPIRATION_MINUTES:-60}
+  ms4-orchestrator:
+    environment:
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Define JWT_SECRET_KEY con una clave aleatoria}
+      JWT_ALGORITHM: HS256
+      JWT_EXPIRATION_MINUTES: ${JWT_EXPIRATION_MINUTES:-60}

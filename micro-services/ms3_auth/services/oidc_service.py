@@ -1,7 +1,6 @@
 import hmac
 import hashlib
 import base64
-import json
 import secrets
 import time
 import uuid
@@ -16,6 +15,9 @@ from jwt import PyJWKClient
 from cryptography.hazmat.primitives.asymmetric import rsa
 from sqlalchemy.orm import Session
 
+from common.rbac import normalize_role
+from common.session_jwt import issue_session_token, verify_session_token
+
 from config import auth_config
 from models import User, Role
 
@@ -29,14 +31,6 @@ MOCK_RSA_KID = "ms3-mock-rsa-key"
 def _b64url_encode(data: bytes) -> str:
     """Codifica bytes a Base64 URL-safe sin relleno '=' (RFC 7515)."""
     return base64.urlsafe_b64encode(data).decode("utf-8").rstrip("=")
-
-
-def _b64url_decode(s: str) -> bytes:
-    """Decodifica cadena Base64 URL-safe agregando el relleno necesario."""
-    pad = 4 - (len(s) % 4)
-    if pad != 4:
-        s += "=" * pad
-    return base64.urlsafe_b64decode(s)
 
 
 class OIDCService:
@@ -56,8 +50,6 @@ class OIDCService:
         self.client_secret = auth_config.OIDC_CLIENT_SECRET
         self.redirect_uri = auth_config.OIDC_REDIRECT_URI.strip()
         self.scopes = auth_config.OIDC_SCOPES
-        self.jwt_secret = auth_config.JWT_SECRET_KEY.encode("utf-8")
-        self.jwt_expiry_seconds = auth_config.JWT_EXPIRATION_MINUTES * 60
 
         # Almacén temporal en memoria (TTL 5 min) para transacciones OIDC y códigos simulados
         self._auth_transactions: Dict[str, Dict[str, Any]] = {}
@@ -237,55 +229,22 @@ class OIDCService:
     # 1. GENERACIÓN Y VALIDACIÓN DE JWT DE SESIÓN INTERNA (RFC 7519 / HS256)
     # -------------------------------------------------------------------------
     def create_session_jwt(self, user: User) -> Tuple[str, int]:
-        """
-        Genera un token JWT firmado para la sesión de usuario autenticado.
-        El rol proviene exclusivamente de la base de datos institucional.
-        """
-        now = int(time.time())
-        exp = now + self.jwt_expiry_seconds
-
-        header = {"alg": auth_config.JWT_ALGORITHM, "typ": "JWT"}
-        role_name = user.role.name if user.role else "Academico"
-
-        payload = {
+        """Emite un JWT interno con el rol obtenido de la base de datos."""
+        role_name = normalize_role(user.role.name if user.role else None)
+        if role_name is None:
+            raise ValueError("El usuario no posee un rol válido.")
+        return issue_session_token({
             "sub": str(user.id),
             "email": user.email,
             "name": f"{user.name} {user.last_name}".strip(),
             "role": role_name,
             "orcid": user.orcid,
             "dspace_person_id": user.dspace_person_id,
-            "iss": "agente-ia-ms3-auth",
-            "iat": now,
-            "exp": exp,
-        }
-
-        h_b64 = _b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
-        p_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
-        signing_input = f"{h_b64}.{p_b64}".encode("utf-8")
-
-        signature = hmac.new(self.jwt_secret, signing_input, hashlib.sha256).digest()
-        sig_b64 = _b64url_encode(signature)
-        return f"{h_b64}.{p_b64}.{sig_b64}", self.jwt_expiry_seconds
+        })
 
     def verify_session_jwt(self, token: str) -> Dict[str, Any]:
-        """Valida la firma criptográfica y expiración de un token JWT Bearer interno."""
-        parts = token.strip().split(".")
-        if len(parts) != 3:
-            raise ValueError("Token JWT malformado: debe tener 3 segmentos")
-
-        h_b64, p_b64, sig_b64 = parts
-        signing_input = f"{h_b64}.{p_b64}".encode("utf-8")
-        expected_sig = hmac.new(self.jwt_secret, signing_input, hashlib.sha256).digest()
-        provided_sig = _b64url_decode(sig_b64)
-
-        if not hmac.compare_digest(expected_sig, provided_sig):
-            raise ValueError("Firma del token JWT inválida")
-
-        claims = json.loads(_b64url_decode(p_b64).decode("utf-8"))
-        exp = claims.get("exp")
-        if exp and int(time.time()) > int(exp):
-            raise ValueError("Token JWT expirado")
-        return claims
+        """Aplica el mismo perfil de validación que MS1 y MS4."""
+        return verify_session_token(token)
 
     # -------------------------------------------------------------------------
     # 2. OIDC DISCOVERY, URL DE AUTORIZACIÓN, INTERCAMBIO Y VALIDACIÓN ID TOKEN

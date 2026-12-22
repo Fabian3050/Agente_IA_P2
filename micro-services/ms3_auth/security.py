@@ -5,6 +5,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 
 from common.database import get_db
+from common.session_jwt import JWTConfigurationError, JWTValidationError
 from models import User, Role
 from services.oidc_service import oidc_service
 
@@ -29,10 +30,15 @@ def get_current_user(
     token = credentials.credentials
     try:
         claims = oidc_service.verify_session_jwt(token)
-    except ValueError as e:
+    except JWTConfigurationError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Autenticación no disponible",
+        )
+    except JWTValidationError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Token inválido o expirado: {str(e)}",
+            detail="Token inválido o expirado",
             headers={"WWW-Authenticate": "Bearer"},
         )
 

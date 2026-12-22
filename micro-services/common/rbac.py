@@ -1,16 +1,12 @@
-import base64
-import hashlib
-import hmac
-import json
-import os
-import time
 import uuid
 from typing import Any, Callable, Dict, Optional
 
 from fastapi import HTTPException, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "agente-ia-vriic-usach-jwt-secret-key-2026-v3")
+from common.session_jwt import (
+    JWTConfigurationError, JWTValidationError, issue_session_token, verify_session_token,
+)
 http_bearer_scheme = HTTPBearer(auto_error=False)
 
 ROLE_ALIASES = {
@@ -29,30 +25,8 @@ def normalize_role(role_name: Optional[str]) -> Optional[str]:
     return ROLE_ALIASES.get(str(role_name).strip().lower())
 
 
-def _b64url_decode(data: str) -> bytes:
-    padding = "=" * (-len(data) % 4)
-    return base64.urlsafe_b64decode(data + padding)
-
-
-def _b64url_encode(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
-
-
 def verify_jwt_token(token: str) -> Dict[str, Any]:
-    parts = token.strip().split(".")
-    if len(parts) != 3:
-        raise ValueError("Token JWT malformado")
-    h_b64, p_b64, sig_b64 = parts
-    signing_input = f"{h_b64}.{p_b64}".encode("utf-8")
-    expected_sig = hmac.new(JWT_SECRET_KEY.encode("utf-8"), signing_input, hashlib.sha256).digest()
-    provided_sig = _b64url_decode(sig_b64)
-    if not hmac.compare_digest(expected_sig, provided_sig):
-        raise ValueError("Firma del token JWT inválida")
-    claims = json.loads(_b64url_decode(p_b64).decode("utf-8"))
-    exp = claims.get("exp")
-    if exp and int(time.time()) > int(exp):
-        raise ValueError("Token JWT expirado")
-    return claims
+    return verify_session_token(token)
 
 
 def create_signed_jwt(
@@ -63,24 +37,15 @@ def create_signed_jwt(
     name: str = "Usuario Test",
     expires_in: int = 3600,
 ) -> str:
-    now = int(time.time())
-    header = {"alg": "HS256", "typ": "JWT"}
-    resolved_role = normalize_role(role) or role
-    payload = {
+    # Compatibilidad con los fixtures de las pruebas de autorización.
+    token, _ = issue_session_token({
         "sub": user_id or str(uuid.uuid4()),
         "email": email,
         "name": name,
-        "role": resolved_role,
+        "role": normalize_role(role) or role,
         "orcid": orcid,
-        "iss": "agente-ia-ms3-auth",
-        "iat": now,
-        "exp": now + expires_in,
-    }
-    h_b64 = _b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
-    p_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
-    signing_input = f"{h_b64}.{p_b64}".encode("utf-8")
-    sig_b64 = _b64url_encode(hmac.new(JWT_SECRET_KEY.encode("utf-8"), signing_input, hashlib.sha256).digest())
-    return f"{h_b64}.{p_b64}.{sig_b64}"
+    }, expires_in=expires_in)
+    return token
 
 
 def get_current_claims(
@@ -94,10 +59,15 @@ def get_current_claims(
         )
     try:
         claims = verify_jwt_token(credentials.credentials)
-    except Exception as exc:
+    except JWTConfigurationError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Autenticación no disponible",
+        )
+    except JWTValidationError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Token inválido o expirado: {exc}",
+            detail="Token inválido o expirado",
             headers={"WWW-Authenticate": "Bearer"},
         )
     claims["normalized_role"] = normalize_role(claims.get("role"))

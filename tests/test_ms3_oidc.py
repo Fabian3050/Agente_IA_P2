@@ -205,6 +205,11 @@ class TestMS3OIDC(unittest.TestCase):
         self.assertEqual(claims["email"], "curador@usach.cl")
         self.assertEqual(claims["role"], "Curador_VRIIC")
         self.assertEqual(claims["iss"], "agente-ia-ms3-auth")
+        from common.rbac import verify_jwt_token
+        self.assertEqual(verify_jwt_token(token), claims)
+        self.assertEqual(claims["aud"], "agente-ia-api")
+        self.assertEqual(claims["token_use"], "session")
+        self.assertEqual(claims["exp"] - claims["iat"], expires_in)
 
     def test_jwt_invalid_signature_and_expired_rejection(self):
         role_curador = self.db.query(Role).filter(Role.name == "Curador_VRIIC").first()
@@ -217,8 +222,14 @@ class TestMS3OIDC(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.oidc.verify_session_jwt(f"{parts[0]}.{parts[1]}.tamperedSignature")
 
-        self.oidc.jwt_expiry_seconds = -10
-        expired_token, _ = self.oidc.create_session_jwt(user)
+        from common.session_jwt import ALGORITHM, TOKEN_TYPE, get_jwt_settings
+        claims = self.oidc.verify_session_jwt(token)
+        now = int(time.time())
+        claims.update(iat=now - 20, nbf=now - 20, exp=now - 10)
+        expired_token = jwt.encode(
+            claims, get_jwt_settings()[0], algorithm=ALGORITHM,
+            headers={"typ": TOKEN_TYPE},
+        )
         with self.assertRaises(ValueError):
             self.oidc.verify_session_jwt(expired_token)
 
