@@ -31,7 +31,7 @@ def seed_initial_users(db: Session) -> int:
     Inicializa usuarios de forma idempotente sin sobrescribir roles existentes:
     - En producción: solo crea usuarios configurados explícitamente (INITIAL_ADMIN_EMAIL,
       INITIAL_USERS_FILE, INITIAL_USERS_JSON). Nunca crea cuentas predeterminadas.
-    - En desarrollo/testing: si no hay configuración explícita, crea usuarios representativos de prueba.
+    - En desarrollo/testing: solo con mock habilitado crea usuarios representativos de prueba.
     - Nunca modifica el rol ni los permisos de un usuario ya existente al reiniciar MS3.
     """
     roles_map = {r.name: r for r in db.query(Role).all()}
@@ -70,8 +70,8 @@ def seed_initial_users(db: Session) -> int:
             "name": os.getenv("INITIAL_ADMIN_NAME", "Administrador"),
             "last_name": os.getenv("INITIAL_ADMIN_LAST_NAME", "VRIIC"),
             "role": "Admin",
-            "orcid": os.getenv("INITIAL_ADMIN_ORCID", None),
-            "dspace_person_id": os.getenv("INITIAL_ADMIN_DSPACE_ID", None),
+            "orcid": os.getenv("INITIAL_ADMIN_ORCID") or None,
+            "dspace_person_id": os.getenv("INITIAL_ADMIN_DSPACE_ID") or None,
         })
 
     curator_email = os.getenv("INITIAL_CURATOR_EMAIL")
@@ -86,7 +86,7 @@ def seed_initial_users(db: Session) -> int:
         })
 
     # Usuarios simulados predeterminados ÚNICAMENTE en desarrollo o pruebas
-    if not users_to_seed and auth_config.is_dev_or_test:
+    if not users_to_seed and auth_config.is_mock_allowed:
         users_to_seed = [
             {
                 "email": "admin.vriic@usach.cl",
@@ -138,7 +138,7 @@ def seed_initial_users(db: Session) -> int:
             name=u_data.get("name", "Usuario"),
             last_name=u_data.get("last_name", "Institucional"),
             email=email,
-            sub=u_data.get("sub") or f"usach-seed-{email}",
+            sub=u_data.get("sub") or None,
             orcid=u_data.get("orcid"),
             dspace_person_id=u_data.get("dspace_person_id"),
             is_active=True,

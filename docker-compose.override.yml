@@ -1,0 +1,12 @@
+# Extiende MS3 con un bootstrap de administrador explícito.
+# No almacena credenciales; la configuración se obtiene del entorno.
+services:
+  ms3-auth:
+    environment:
+      OIDC_ALLOWED_REDIRECT_URIS: ${OIDC_ALLOWED_REDIRECT_URIS:-}
+      INITIAL_ADMIN_EMAIL: ${INITIAL_ADMIN_EMAIL:-}
+      INITIAL_ADMIN_NAME: ${INITIAL_ADMIN_NAME:-Administrador}
+      INITIAL_ADMIN_LAST_NAME: ${INITIAL_ADMIN_LAST_NAME:-VRIIC}
+      INITIAL_ADMIN_ORCID: ${INITIAL_ADMIN_ORCID:-}
+      INITIAL_ADMIN_DSPACE_ID: ${INITIAL_ADMIN_DSPACE_ID:-}
+      INITIAL_USERS_JSON: ${INITIAL_USERS_JSON:-}

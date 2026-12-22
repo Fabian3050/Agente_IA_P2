@@ -11,7 +11,7 @@ WORKDIR /app
 ARG VITE_MS4_URL=http://localhost:8000
 ARG VITE_MS1_URL=http://localhost:8001
 ARG VITE_MS2_URL=http://localhost:8002
-ARG VITE_MS3_URL=http://localhost:8003
+ARG VITE_MS3_URL=/api/ms3
 
 ENV VITE_MS4_URL=$VITE_MS4_URL
 ENV VITE_MS1_URL=$VITE_MS1_URL

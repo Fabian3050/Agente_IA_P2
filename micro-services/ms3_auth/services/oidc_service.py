@@ -8,7 +8,7 @@ import uuid
 import logging
 from datetime import datetime
 from typing import Dict, Any, Optional, Tuple, List
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 import jwt
@@ -51,7 +51,7 @@ class OIDCService:
     """
 
     def __init__(self):
-        self.issuer_url = auth_config.OIDC_ISSUER_URL.rstrip("/")
+        self.issuer_url = auth_config.OIDC_ISSUER_URL.strip()
         self.client_id = auth_config.OIDC_CLIENT_ID
         self.client_secret = auth_config.OIDC_CLIENT_SECRET
         self.redirect_uri = auth_config.OIDC_REDIRECT_URI.strip()
@@ -88,6 +88,9 @@ class OIDCService:
         candidate = (redirect_uri or self.redirect_uri).strip()
         if candidate not in allowed:
             raise ValueError(f"URI de redirección no autorizada: '{candidate}'.")
+        parsed = urlsplit(candidate)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.fragment or parsed.username or parsed.password:
+            raise ValueError("La URI de redirección configurada no es una URL válida.")
         return candidate
 
     def create_auth_transaction(self, redirect_uri: Optional[str] = None) -> Dict[str, Any]:
@@ -96,6 +99,14 @@ class OIDCService:
         y token de correlación para cookie HttpOnly (TTL 5 minutos).
         """
         validated_redirect = self.validate_redirect_uri(redirect_uri)
+        # Evitar acumular transacciones abandonadas (el almacén es temporal).
+        now = time.time()
+        for key, tx in list(self._auth_transactions.items()):
+            if now - tx["created_at"] > OIDC_TX_TTL_SECONDS:
+                self._auth_transactions.pop(key, None)
+        for key, tx in list(self._pending_auth_codes.items()):
+            if now - tx["created_at"] > OIDC_TX_TTL_SECONDS:
+                self._pending_auth_codes.pop(key, None)
         state = secrets.token_urlsafe(32)
         nonce = secrets.token_urlsafe(32)
         code_verifier = secrets.token_urlsafe(64)
@@ -153,6 +164,26 @@ class OIDCService:
     # -------------------------------------------------------------------------
     # CÓDIGOS DE AUTORIZACIÓN SIMULADOS (SOLO ENTORNO DEV/TEST AUTORIZADO)
     # -------------------------------------------------------------------------
+    def validate_mock_authorization(
+        self, state: Optional[str], nonce: Optional[str], code_challenge: Optional[str],
+        redirect_uri: Optional[str], tx_binding_id: Optional[str],
+    ) -> Dict[str, Any]:
+        """Verifica una solicitud sandbox contra la transacción creada por MS3."""
+        if not auth_config.is_mock_allowed:
+            raise ValueError("La autenticación simulada está deshabilitada.")
+        tx = self._auth_transactions.get(state) if state else None
+        if not tx or time.time() - tx["created_at"] > OIDC_TX_TTL_SECONDS:
+            raise ValueError("Transacción OIDC simulada desconocida o expirada.")
+        expected_challenge = _b64url_encode(hashlib.sha256(tx["code_verifier"].encode("ascii")).digest())
+        if not (
+            tx_binding_id and hmac.compare_digest(tx_binding_id, tx["tx_binding_id"])
+            and nonce and hmac.compare_digest(nonce, tx["nonce"])
+            and code_challenge and hmac.compare_digest(code_challenge, expected_challenge)
+            and redirect_uri and self.validate_redirect_uri(redirect_uri) == tx["redirect_uri"]
+        ):
+            raise ValueError("La solicitud simulada no coincide con la transacción OIDC original.")
+        return tx
+
     def register_auth_code(
         self,
         code: str,
@@ -161,10 +192,12 @@ class OIDCService:
         nonce: Optional[str] = None,
         code_challenge: Optional[str] = None,
         redirect_uri: Optional[str] = None,
+        tx_binding_id: Optional[str] = None,
     ) -> None:
         """Registra un código de autorización temporal emitido por el portal SSO simulado."""
         if not auth_config.is_mock_allowed:
             raise PermissionError("Los códigos de autorización simulados están deshabilitados.")
+        self.validate_mock_authorization(state, nonce, code_challenge, redirect_uri, tx_binding_id)
         self._pending_auth_codes[code] = {
             **user_info,
             "state": state,
@@ -189,16 +222,15 @@ class OIDCService:
             return None
         if time.time() - data.get("created_at", 0) > OIDC_TX_TTL_SECONDS:
             return None
-        if data.get("state") and data.get("state") != expected_state:
+        if not expected_state or data.get("state") != expected_state:
             return None
-        if data.get("redirect_uri") and redirect_uri and data.get("redirect_uri") != redirect_uri:
+        if not redirect_uri or data.get("redirect_uri") != redirect_uri:
             return None
-        if data.get("code_challenge"):
-            if not code_verifier:
-                return None
-            computed = _b64url_encode(hashlib.sha256(code_verifier.encode("ascii")).digest())
-            if not hmac.compare_digest(computed, data["code_challenge"]):
-                return None
+        if not data.get("code_challenge") or not code_verifier or not data.get("nonce"):
+            return None
+        computed = _b64url_encode(hashlib.sha256(code_verifier.encode("ascii")).digest())
+        if not hmac.compare_digest(computed, data["code_challenge"]):
+            return None
         return data
 
     # -------------------------------------------------------------------------
@@ -258,22 +290,41 @@ class OIDCService:
     # -------------------------------------------------------------------------
     # 2. OIDC DISCOVERY, URL DE AUTORIZACIÓN, INTERCAMBIO Y VALIDACIÓN ID TOKEN
     # -------------------------------------------------------------------------
+    @staticmethod
+    def _require_https_url(url: Any, name: str) -> str:
+        if not isinstance(url, str):
+            raise ValueError(f"Configuración OIDC inválida: falta '{name}'.")
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.fragment:
+            raise ValueError(f"Configuración OIDC inválida: '{name}' debe ser una URL HTTPS confiable.")
+        return url
+
+    def _validate_discovery(self, doc: Dict[str, Any]) -> Dict[str, Any]:
+        """No confiar en un issuer distinto del configurado ni en endpoints sin HTTPS."""
+        self._require_https_url(self.issuer_url, "issuer")
+        if not isinstance(doc, dict) or urlsplit(self.issuer_url).query or doc.get("issuer") != self.issuer_url:
+            raise ValueError("El issuer del documento de descubrimiento no coincide con el proveedor configurado.")
+        for endpoint in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
+            self._require_https_url(doc.get(endpoint), endpoint)
+        return doc
+
     def get_oidc_discovery(self) -> Dict[str, Any]:
         """
         Obtiene y cachea el documento de descubrimiento OIDC del proveedor confiable configurado.
         """
         cached = self._discovery_cache.get(self.issuer_url)
         if cached and (time.time() - cached[0] < OIDC_DISCOVERY_TTL_SECONDS):
-            return cached[1]
+            return self._validate_discovery(cached[1])
 
-        discovery_url = f"{self.issuer_url}/.well-known/openid-configuration"
+        self._require_https_url(self.issuer_url, "issuer")
+        discovery_url = f"{self.issuer_url.rstrip('/')}/.well-known/openid-configuration"
         with httpx.Client(timeout=10.0) as client:
             resp = client.get(discovery_url)
             if resp.status_code != 200:
                 raise ValueError(
                     f"No se pudo obtener configuración OIDC de descubrimiento en {discovery_url} (HTTP {resp.status_code})."
                 )
-            doc = resp.json()
+            doc = self._validate_discovery(resp.json())
 
         self._discovery_cache[self.issuer_url] = (time.time(), doc)
         return doc
@@ -307,17 +358,17 @@ class OIDCService:
             params["code_challenge_method"] = code_challenge_method
 
         if auth_config.is_mock_allowed:
-            return f"http://localhost:8003/auth/sso/login?{urlencode(params)}"
+            # El portal sandbox y sus formularios utilizan el mismo origen del frontend.
+            origin = urlsplit(redir)
+            return f"{origin.scheme}://{origin.netloc}/api/ms3/auth/sso/login?{urlencode(params)}"
 
-        if "google.com" in self.issuer_url:
-            auth_endpoint = "https://accounts.google.com/o/oauth2/v2/auth"
+        auth_endpoint = self.get_oidc_discovery()["authorization_endpoint"]
+        if self.issuer_url == "https://accounts.google.com":
             params["access_type"] = "offline"
             params["prompt"] = "select_account"
             params["hd"] = auth_config.OIDC_ALLOWED_DOMAIN
-            return f"{auth_endpoint}?{urlencode(params)}"
-
-        auth_endpoint = f"{self.issuer_url}/protocol/openid-connect/auth"
-        return f"{auth_endpoint}?{urlencode(params)}"
+        separator = "&" if "?" in auth_endpoint else "?"
+        return f"{auth_endpoint}{separator}{urlencode(params)}"
 
     def _issue_mock_id_token(self, user_info: Dict[str, Any], nonce: Optional[str]) -> str:
         """Emite un ID Token firmado con la clave RSA efímera local (solo en dev/test con mock habilitado)."""
@@ -328,7 +379,7 @@ class OIDCService:
         last_name = user_info.get("last_name", "Institucional")
 
         payload: Dict[str, Any] = {
-            "sub": user_info.get("sub") or f"usach-sso-{uuid.uuid5(uuid.NAMESPACE_DNS, email)}",
+            "sub": self.mock_subject(email),
             "email": email,
             "email_verified": True,
             "hd": auth_config.OIDC_ALLOWED_DOMAIN,
@@ -370,7 +421,7 @@ class OIDCService:
         """
         redir = self.validate_redirect_uri(redirect_uri)
 
-        if auth_config.is_mock_allowed and code in self._pending_auth_codes:
+        if auth_config.is_mock_allowed:
             pending_user = self.consume_auth_code(
                 code,
                 expected_state=state,
@@ -387,16 +438,10 @@ class OIDCService:
                 "id_token": mock_id_token,
             }
 
-        if auth_config.is_mock_allowed and not code.startswith("real_"):
-            # Nunca generar identidades predeterminadas ante un código desconocido/expirado/reutilizado
-            if code in self._pending_auth_codes or not self._discovery_cache:
-                raise ValueError("Código de autorización inválido, expirado o ya utilizado.")
-
-        if "google.com" in self.issuer_url:
-            token_endpoint = "https://oauth2.googleapis.com/token"
-        else:
-            discovery = self.get_oidc_discovery()
-            token_endpoint = discovery.get("token_endpoint") or f"{self.issuer_url}/protocol/openid-connect/token"
+        # El sandbox nunca cae en la rama real, ni la rama real en el sandbox.
+        if not code_verifier:
+            raise ValueError("Falta el verificador PKCE de la transacción OIDC.")
+        token_endpoint = self.get_oidc_discovery()["token_endpoint"]
 
         data = {
             "grant_type": "authorization_code",
@@ -435,12 +480,15 @@ class OIDCService:
             raise ValueError(f"Cabecera del ID Token inválida: {exc}") from exc
 
         alg = unverified_header.get("alg")
-        if not alg or alg.lower() == "none" or alg.upper().startswith("HS"):
+        asymmetric_algs = {"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"}
+        if not isinstance(alg, str) or alg not in asymmetric_algs:
             raise ValueError(f"Algoritmo de firma de ID Token no autorizado: '{alg}'.")
 
         kid = unverified_header.get("kid")
 
-        if auth_config.is_mock_allowed and kid == MOCK_RSA_KID and self._mock_public_key is not None:
+        if auth_config.is_mock_allowed:
+            if kid != MOCK_RSA_KID or self._mock_public_key is None:
+                raise ValueError("El ID Token no pertenece al proveedor simulado de esta instancia.")
             signing_key = self._mock_public_key
             trusted_issuer = self.issuer_url
             allowed_algs = ["RS256"]
@@ -449,11 +497,11 @@ class OIDCService:
             jwks_uri = discovery.get("jwks_uri")
             if not jwks_uri:
                 raise ValueError("El documento de descubrimiento OIDC no expone 'jwks_uri'.")
-            trusted_issuer = (discovery.get("issuer") or self.issuer_url).rstrip("/")
+            trusted_issuer = self.issuer_url
             supported_algs = discovery.get("id_token_signing_alg_values_supported") or ["RS256"]
-            allowed_algs = [a for a in supported_algs if a.upper() != "NONE" and not a.upper().startswith("HS")]
-            if not allowed_algs:
-                allowed_algs = ["RS256"]
+            allowed_algs = [a for a in supported_algs if isinstance(a, str) and a in asymmetric_algs]
+            if not allowed_algs or alg not in allowed_algs:
+                raise ValueError("El algoritmo de firma no está autorizado por el proveedor OIDC.")
 
             jwk_client = self._jwk_clients.get(jwks_uri)
             if jwk_client is None:
@@ -487,7 +535,12 @@ class OIDCService:
         if not isinstance(iat, (int, float)) or int(iat) > int(time.time()) + 60:
             raise ValueError("Claim 'iat' del ID Token inválida o futura.")
 
-        if "azp" in claims and claims.get("azp") != self.client_id:
+        audience = claims.get("aud")
+        audiences = audience if isinstance(audience, list) else [audience]
+        # El sistema solo tiene un cliente registrado; no se confía en audiencias adicionales.
+        if not audiences or any(aud != self.client_id for aud in audiences):
+            raise ValueError("El ID Token contiene audiencias no autorizadas.")
+        if ("azp" in claims or len(audiences) > 1) and claims.get("azp") != self.client_id:
             raise ValueError("Claim 'azp' no corresponde al cliente OIDC registrado.")
 
         if expected_nonce is not None:
@@ -503,7 +556,7 @@ class OIDCService:
         if not email.endswith(f"@{allowed_domain}"):
             raise ValueError(f"Acceso denegado: El correo '{email}' no pertenece al dominio institucional (@{allowed_domain}).")
 
-        if "google.com" in self.issuer_url or "hd" in claims:
+        if self.issuer_url == "https://accounts.google.com" or "hd" in claims:
             if claims.get("hd") != allowed_domain:
                 raise ValueError(f"Acceso denegado: Dominio alojado 'hd' inválido (se requiere '{allowed_domain}').")
 
@@ -512,6 +565,21 @@ class OIDCService:
     # -------------------------------------------------------------------------
     # 3. PROVISIÓN DE USUARIOS JUST-IN-TIME (JIT) SIN ESCALACIÓN DE ROLES
     # -------------------------------------------------------------------------
+    @staticmethod
+    def mock_subject(email: str) -> str:
+        """Sujeto de prueba estable, separado de las identidades del proveedor."""
+        return f"usach-mock-{uuid.uuid5(uuid.NAMESPACE_DNS, email.strip().lower())}"
+
+    @classmethod
+    def _is_legacy_subject(cls, sub: str, email: str) -> bool:
+        """Solo los valores provisionales exactos emitidos por versiones anteriores son migrables."""
+        return sub in {
+            f"usach-seed-{email}",
+            f"usach-sso-{email}",
+            f"usach-sso-{uuid.uuid5(uuid.NAMESPACE_DNS, email)}",
+            cls.mock_subject(email),
+        }
+
     def provision_user_from_claims(
         self,
         db: Session,
@@ -582,7 +650,8 @@ class OIDCService:
         else:
             # Verificar que no se vincule una identidad externa distinta a una cuenta ya vinculada
             existing_sub = (user.sub or "").strip()
-            if existing_sub and not existing_sub.startswith("usach-seed-") and existing_sub != sub:
+            provisional = self._is_legacy_subject(existing_sub, email)
+            if existing_sub and not provisional and existing_sub != sub:
                 raise ValueError(
                     "Identidad externa inconsistente: la cuenta ya se encuentra vinculada a otro identificador 'sub'. Solicite revisión administrativa."
                 )
@@ -593,7 +662,7 @@ class OIDCService:
                 )
 
             # Vinculación inicial controlada para usuarios sembrados o sin sub previo
-            if not existing_sub or existing_sub.startswith("usach-seed-"):
+            if not existing_sub or provisional:
                 user.sub = sub
 
             if user.is_active and getattr(user, "approval_status", "APPROVED") == "APPROVED":

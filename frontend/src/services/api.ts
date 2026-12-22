@@ -12,7 +12,6 @@ export function createApiClient(baseURL: string, defaultTimeout: number = 180000
   const client = axios.create({
     baseURL,
     timeout: defaultTimeout, // 180 segundos (3 minutos) para permitir búsqueda en fuentes académicas e inferencia LLM
-    withCredentials: true,
     headers: {
       'Content-Type': 'application/json',
     },

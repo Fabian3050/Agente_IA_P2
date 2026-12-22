@@ -1,5 +1,7 @@
 import uuid
+from html import escape
 from typing import Optional, List, Dict, Any
+from urllib.parse import urlencode
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Query, Response, status
 from fastapi.responses import JSONResponse, RedirectResponse, HTMLResponse
 from sqlalchemy.orm import Session
@@ -46,13 +48,16 @@ def login(
     except ValueError as ex:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ex))
 
-    auth_url = oidc_service.get_authorization_url(
-        state=tx["state"],
-        redirect_uri=tx["redirect_uri"],
-        nonce=tx["nonce"],
-        code_challenge=tx["code_challenge"],
-        code_challenge_method=tx["code_challenge_method"],
-    )
+    try:
+        auth_url = oidc_service.get_authorization_url(
+            state=tx["state"],
+            redirect_uri=tx["redirect_uri"],
+            nonce=tx["nonce"],
+            code_challenge=tx["code_challenge"],
+            code_challenge_method=tx["code_challenge_method"],
+        )
+    except Exception:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="No se pudo iniciar la autenticación con el proveedor OIDC.")
 
     if auto_redirect:
         resp: Response = RedirectResponse(url=auth_url, status_code=status.HTTP_307_TEMPORARY_REDIRECT)
@@ -73,6 +78,7 @@ def login(
         secure=auth_config.is_production,
         path="/",
     )
+    resp.headers["Cache-Control"] = "no-store"
     return resp
 
 
@@ -87,14 +93,21 @@ def sso_login_page(
     nonce: Optional[str] = Query(None, description="Nonce OIDC"),
     code_challenge: Optional[str] = Query(None, description="PKCE code_challenge"),
     client_id: Optional[str] = Query("agente-ia-dspace-cris", description="ID de cliente OAuth"),
-    scope: Optional[str] = Query("openid profile email", description="Scopes solicitados")
+    scope: Optional[str] = Query("openid profile email", description="Scopes solicitados"),
+    ms3_oidc_tx: Optional[str] = Cookie(default=None),
 ):
     """
     Portal interactivo SSO institucional (exclusivo para desarrollo/testing con MOCK_OIDC_ENABLED=true).
     """
     _require_mock_enabled()
     try:
-        redirect_uri = oidc_service.validate_redirect_uri(redirect_uri)
+        tx = oidc_service.validate_mock_authorization(
+            state, nonce, code_challenge, redirect_uri, ms3_oidc_tx
+        )
+        redirect_uri = escape(tx["redirect_uri"], quote=True)
+        state = escape(state, quote=True)
+        nonce = escape(tx["nonce"], quote=True)
+        code_challenge = escape(code_challenge, quote=True)
     except ValueError as ex:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ex))
     html_content = f"""<!DOCTYPE html>
@@ -102,7 +115,7 @@ def sso_login_page(
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>USACH SSO · Servicio Central de Autenticación Unificada</title>
+  <title>USACH SSO · Sandbox de desarrollo</title>
   <style>
     :root {{
       --usach-navy: #1a2332;
@@ -350,14 +363,14 @@ def sso_login_page(
           <strong>Académico</strong>
           <span>Dr. Juan Pérez</span>
         </button>
-        <button type="button" class="profile-btn" onclick="selectUser('admin.dspace@usach.cl', 'María', 'González', 'Admin', '0000-0003-4567-8901')">
+        <button type="button" class="profile-btn" onclick="selectUser('admin.vriic@usach.cl', 'María', 'González', 'Admin', '')">
           ⚙️
           <strong>Administrador</strong>
           <span>Dra. María González</span>
         </button>
       </div>
 
-      <form method="GET" action="/auth/sso/authorize" id="ssoForm">
+      <form method="GET" action="/api/ms3/auth/sso/authorize" id="ssoForm">
         <input type="hidden" name="redirect_uri" value="{redirect_uri}">
         <input type="hidden" name="state" value="{state or ''}">
         <input type="hidden" name="nonce" value="{nonce or ''}">
@@ -394,8 +407,7 @@ def sso_login_page(
         </div>
 
         <div class="form-group">
-          <label class="form-label">Contraseña Institucional</label>
-          <input type="password" class="form-input" value="••••••••••••" placeholder="Contraseña institucional">
+          <p class="form-label">Simulación de desarrollo: no introduzca credenciales institucionales reales.</p>
         </div>
 
         <button type="submit" class="btn-submit">
@@ -439,7 +451,8 @@ def sso_authorize(
     name: str = Query("Fabián", description="Nombre"),
     last_name: str = Query("Escobedo", description="Apellido"),
     role: str = Query("Curador_VRIIC", description="Rol institucional"),
-    orcid: Optional[str] = Query(None, description="ORCID del investigador")
+    orcid: Optional[str] = Query(None, description="ORCID del investigador"),
+    ms3_oidc_tx: Optional[str] = Cookie(default=None),
 ):
     """
     Endpoint de autorización del portal interactivo SSO simulado (solo dev/test).
@@ -447,6 +460,9 @@ def sso_authorize(
     _require_mock_enabled()
     try:
         redirect_uri = oidc_service.validate_redirect_uri(redirect_uri)
+        oidc_service.validate_mock_authorization(
+            state, nonce, code_challenge, redirect_uri, ms3_oidc_tx
+        )
     except ValueError as ex:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ex))
 
@@ -470,12 +486,11 @@ def sso_authorize(
         nonce=nonce,
         code_challenge=code_challenge,
         redirect_uri=redirect_uri,
+        tx_binding_id=ms3_oidc_tx,
     )
 
     sep = "&" if "?" in redirect_uri else "?"
-    target_url = f"{redirect_uri}{sep}code={auth_code}"
-    if state:
-        target_url += f"&state={state}"
+    target_url = f"{redirect_uri}{sep}{urlencode({'code': auth_code, 'state': state})}"
 
     return RedirectResponse(url=target_url, status_code=status.HTTP_303_SEE_OTHER)
 
@@ -486,7 +501,7 @@ def _verify_user_access_allowed(db: Session, user: User) -> None:
     Si es una solicitud nueva (approval_status == 'PENDING'), registra la solicitud y bloquea con HTTP 403.
     Si la solicitud fue rechazada o su acceso revocado, bloquea con HTTP 403.
     """
-    app_status = getattr(user, "approval_status", "APPROVED") or "APPROVED"
+    app_status = getattr(user, "approval_status", None)
     if app_status == "PENDING":
         try:
             audit_worker.record_action(
@@ -516,6 +531,11 @@ def _verify_user_access_allowed(db: Session, user: User) -> None:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Su acceso al sistema ha sido revocado o desactivado por el Administrador."
         )
+    if app_status != "APPROVED":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="El usuario no tiene una aprobación válida para acceder al sistema."
+        )
 
 
 async def _process_oidc_callback(
@@ -535,6 +555,7 @@ async def _process_oidc_callback(
     5. Verifica approval_status == 'APPROVED' e is_active == True y emite JWT interno.
     """
     response.delete_cookie(key=OIDC_TX_COOKIE, path="/")
+    response.headers["Cache-Control"] = "no-store"
     try:
         tx = oidc_service.consume_auth_transaction(
             state=state,
@@ -645,7 +666,7 @@ def mock_login(
     """
     _require_mock_enabled()
     simulated_claims = {
-        "sub": f"usach-seed-{payload.email.strip().lower()}",
+        "sub": oidc_service.mock_subject(payload.email),
         "email": payload.email,
         "email_verified": True,
         "name": payload.name,
@@ -654,7 +675,10 @@ def mock_login(
         "dspace_person_id": payload.dspace_person_id
     }
 
-    user = oidc_service.provision_user_from_claims(db, simulated_claims, require_approval_for_new=True)
+    try:
+        user = oidc_service.provision_user_from_claims(db, simulated_claims, require_approval_for_new=True)
+    except ValueError as ex:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(ex))
     _verify_user_access_allowed(db, user)
     jwt_token, expires_in = oidc_service.create_session_jwt(user)
 
@@ -790,7 +814,7 @@ def create_user(
         name=payload.name.strip(),
         last_name=payload.last_name.strip(),
         email=clean_email,
-        sub=payload.sub or f"usach-sso-{clean_email}",
+        sub=payload.sub or None,
         orcid=payload.orcid,
         dspace_person_id=payload.dspace_person_id,
         is_active=payload.is_active

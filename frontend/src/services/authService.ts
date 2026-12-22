@@ -61,6 +61,7 @@ export const authService = {
    */
   async getOidcAuthorizeUrl(redirectUri: string = window.location.origin + window.location.pathname): Promise<string> {
     const res = await ms3Client.get<{ authorization_url: string }>('/auth/login', {
+      withCredentials: true,
       params: {
         redirect_uri: redirectUri,
         auto_redirect: false,
@@ -84,7 +85,7 @@ export const authService = {
       code,
       state: state || undefined,
       redirect_uri: redirectUri,
-    })
+    }, { withCredentials: true })
     this.storeSession(res.data)
     return normalizeUser(res.data.user)
   },

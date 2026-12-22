@@ -11,6 +11,7 @@ Valida:
 """
 
 import os
+import asyncio
 import sys
 import time
 import uuid
@@ -66,6 +67,7 @@ class TestMS3OIDC(unittest.TestCase):
         cls.other_private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
     def setUp(self):
+        self.orig_router_oidc = _ms3_auth_router.oidc_service
         self.orig_app_env = auth_config.APP_ENV
         self.orig_mock = auth_config.MOCK_OIDC_ENABLED
         self.orig_issuer = auth_config.OIDC_ISSUER_URL
@@ -109,6 +111,7 @@ class TestMS3OIDC(unittest.TestCase):
         auth_config.OIDC_REDIRECT_URI = self.orig_redirect
         auth_config.OIDC_ALLOWED_REDIRECT_URIS = self.orig_allowed_redirs
         auth_config.OIDC_ALLOWED_DOMAIN = self.orig_domain
+        _ms3_auth_router.oidc_service = self.orig_router_oidc
 
     def _sign_id_token(self, overrides=None, private_key=None, alg="RS256", kid="test-kid-1"):
         now = int(time.time())
@@ -147,10 +150,21 @@ class TestMS3OIDC(unittest.TestCase):
         mock_jwk_client.get_signing_key_from_jwt.return_value = SimpleNamespace(key=self.rsa_public_key)
         svc._jwk_clients["https://www.googleapis.com/oauth2/v3/certs"] = mock_jwk_client
 
+    def _register_mock_code(self, code):
+        tx = self.oidc.create_auth_transaction("http://localhost:5173/")
+        self.oidc.register_auth_code(
+            code, {"email": "aprobado@usach.cl"}, state=tx["state"], nonce=tx["nonce"],
+            code_challenge=tx["code_challenge"], redirect_uri=tx["redirect_uri"],
+            tx_binding_id=tx["tx_binding_id"],
+        )
+        verifier = self.oidc._auth_transactions[tx["state"]]["code_verifier"]
+        return dict(expected_state=tx["state"], code_verifier=verifier, redirect_uri=tx["redirect_uri"])
+
     # -------------------------------------------------------------------------
     # Pruebas base JWT / RBAC / Autorización
     # -------------------------------------------------------------------------
     def test_oidc_authorization_url_generation(self):
+        self._setup_discovery_and_jwks(self.oidc)
         tx = self.oidc.create_auth_transaction("http://localhost:5173/")
         auth_url = self.oidc.get_authorization_url(
             state=tx["state"],
@@ -332,36 +346,24 @@ class TestMS3OIDC(unittest.TestCase):
     def test_09_invalid_pkce_rejected(self):
         """9. PKCE inválido -> Acceso denegado."""
         auth_config.MOCK_OIDC_ENABLED = True
-        challenge = _pkce_challenge("verifier-correcto-123")
-        self.oidc.register_auth_code(
-            "code_pkce_1",
-            {"email": "aprobado@usach.cl"},
-            state="st1",
-            nonce="nc1",
-            code_challenge=challenge,
-            redirect_uri="http://localhost:5173/",
-        )
+        params = self._register_mock_code("code_pkce_1")
         # Intentar consumir con code_verifier incorrecto
-        res = self.oidc.consume_auth_code(
-            "code_pkce_1",
-            expected_state="st1",
-            code_verifier="verifier-incorrecto",
-            redirect_uri="http://localhost:5173/",
-        )
+        params["code_verifier"] = "verifier-incorrecto"
+        res = self.oidc.consume_auth_code("code_pkce_1", **params)
         self.assertIsNone(res)
 
     def test_10_expired_or_reused_code_rejected(self):
         """10. Código expirado o reutilizado -> Acceso denegado."""
         auth_config.MOCK_OIDC_ENABLED = True
-        self.oidc.register_auth_code("code_once", {"email": "aprobado@usach.cl"})
-        self.assertIsNotNone(self.oidc.consume_auth_code("code_once"))
+        params = self._register_mock_code("code_once")
+        self.assertIsNotNone(self.oidc.consume_auth_code("code_once", **params))
         # Reutilización
-        self.assertIsNone(self.oidc.consume_auth_code("code_once"))
+        self.assertIsNone(self.oidc.consume_auth_code("code_once", **params))
 
         # Expirado (> 5 min)
-        self.oidc.register_auth_code("code_old", {"email": "aprobado@usach.cl"})
+        params = self._register_mock_code("code_old")
         self.oidc._pending_auth_codes["code_old"]["created_at"] = time.time() - 400
-        self.assertIsNone(self.oidc.consume_auth_code("code_old"))
+        self.assertIsNone(self.oidc.consume_auth_code("code_old", **params))
 
     def test_11_unauthorized_redirect_uri_rejected(self):
         """11. URI de redirección no autorizada -> Acceso denegado (400)."""
@@ -488,7 +490,9 @@ class TestMS3OIDC(unittest.TestCase):
 
         # Re-ejecutar seed en desarrollo: NO debe revertir el rol de curador.vriic@usach.cl
         auth_config.APP_ENV = "development"
-        seed_initial_users(self.db)
+        auth_config.MOCK_OIDC_ENABLED = True
+        with patch.dict(os.environ, {}, clear=True):
+            seed_initial_users(self.db)
         self.db.refresh(u)
         self.assertEqual(u.role.name, "Academico")
 
@@ -496,10 +500,149 @@ class TestMS3OIDC(unittest.TestCase):
         self.db.query(User).delete()
         self.db.commit()
         auth_config.APP_ENV = "production"
-        created_prod = seed_initial_users(self.db)
+        auth_config.MOCK_OIDC_ENABLED = False
+        with patch.dict(os.environ, {}, clear=True):
+            created_prod = seed_initial_users(self.db)
         self.assertEqual(created_prod, 0)
         self.assertEqual(self.db.query(User).count(), 0)
         self.assertIsNotNone(role_admin)
+
+    def test_18_unknown_or_missing_approval_status_denied(self):
+        for approval in (None, "", "UNKNOWN", "PENDING", "REJECTED"):
+            user = SimpleNamespace(
+                approval_status=approval, is_active=True, id=uuid.uuid4(),
+                email="aprobado@usach.cl", role=None,
+            )
+            with self.subTest(approval=approval), patch.object(_ms3_auth_router.audit_worker, "record_action"):
+                with self.assertRaises(HTTPException) as ctx:
+                    _ms3_auth_router._verify_user_access_allowed(self.db, user)
+                self.assertEqual(ctx.exception.status_code, 403)
+        user.approval_status = "APPROVED"
+        _ms3_auth_router._verify_user_access_allowed(self.db, user)
+        user.is_active = False
+        with self.assertRaises(HTTPException):
+            _ms3_auth_router._verify_user_access_allowed(self.db, user)
+
+    def test_19_discovery_issuer_and_https_required(self):
+        self._setup_discovery_and_jwks(self.oidc)
+        doc = self.oidc._discovery_cache[self.oidc.issuer_url][1]
+        doc["issuer"] = "https://other.example"
+        with self.assertRaises(ValueError):
+            self.oidc.verify_id_token(self._sign_id_token({"iss": "https://other.example"}))
+        doc["issuer"] = self.oidc.issuer_url
+        for endpoint in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
+            original = doc[endpoint]
+            doc[endpoint] = "http://provider.example/endpoint"
+            with self.subTest(endpoint=endpoint), self.assertRaises(ValueError):
+                self.oidc.get_oidc_discovery()
+            doc[endpoint] = original
+
+    def test_20_additional_audience_and_azp_rejected(self):
+        self._setup_discovery_and_jwks(self.oidc)
+        for extra in (
+            {"aud": [self.oidc.client_id, "otro-cliente"]},
+            {"aud": [self.oidc.client_id, self.oidc.client_id], "azp": None},
+            {"azp": "otro-cliente"},
+        ):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.oidc.verify_id_token(self._sign_id_token(extra))
+
+    def test_21_mock_does_not_contact_real_provider(self):
+        auth_config.MOCK_OIDC_ENABLED = True
+        self._setup_discovery_and_jwks(self.oidc)
+        with patch.object(_ms3_oidc.httpx, "AsyncClient") as outbound:
+            for code in ("desconocido", "real_desconocido"):
+                with self.assertRaises(ValueError):
+                    asyncio.run(self.oidc.exchange_code_for_tokens(
+                        code, self.oidc.redirect_uri, "verifier", "state"
+                    ))
+            outbound.assert_not_called()
+        with self.assertRaises(ValueError):
+            self.oidc.register_auth_code("sin-vinculo", {"email": "aprobado@usach.cl"})
+        tx = self.oidc.create_auth_transaction()
+        with self.assertRaises(ValueError):
+            self.oidc.register_auth_code(
+                "cookie-incorrecta", {"email": "aprobado@usach.cl"},
+                state=tx["state"], nonce=tx["nonce"], code_challenge=tx["code_challenge"],
+                redirect_uri=tx["redirect_uri"], tx_binding_id="otra-cookie",
+            )
+
+    def test_22_manual_account_first_oidc_login_and_legacy_migration(self):
+        role = self.db.query(Role).filter(Role.name == "Admin").first()
+        admin = User(id_role=role.id, name="Admin", last_name="Test", email="admin.test@usach.cl",
+                     sub="admin-real-sub", is_active=True, approval_status="APPROVED")
+        self.db.add(admin)
+        self.db.commit()
+        session_token, _ = self.oidc.create_session_jwt(admin)
+        created = self.client.post("/auth/users", json={
+            "email": "manual.test@usach.cl", "name": "Manual", "last_name": "Test",
+            "role_name": "Curador_VRIIC",
+        }, headers={"Authorization": f"Bearer {session_token}"})
+        self.assertEqual(created.status_code, 201)
+        self.assertIsNone(created.json()["sub"])
+        self._setup_discovery_and_jwks(self.oidc)
+        login_res = self.client.get("/auth/login")
+        params = parse_qs(urlparse(login_res.json()["authorization_url"]).query)
+        token = self._sign_id_token({
+            "email": "manual.test@usach.cl", "sub": "manual-real-sub",
+            "nonce": params["nonce"][0],
+        })
+        with patch.object(self.oidc, "exchange_code_for_tokens", new=AsyncMock(return_value={"id_token": token})):
+            result = self.client.post("/auth/callback", json={"code": "manual-code", "state": params["state"][0]})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json()["user"]["role_name"], "Curador_VRIIC")
+        self.assertEqual(result.json()["user"]["sub"], "manual-real-sub")
+
+        for i, kind in enumerate(("seed", "sso", "uuid", "mock")):
+            email = f"legacy{i}@usach.cl"
+            old = {
+                "seed": f"usach-seed-{email}", "sso": f"usach-sso-{email}",
+                "uuid": f"usach-sso-{uuid.uuid5(uuid.NAMESPACE_DNS, email)}",
+                "mock": self.oidc.mock_subject(email),
+            }[kind]
+            user = User(id_role=role.id, name="Legacy", last_name="Test", email=email, sub=old,
+                        is_active=True, approval_status="APPROVED")
+            self.db.add(user)
+            self.db.commit()
+            claims = {"email": email, "sub": f"real-sub-{i}", "email_verified": True}
+            bound = self.oidc.provision_user_from_claims(self.db, claims)
+            self.assertEqual(bound.sub, claims["sub"])
+            self.assertEqual(bound.role.name, "Admin")
+            with self.assertRaises(ValueError):
+                self.oidc.provision_user_from_claims(self.db, {**claims, "sub": f"otro-sub-{i}"})
+
+    def test_23_seed_requires_mock_or_explicit_admin(self):
+        auth_config.APP_ENV = "development"
+        auth_config.MOCK_OIDC_ENABLED = False
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(seed_initial_users(self.db), 0)
+        auth_config.APP_ENV = "production"
+        with patch.dict(os.environ, {"INITIAL_ADMIN_EMAIL": "bootstrap@usach.cl"}, clear=True):
+            self.assertEqual(seed_initial_users(self.db), 1)
+            user = self.db.query(User).filter(User.email == "bootstrap@usach.cl").one()
+            self.assertEqual(user.role.name, "Admin")
+            self.assertIsNone(user.sub)
+            self.assertEqual(seed_initial_users(self.db), 0)
+
+    def test_24_complete_mock_oidc_flow(self):
+        auth_config.MOCK_OIDC_ENABLED = True
+        role = self.db.query(Role).filter(Role.name == "Curador_VRIIC").first()
+        self.db.add(User(id_role=role.id, name="Test", last_name="Curador", email="aprobado@usach.cl",
+                         is_active=True, approval_status="APPROVED"))
+        self.db.commit()
+        url = self.client.get("/auth/login").json()["authorization_url"]
+        params = {key: values[0] for key, values in parse_qs(urlparse(url).query).items()}
+        self.assertEqual(self.client.get("/auth/sso/login", params=params).status_code, 200)
+        bad = dict(params, state="incorrecto", email="aprobado@usach.cl")
+        self.assertEqual(self.client.get("/auth/sso/authorize", params=bad).status_code, 400)
+        params.update(email="aprobado@usach.cl", role="Admin")
+        res = self.client.get("/auth/sso/authorize", params=params, follow_redirects=False)
+        self.assertEqual(res.status_code, 303)
+        callback = {k: v[0] for k, v in parse_qs(urlparse(res.headers["location"]).query).items()}
+        res = self.client.post("/auth/callback", json=callback)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["user"]["role_name"], "Curador_VRIIC")
+        self.assertEqual(self.client.post("/auth/callback", json=callback).status_code, 400)
 
 
 if __name__ == "__main__":
