@@ -4,8 +4,21 @@
     <div class="flex-1 min-w-0 overflow-y-auto pr-1">
       <SectionHeader
         title="Dashboard"
-        description="Vista general del sistema de enriquecimiento de metadatos."
+        :description="isAcademico ? 'Resumen limitado de tus publicaciones asociadas por ORCID.' : 'Vista general del sistema de enriquecimiento de metadatos.'"
       />
+
+      <div
+        v-if="isAcademico"
+        class="mb-4 p-3.5 bg-blue-50 border border-blue-200 rounded-xl text-xs text-blue-900 flex items-center justify-between gap-3"
+      >
+        <span>Vista limitada para perfil <strong>Académico</strong> (ORCID: {{ user?.orcid || 'No asignado' }}).</span>
+        <button
+          @click="emit('nav', 'validacion')"
+          class="px-3 py-1.5 bg-blue-600 text-white rounded-lg font-semibold hover:bg-blue-700 transition-colors cursor-pointer shrink-0"
+        >
+          Validar mis publicaciones
+        </button>
+      </div>
 
       <!-- KPIs -->
       <div class="grid grid-cols-2 xl:grid-cols-3 gap-4 mb-6">
@@ -33,7 +46,7 @@
       </div>
 
       <!-- Charts -->
-      <div class="grid grid-cols-1 xl:grid-cols-2 gap-4">
+      <div v-if="!isAcademico" class="grid grid-cols-1 xl:grid-cols-2 gap-4">
         <!-- Donut Chart -->
         <Card customClass="p-5">
           <h3 class="text-sm font-semibold text-[#1a2332] mb-4">Distribución de metadatos incompletos</h3>
@@ -175,7 +188,13 @@ import SectionHeader from '../components/common/SectionHeader.vue'
 import { proposalService } from '../services/proposalService'
 import type { Page } from '../types'
 
-defineEmits<{
+const props = defineProps<{
+  user?: { role?: string; orcid?: string } | null
+}>()
+
+const isAcademico = computed(() => props.user?.role === 'Academico')
+
+const emit = defineEmits<{
   (e: 'nav', page: Page): void
 }>()
 
@@ -207,14 +226,23 @@ const barData = ref([
 
 const recentActivity = ref<any[]>([])
 
-const kpis = computed(() => [
-  { label: 'Total registros monitoreados', value: totalMonitoreados.value.toLocaleString('es-CL'), icon: Database, color: '#1565C0', bg: '#e3f2fd' },
-  { label: 'Registros incompletos', value: registrosIncompletos.value.toLocaleString('es-CL'), icon: AlertCircle, color: '#F57C00', bg: '#fff3e0' },
-  { label: 'Metadatos enriquecidos', value: metadatosEnriquecidos.value.toLocaleString('es-CL'), icon: CheckCircle, color: '#00aea7', bg: '#e0f7f6' },
-  { label: 'Pendientes de validación', value: pendientesValidacion.value.toLocaleString('es-CL'), icon: Clock, color: '#7B1FA2', bg: '#f3e5f5' },
-  { label: 'Porcentaje de completitud', value: `${porcentajeCompletitud.value}%`, icon: TrendingUp, color: '#2E7D32', bg: '#e8f5e9', progress: porcentajeCompletitud.value },
-  { label: 'Tiempo prom. por registro', value: tiempoPromedio.value, icon: Zap, color: '#E53935', bg: '#ffebee' },
-])
+const kpis = computed(() => {
+  if (isAcademico.value) {
+    return [
+      { label: 'Mis publicaciones en cola', value: totalMonitoreados.value.toLocaleString('es-CL'), icon: Database, color: '#1565C0', bg: '#e3f2fd' },
+      { label: 'Pendientes de validación', value: pendientesValidacion.value.toLocaleString('es-CL'), icon: Clock, color: '#7B1FA2', bg: '#f3e5f5' },
+      { label: 'Publicaciones validadas', value: metadatosEnriquecidos.value.toLocaleString('es-CL'), icon: CheckCircle, color: '#00aea7', bg: '#e0f7f6' },
+    ]
+  }
+  return [
+    { label: 'Total registros monitoreados', value: totalMonitoreados.value.toLocaleString('es-CL'), icon: Database, color: '#1565C0', bg: '#e3f2fd' },
+    { label: 'Registros incompletos', value: registrosIncompletos.value.toLocaleString('es-CL'), icon: AlertCircle, color: '#F57C00', bg: '#fff3e0' },
+    { label: 'Metadatos enriquecidos', value: metadatosEnriquecidos.value.toLocaleString('es-CL'), icon: CheckCircle, color: '#00aea7', bg: '#e0f7f6' },
+    { label: 'Pendientes de validación', value: pendientesValidacion.value.toLocaleString('es-CL'), icon: Clock, color: '#7B1FA2', bg: '#f3e5f5' },
+    { label: 'Porcentaje de completitud', value: `${porcentajeCompletitud.value}%`, icon: TrendingUp, color: '#2E7D32', bg: '#e8f5e9', progress: porcentajeCompletitud.value },
+    { label: 'Tiempo prom. por registro', value: tiempoPromedio.value, icon: Zap, color: '#E53935', bg: '#ffebee' },
+  ]
+})
 
 const maxBarValue = computed(() => {
   const max = Math.max(...barData.value.map(b => b.value))
@@ -244,12 +272,18 @@ onMounted(async () => {
   try {
     const stats = await proposalService.getDashboardStats()
     if (stats) {
-      totalMonitoreados.value = stats.total_monitoreados || 0
-      registrosIncompletos.value = stats.registros_incompletos || 0
-      metadatosEnriquecidos.value = stats.metadatos_enriquecidos || 0
-      pendientesValidacion.value = stats.pendientes_validacion || 0
-      porcentajeCompletitud.value = stats.porcentaje_completitud ?? 100
-      tiempoPromedio.value = stats.tiempo_promedio || '--'
+      if (stats.limited_view) {
+        totalMonitoreados.value = stats.total_publicaciones_propias || 0
+        pendientesValidacion.value = stats.pendientes_validacion || 0
+        metadatosEnriquecidos.value = stats.por_estado?.ENRIQUECIDO || 0
+      } else {
+        totalMonitoreados.value = stats.total_monitoreados || 0
+        registrosIncompletos.value = stats.registros_incompletos || 0
+        metadatosEnriquecidos.value = stats.metadatos_enriquecidos || 0
+        pendientesValidacion.value = stats.pendientes_validacion || 0
+        porcentajeCompletitud.value = stats.porcentaje_completitud ?? 100
+        tiempoPromedio.value = stats.tiempo_promedio || '--'
+      }
 
       if (Array.isArray(stats.donut_data) && stats.donut_data.length > 0) {
         donutData.value = stats.donut_data

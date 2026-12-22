@@ -5,6 +5,7 @@ from fastapi.responses import RedirectResponse, HTMLResponse
 from sqlalchemy.orm import Session
 
 from common.database import get_db
+from common.rbac import require_admin
 from models import (
     User, Role, UserDTO, TokenResponseDTO,
     OIDCTokenExchangeRequest, MockLoginRequest,
@@ -719,7 +720,7 @@ def verify_role(
     return {"user_id": str(user_id), "role": required_role, "authorized": True}
 
 
-@router.post("/users", response_model=UserDTO, status_code=status.HTTP_201_CREATED)
+@router.post("/users", response_model=UserDTO, status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_admin)])
 def create_user(
     payload: CreateUserRequest,
     db: Session = Depends(get_db)
@@ -793,7 +794,7 @@ def create_user(
     )
 
 
-@router.get("/users")
+@router.get("/users", dependencies=[Depends(require_admin)])
 def list_users(db: Session = Depends(get_db)):
     """Lista todos los usuarios registrados (incluyendo solicitudes pendientes) y su rol asignado."""
     users = db.query(User).all()
@@ -816,7 +817,7 @@ def list_users(db: Session = Depends(get_db)):
     ]
 
 
-@router.patch("/users/{user_id}", response_model=UserDTO)
+@router.patch("/users/{user_id}", response_model=UserDTO, dependencies=[Depends(require_admin)])
 def update_user(
     user_id: uuid.UUID,
     payload: UpdateUserRequest,
@@ -889,7 +890,7 @@ def update_user(
     )
 
 
-@router.post("/users/{user_id}/approve", response_model=UserDTO)
+@router.post("/users/{user_id}/approve", response_model=UserDTO, dependencies=[Depends(require_admin)])
 def approve_user_request(
     user_id: uuid.UUID,
     payload: Optional[ApproveUserRequest] = None,
@@ -942,7 +943,7 @@ def approve_user_request(
     )
 
 
-@router.post("/users/{user_id}/reject")
+@router.post("/users/{user_id}/reject", dependencies=[Depends(require_admin)])
 def reject_user_request(
     user_id: uuid.UUID,
     payload: Optional[dict] = None,
@@ -975,7 +976,7 @@ def reject_user_request(
     return {"id": str(user.id), "email": user.email, "approval_status": "REJECTED"}
 
 
-@router.patch("/users/{user_id}/status")
+@router.patch("/users/{user_id}/status", dependencies=[Depends(require_admin)])
 def toggle_user_status(
     user_id: uuid.UUID,
     is_active: bool = Query(..., description="Estado de activación del usuario"),

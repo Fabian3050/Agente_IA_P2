@@ -156,15 +156,18 @@ class TestAuditSystem(unittest.TestCase):
         data = res_post.json()
         self.assertEqual(data["status"], "recorded")
 
+        create_signed_jwt = import_service_module("ms3_auth", "common.rbac").create_signed_jwt
+        admin_headers = {"Authorization": f"Bearer {create_signed_jwt('Admin')}"}
+
         # GET /audit/
-        res_get = test_client.get("/audit/?limit=10")
+        res_get = test_client.get("/audit/?limit=10", headers=admin_headers)
         self.assertEqual(res_get.status_code, 200)
         logs = res_get.json()
         self.assertIsInstance(logs, list)
         self.assertTrue(any(l["action"] == "Aprobar" for l in logs))
 
         # GET /audit/{item_id}
-        res_item = test_client.get(f"/audit/{prop_uuid}")
+        res_item = test_client.get(f"/audit/{prop_uuid}", headers=admin_headers)
         self.assertEqual(res_item.status_code, 200)
         item_logs = res_item.json()
         self.assertGreaterEqual(len(item_logs), 1)

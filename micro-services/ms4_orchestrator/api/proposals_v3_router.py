@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from common.database import get_db
+from common.rbac import require_curator_or_admin
 from models import (
     DSpaceItem, EnrichmentProposal, Status, ProposalStatus, FieldProposal, ItemCategory,
     Job, DSpaceSyncLog
@@ -14,7 +15,8 @@ from services.orchestrator_service import MS4Orchestrator
 
 router = APIRouter(
     prefix="/v3/proposals",
-    tags=["V3 Proposals & Curation"]
+    tags=["V3 Proposals & Curation"],
+    dependencies=[Depends(require_curator_or_admin)],
 )
 
 orchestrator = MS4Orchestrator()

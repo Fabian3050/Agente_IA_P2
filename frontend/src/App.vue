@@ -53,11 +53,13 @@
 
         <DashboardView
           v-else-if="currentPage === 'dashboard'"
+          :user="currentUser"
           @nav="navigate"
         />
 
         <MonitoreoView
           v-else-if="currentPage === 'monitoreo'"
+          :user="currentUser"
         />
 
         <ValidacionView
@@ -133,7 +135,7 @@ const isPageAllowed = (page: Page): boolean => {
     return ['dashboard', 'monitoreo', 'validacion', 'aprobacion', 'perfil'].includes(page)
   }
   if (role === 'Academico') {
-    return ['validacion', 'perfil'].includes(page)
+    return ['dashboard', 'validacion', 'perfil'].includes(page)
   }
   return page === 'perfil'
 }

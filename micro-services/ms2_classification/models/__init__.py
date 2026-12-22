@@ -69,6 +69,7 @@ class ClassificationRequest(BaseModel):
     keywords: Optional[str] = Field(default=None)
     temperature: float = Field(default=0.0)
     repetition_number: int = Field(default=1)
+    persist: bool = Field(default=True, description="Si es False, ejecuta la inferencia sin guardar logs en BD")
 
 
 class OCDEItemDTO(BaseModel):

@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func, case
 from common.database import get_db, Base, engine, SessionLocal, init_schemas
 from common.messaging import publish_event, start_background_consumer
+from common.rbac import require_admin, require_curator_or_admin
 from models import RetrievalRequest, RetrievalResponse, ExternalAPISource, CandidateMatch, ProcessedQueueMessage
 from services.retrieval_service import MS1RetrievalWorker
 from api.metadata_router import router as metadata_router
@@ -172,7 +173,7 @@ API_PING_URLS = {
 }
 
 
-@app.get("/sources")
+@app.get("/sources", dependencies=[Depends(require_curator_or_admin)])
 def list_sources(db: Session = Depends(get_db)):
     """Lista las fuentes científicas externas configuradas con métricas reales agregadas desde CandidateMatch."""
     sources = db.query(ExternalAPISource).all()
@@ -219,7 +220,7 @@ def list_sources(db: Session = Depends(get_db)):
     return results
 
 
-@app.patch("/sources/{source_id}/status")
+@app.patch("/sources/{source_id}/status", dependencies=[Depends(require_admin)])
 def update_source_status(
     source_id: str,
     payload: dict,
@@ -252,7 +253,7 @@ def update_source_status(
     }
 
 
-@app.get("/sources/{source_name}/ping")
+@app.get("/sources/{source_name}/ping", dependencies=[Depends(require_curator_or_admin)])
 async def ping_source(source_name: str, db: Session = Depends(get_db)):
     """Verifica en tiempo real la conectividad y latencia hacia la API científica externa."""
     import time

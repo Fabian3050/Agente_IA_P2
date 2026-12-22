@@ -12,6 +12,7 @@ if os.path.exists(COMMON_DIR) and COMMON_DIR not in sys.path:
     sys.path.insert(0, os.path.abspath(os.path.join(CURRENT_DIR, "..")))
 
 from fastapi import FastAPI, Depends, HTTPException, Query
+from common.rbac import require_curator_or_admin
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
@@ -158,7 +159,7 @@ async def curate_publication(
     return result
 
 
-@app.post("/export-csv")
+@app.post("/export-csv", dependencies=[Depends(require_curator_or_admin)])
 def export_csv(db: Session = Depends(get_db)):
     """
     Bloque 5: Exportación masiva segura con CERO celdas vacías agrupadas por combinación.
@@ -167,7 +168,7 @@ def export_csv(db: Session = Depends(get_db)):
     return {"total_batches": len(batches), "batches": batches}
 
 
-@app.post("/batches/{batch_filename}/pre-import-check")
+@app.post("/batches/{batch_filename}/pre-import-check", dependencies=[Depends(require_curator_or_admin)])
 async def pre_import_check(batch_filename: str, db: Session = Depends(get_db)):
     """
     Verificación previa a la carga por el Administrador:

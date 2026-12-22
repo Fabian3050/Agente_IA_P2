@@ -138,7 +138,7 @@ const allowedNavItems = computed(() => {
     return allNavItems.filter(item => allowed.includes(item.key))
   }
   if (role === 'Academico') {
-    const allowed: Page[] = ['validacion', 'perfil']
+    const allowed: Page[] = ['dashboard', 'validacion', 'perfil']
     return allNavItems.filter(item => allowed.includes(item.key))
   }
   return allNavItems.filter(item => item.key === 'perfil')

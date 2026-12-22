@@ -522,7 +522,8 @@ class TestIntegrationV3(unittest.TestCase):
         ms4_main = import_service_module("ms4_orchestrator", "main")
         get_db = import_service_module("ms4_orchestrator", "common.database").get_db
         ms4_main.app.dependency_overrides[get_db] = lambda: self.db
-        client = TestClient(ms4_main.app)
+        create_signed_jwt = import_service_module("ms4_orchestrator", "common.rbac").create_signed_jwt
+        client = TestClient(ms4_main.app, headers={"Authorization": f"Bearer {create_signed_jwt('Curador_VRIIC')}"})
         resp = client.post(f"/batches/{batch_filename}/pre-import-check")
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json()["batch_filename"], batch_filename)
@@ -682,7 +683,8 @@ class TestIntegrationV3(unittest.TestCase):
         ms4_main = import_service_module("ms4_orchestrator", "main")
         get_db = import_service_module("ms4_orchestrator", "common.database").get_db
         ms4_main.app.dependency_overrides[get_db] = lambda: self.db
-        client = TestClient(ms4_main.app)
+        create_signed_jwt = import_service_module("ms4_orchestrator", "common.rbac").create_signed_jwt
+        client = TestClient(ms4_main.app, headers={"Authorization": f"Bearer {create_signed_jwt('Curador_VRIIC')}"})
         resp = client.post(
             f"/dspace/enrichment-queue/{prop_ep.id}/reject",
             json={"reason": "Coincidencia incorrecta", "user_id": str(uuid.uuid4())},

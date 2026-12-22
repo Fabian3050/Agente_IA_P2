@@ -85,7 +85,7 @@
           <thead>
             <tr class="border-b border-gray-50 bg-slate-50/50">
               <th
-                v-for="h in ['ID & Título', 'DOI', 'Metadatos recuperados', 'Fuente', 'Confianza Enriquecimiento', 'Completitud', 'Acciones']"
+                v-for="h in tableHeaders"
                 :key="h"
                 class="text-left px-4 py-3.5 text-[11px] font-semibold text-[#6b7a90] uppercase tracking-wide"
               >
@@ -95,13 +95,13 @@
           </thead>
           <tbody>
             <tr v-if="loading">
-              <td colspan="7" class="text-center py-12 text-slate-500 text-xs">
+              <td :colspan="tableHeaders.length" class="text-center py-12 text-slate-500 text-xs">
                 <div class="inline-block w-4 h-4 border-2 border-[#00aea7] border-t-transparent rounded-full animate-spin mr-2"></div>
                 Cargando propuestas reales de metadatos para validación...
               </td>
             </tr>
             <tr v-else-if="filtered.length === 0">
-              <td colspan="7" class="text-center py-12 text-slate-500 text-xs">
+              <td :colspan="tableHeaders.length" class="text-center py-12 text-slate-500 text-xs">
                 <p class="font-medium text-slate-600 mb-1">
                   {{ user?.role === 'Academico'
                     ? `No se encontraron publicaciones pendientes de validación asociadas a su ORCID (${user?.orcid || '0000-0001-9876-5432'}).`
@@ -159,7 +159,7 @@
                 </div>
                 <p class="text-[10px] font-mono text-slate-400 mt-0.5">{{ row.sintaxis }}</p>
               </td>
-              <td class="px-4 py-3.5 whitespace-nowrap">
+              <td v-if="!isAcademico" class="px-4 py-3.5 whitespace-nowrap">
                 <div class="flex items-center gap-2">
                   <div class="w-14 h-1.5 bg-gray-100 rounded-full overflow-hidden">
                     <div
@@ -197,6 +197,7 @@
               <td class="px-4 py-3.5">
                 <div class="flex items-center gap-1.5 whitespace-nowrap">
                   <button
+                    v-if="!isAcademico"
                     @click="selectedVal = row"
                     class="flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#00aea7] bg-[#00aea7]/10 border border-[#00aea7]/30 rounded-lg hover:bg-[#00aea7]/20 transition-all cursor-pointer shadow-sm"
                     title="Inspeccionar todos los metadatos recuperados"
@@ -449,6 +450,7 @@
         <!-- Footer Fijo -->
         <div class="px-5 py-3.5 border-t border-gray-100 bg-slate-50/90 flex items-center justify-between flex-wrap gap-2 shrink-0">
           <button
+            v-if="!isAcademico"
             @click="rejectItem(selectedVal)"
             :disabled="processingId === selectedVal.id"
             class="px-3.5 py-2 text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-xl transition-all cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
@@ -494,6 +496,13 @@ import type { User } from '../types'
 const props = defineProps<{
   user?: User | null
 }>()
+
+const isAcademico = computed(() => props.user?.role === 'Academico')
+const tableHeaders = computed(() =>
+  isAcademico.value
+    ? ['ID & Título', 'DOI', 'Metadatos recuperados', 'Fuente', 'Completitud', 'Acciones']
+    : ['ID & Título', 'DOI', 'Metadatos recuperados', 'Fuente', 'Confianza Enriquecimiento', 'Completitud', 'Acciones']
+)
 
 const searchVal = ref('')
 const filterOptions = ['Todos', 'Confianza Media (60-79%)', 'Confianza Baja (<60%)']

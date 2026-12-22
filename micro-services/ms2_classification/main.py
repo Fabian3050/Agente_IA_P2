@@ -98,7 +98,7 @@ async def classify_publication(payload: ClassificationRequest, db: Session = Dep
             title=payload.title,
             abstract=payload.abstract,
             keywords=payload.keywords,
-            db=db,
+            db=db if payload.persist else None,
             temperature=payload.temperature,
             repetition_number=payload.repetition_number
         )

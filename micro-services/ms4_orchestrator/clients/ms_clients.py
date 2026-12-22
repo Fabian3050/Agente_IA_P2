@@ -46,7 +46,14 @@ class MS1Client:
 
 
 class MS2Client:
-    async def classify(self, item_id: uuid.UUID, title: Optional[str], abstract: Optional[str], keywords: Optional[str]) -> Dict[str, Any]:
+    async def classify(
+        self,
+        item_id: uuid.UUID,
+        title: Optional[str],
+        abstract: Optional[str],
+        keywords: Optional[str],
+        persist: bool = True,
+    ) -> Dict[str, Any]:
         url = f"{MS2_URL.rstrip('/')}/classify"
         payload = {
             "item_id": str(item_id),
@@ -54,7 +61,8 @@ class MS2Client:
             "abstract": abstract,
             "keywords": keywords,
             "temperature": 0.0,
-            "repetition_number": 1
+            "repetition_number": 1,
+            "persist": persist,
         }
         async with httpx.AsyncClient(timeout=90.0) as client:
             resp = await client.post(url, json=payload)

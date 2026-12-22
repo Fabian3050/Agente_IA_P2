@@ -2,6 +2,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from common.database import get_db
+from common.rbac import require_admin
 from models import AuditLogCreateRequest, AuditLogDTO
 from services.audit_service import MS3AuditWorker
 
@@ -33,7 +34,7 @@ def record_audit(payload: AuditLogCreateRequest, db: Session = Depends(get_db)):
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-@router.get("/")
+@router.get("/", dependencies=[Depends(require_admin)])
 def list_all_audit_logs(
     limit: int = 1000,
     db: Session = Depends(get_db)
@@ -67,7 +68,7 @@ def list_all_audit_logs(
         for e in entries
     ]
 
-@router.get("/{item_id}")
+@router.get("/{item_id}", dependencies=[Depends(require_admin)])
 def get_audit_trail(item_id: str, db: Session = Depends(get_db)):
     """Recupera la trazabilidad inmutable de un ítem para auditoría institucional."""
     entries = audit_worker.get_logs_for_item(db, item_id)

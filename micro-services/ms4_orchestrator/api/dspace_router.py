@@ -1,10 +1,11 @@
-from fastapi import APIRouter, Depends, Query, HTTPException
+from fastapi import APIRouter, Depends, Query, HTTPException, Request
 from sqlalchemy.orm import Session
 from typing import Optional
 from datetime import datetime
 
 from services.dspace_service import DSpaceService
 from common.database import get_db
+from common.rbac import require_admin, require_curator_or_admin, require_any_authenticated
 from models import (
     DSpaceItem, EnrichmentProposal, Status, ProposalStatus,
     FieldProposal, ProposalFunding, ItemCategory, CategoryCatalog, Job, DSpaceSyncLog
@@ -24,7 +25,7 @@ router = APIRouter(
 def get_dspace_service():
     return DSpaceService()
 
-@router.get("/items")
+@router.get("/items", dependencies=[Depends(require_curator_or_admin)])
 async def get_items(
     page: int = Query(0, description="Número de página (índice base 0)"),
     size: int = Query(20, description="Cantidad de registros de metadatos por página"),
@@ -41,7 +42,7 @@ async def get_items(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error comunicándose con DSpace: {str(e)}")
 
-@router.get("/items/{item_id}")
+@router.get("/items/{item_id}", dependencies=[Depends(require_curator_or_admin)])
 async def get_item_metadata(
     item_id: str,
     use_cache: bool = Query(True, description="Usar caché local para respuesta inmediata"),
@@ -56,7 +57,7 @@ async def get_item_metadata(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error obteniendo el ítem {item_id}: {str(e)}")
 
-@router.get("/count-missing")
+@router.get("/count-missing", dependencies=[Depends(require_curator_or_admin)])
 async def count_missing(
     save_to_db: bool = Query(False, description="Guardar snapshot de métricas en histórico y poblar la cola de enriquecimiento en BD"),
     use_cache: bool = Query(True, description="Usar caché local en disco para acelerar el escaneo"),
@@ -73,7 +74,7 @@ async def count_missing(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error contando items: {str(e)}")
 
-@router.get("/cache/stats")
+@router.get("/cache/stats", dependencies=[Depends(require_admin)])
 def get_cache_stats(
     dspace_service: DSpaceService = Depends(get_dspace_service)
 ):
@@ -82,7 +83,7 @@ def get_cache_stats(
     """
     return dspace_service.get_cache_stats()
 
-@router.delete("/cache")
+@router.delete("/cache", dependencies=[Depends(require_admin)])
 def clear_cache(
     clear_pages: bool = Query(True, description="Eliminar páginas cacheadas"),
     clear_items: bool = Query(True, description="Eliminar ítems individuales cacheados"),
@@ -93,7 +94,7 @@ def clear_cache(
     """
     return dspace_service.clear_cache(clear_pages=clear_pages, clear_items=clear_items)
 
-@router.get("/metrics-history")
+@router.get("/metrics-history", dependencies=[Depends(require_admin)])
 def get_metrics_history(
     limit: int = Query(30, description="Cantidad máxima de registros históricos a retornar"),
     db: Session = Depends(get_db)
@@ -147,13 +148,24 @@ def get_enrichment_queue(
     q: Optional[str] = Query(None, description="Búsqueda por título, DOI o UUID"),
     page: int = Query(0, ge=0, description="Número de página"),
     size: int = Query(50, ge=1, le=20000, description="Cantidad de registros por página"),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    claims: dict = Depends(require_any_authenticated),
 ):
     """
     Retorna publicaciones en la cola de enriquecimiento con filtros y paginación para el dashboard.
     """
     from sqlalchemy import or_
     query = db.query(EnrichmentProposal).join(DSpaceItem).join(Status)
+    if claims.get("normalized_role") == "Academico":
+        user_orcid = str(claims.get("orcid") or "").strip()
+        if not user_orcid:
+            return {"total": 0, "page": page, "size": size, "items": []}
+        query = query.filter(
+            EnrichmentProposal.field_proposals.any(
+                (FieldProposal.field_name == "metadatos_recuperados") &
+                (FieldProposal.proposed_value.ilike(f"%{user_orcid}%"))
+            )
+        )
     if estado:
         estados_list = [e.strip().upper() for e in estado.split(",") if e.strip()] if "," in estado else [estado.strip().upper()]
         v4_states = []
@@ -213,12 +225,36 @@ def get_enrichment_queue(
 
 @router.get("/enrichment-queue/stats")
 def get_enrichment_queue_stats(
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    claims: dict = Depends(require_any_authenticated),
 ):
     """
     Retorna estadísticas agregadas de la cola de enriquecimiento agrupadas por estado para los KPIs del Dashboard.
     """
     from sqlalchemy import func
+    if claims.get("normalized_role") == "Academico":
+        user_orcid = str(claims.get("orcid") or "").strip()
+        if not user_orcid:
+            return {"total_en_cola": 0, "por_estado": {}, "limited_view": True}
+        q = (
+            db.query(Status.name, func.count(EnrichmentProposal.id))
+            .join(EnrichmentProposal, EnrichmentProposal.id_status == Status.id)
+            .filter(
+                EnrichmentProposal.field_proposals.any(
+                    (FieldProposal.field_name == "metadatos_recuperados") &
+                    (FieldProposal.proposed_value.ilike(f"%{user_orcid}%"))
+                )
+            )
+            .group_by(Status.name)
+            .all()
+        )
+        por_estado = {}
+        total = 0
+        for st_name, count in q:
+            ui_name = V4_TO_UI_ESTADO.get(st_name, st_name)
+            por_estado[ui_name] = por_estado.get(ui_name, 0) + count
+            total += count
+        return {"total_en_cola": total, "por_estado": por_estado, "limited_view": True}
     stats = (
         db.query(Status.name, func.count(EnrichmentProposal.id))
         .join(EnrichmentProposal, EnrichmentProposal.id_status == Status.id)
@@ -242,7 +278,8 @@ _DASHBOARD_STATS_TTL_SECONDS = 15.0
 @router.get("/dashboard-stats")
 def get_dashboard_stats(
     force_refresh: bool = Query(False, description="Omitir caché temporal y recalcular métricas en vivo"),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    claims: dict = Depends(require_any_authenticated),
 ):
     """
     Retorna métricas consolidadas ultrarrápidas para el Dashboard mediante
@@ -253,6 +290,35 @@ def get_dashboard_stats(
     import traceback
     from sqlalchemy import func, text, case
     from datetime import datetime, timedelta
+
+    if claims.get("normalized_role") == "Academico":
+        user_orcid = str(claims.get("orcid") or "").strip()
+        por_estado = {}
+        total_propias = 0
+        if user_orcid:
+            q_acad = (
+                db.query(Status.name, func.count(EnrichmentProposal.id))
+                .join(EnrichmentProposal, EnrichmentProposal.id_status == Status.id)
+                .filter(
+                    EnrichmentProposal.field_proposals.any(
+                        (FieldProposal.field_name == "metadatos_recuperados") &
+                        (FieldProposal.proposed_value.ilike(f"%{user_orcid}%"))
+                    )
+                )
+                .group_by(Status.name)
+                .all()
+            )
+            for st_name, count in q_acad:
+                ui_name = V4_TO_UI_ESTADO.get(st_name, st_name)
+                por_estado[ui_name] = por_estado.get(ui_name, 0) + count
+                total_propias += count
+        return {
+            "limited_view": True,
+            "orcid": user_orcid or None,
+            "total_publicaciones_propias": total_propias,
+            "por_estado": por_estado,
+            "pendientes_validacion": por_estado.get("PENDIENTE_VALIDACION", 0),
+        }
 
     now_ts = time.monotonic()
     if (
@@ -608,7 +674,7 @@ def get_dashboard_stats(
             "recent_activity": []
         }
 
-@router.get("/reports/analytics")
+@router.get("/reports/analytics", dependencies=[Depends(require_admin)])
 def get_reports_analytics(
     period: str = Query("month", description="Periodo de tiempo: week, month, quarter o all"),
     db: Session = Depends(get_db)
@@ -778,15 +844,21 @@ def get_reports_analytics(
 @router.get("/validation-records")
 def get_validation_records(
     orcid: Optional[str] = Query(None, description="ORCID del investigador para filtrar publicaciones"),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    claims: dict = Depends(require_any_authenticated),
 ):
     """
     Retorna los registros que requieren validación manual debido a que están en
     COINCIDENCIA_DUDOSA o su match_score en candidate_match es menor al 80% (0.8).
-    Si se proporciona un ORCID (Perfil Académico), filtra exclusivamente las publicaciones asociadas.
+    Si el usuario es Académico, fuerza el filtrado estricto por su ORCID del token JWT.
     """
     from sqlalchemy import text
     from sqlalchemy.orm import joinedload, selectinload
+
+    if claims.get("normalized_role") == "Academico":
+        orcid = str(claims.get("orcid") or "").strip()
+        if not orcid:
+            return []
 
     scores_by_uuid = {}
     try:
@@ -920,14 +992,27 @@ def get_validation_records(
 def validate_record(
     item_id: str,
     user_id: Optional[str] = Query(None, description="ID del usuario que realiza la validación"),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    claims: dict = Depends(require_any_authenticated),
 ):
     """
     Aprueba manualmente la validación de un registro, marcándolo como ENRIQUECIDO (En_revision).
+    Si el rol es Académico, verifica que la publicación corresponda a su ORCID.
     """
     item = find_proposal_by_identifier(db, item_id)
     if not item:
         raise HTTPException(status_code=404, detail=f"No se encontró el registro con ID {item_id}")
+
+    if claims.get("normalized_role") == "Academico":
+        user_orcid = str(claims.get("orcid") or "").strip().lower()
+        d_check = proposal_to_queue_dict(item)
+        rec_check = d_check.get("metadatos_recuperados") if isinstance(d_check.get("metadatos_recuperados"), dict) else {}
+        if not user_orcid or user_orcid not in str(rec_check).lower():
+            raise HTTPException(
+                status_code=403,
+                detail="Acceso denegado: un Académico solo puede validar publicaciones asociadas a su propio ORCID.",
+            )
+    user_id = user_id or claims.get("sub")
 
     set_proposal_status(db, item, ProposalStatus.EN_REVISION, "Validacion_manual")
     item.updated_at = datetime.utcnow()
@@ -958,7 +1043,7 @@ def validate_record(
         "message": f"Registro #{item.id} validado y aprobado exitosamente como ENRIQUECIDO."
     }
 
-@router.post("/enrichment-queue/{item_id}/approve")
+@router.post("/enrichment-queue/{item_id}/approve", dependencies=[Depends(require_curator_or_admin)])
 def approve_queue_item(
     item_id: str,
     user_id: Optional[str] = Query(None, description="ID del curador que aprueba"),
@@ -1071,7 +1156,7 @@ def _build_approved_csv_rows(db: Session):
     return columns, rows
 
 
-@router.get("/enrichment-queue/export-csv/preview")
+@router.get("/enrichment-queue/export-csv/preview", dependencies=[Depends(require_curator_or_admin)])
 def preview_approved_queue_csv(db: Session = Depends(get_db)):
     """
     Retorna la previsualización tabular de todas las publicaciones aprobadas que se incluirán
@@ -1086,7 +1171,7 @@ def preview_approved_queue_csv(db: Session = Depends(get_db)):
     }
 
 
-@router.post("/enrichment-queue/export-csv")
+@router.post("/enrichment-queue/export-csv", dependencies=[Depends(require_curator_or_admin)])
 def export_approved_queue_csv(
     payload: Optional[dict] = None,
     db: Session = Depends(get_db)
@@ -1169,7 +1254,7 @@ def export_approved_queue_csv(
     }
 
 
-@router.post("/enrichment-queue/{item_id}/reject")
+@router.post("/enrichment-queue/{item_id}/reject", dependencies=[Depends(require_curator_or_admin)])
 def reject_queue_item(
     item_id: str,
     payload: Optional[dict] = None,
@@ -1288,7 +1373,7 @@ def reject_queue_item(
     return {"status": "REJECTED", "id": str(item.id), "estado": "RECHAZADO", "reason": reason}
 
 
-@router.post("/enrichment-queue/{item_id}/open")
+@router.post("/enrichment-queue/{item_id}/open", dependencies=[Depends(require_curator_or_admin)])
 def open_queue_item_for_review(
     item_id: str,
     payload: Optional[dict] = None,
@@ -1318,7 +1403,7 @@ def open_queue_item_for_review(
     return {"status": "OPENED", "id": str(item.id)}
 
 
-@router.post("/enrichment-queue/{item_id}/requeue")
+@router.post("/enrichment-queue/{item_id}/requeue", dependencies=[Depends(require_curator_or_admin)])
 def requeue_item(
     item_id: str,
     payload: Optional[dict] = None,
@@ -1380,7 +1465,7 @@ def requeue_item(
 
     return {"status": "REQUEUED", "id": str(target_prop.id), "estado": "PENDIENTE"}
 
-@router.patch("/enrichment-queue/{item_id}")
+@router.patch("/enrichment-queue/{item_id}", dependencies=[Depends(require_curator_or_admin)])
 def edit_queue_item(
     item_id: str,
     payload: dict,
@@ -1497,7 +1582,7 @@ def edit_queue_item(
 
     return {"status": "EDITED_AND_APPROVED" if approve_after else "EDITED", "id": str(item.id), "estado": "SINCRONIZADO_DSPACE" if approve_after else d_new.get("estado")}
 
-@router.post("/enrich/{item_id}")
+@router.post("/enrich/{item_id}", dependencies=[Depends(require_curator_or_admin)])
 async def enrich_item(
     item_id: str,
     classify_with_ai: bool = Query(True, description="Ejecutar clasificación temática OCDE y ODS con IA (Ollama)"),
@@ -1522,7 +1607,7 @@ async def enrich_item(
         raise HTTPException(status_code=404, detail=f"No se encontró el registro con ID {item_id} en la cola de enriquecimiento.")
     return resultado
 
-@router.post("/enrich-by-uuid/{dspace_uuid}")
+@router.post("/enrich-by-uuid/{dspace_uuid}", dependencies=[Depends(require_curator_or_admin)])
 async def enrich_item_by_uuid(
     dspace_uuid: str,
     classify_with_ai: bool = Query(True, description="Ejecutar clasificación temática OCDE y ODS con IA (Ollama)"),
@@ -1538,7 +1623,7 @@ async def enrich_item_by_uuid(
         raise HTTPException(status_code=404, detail=f"No se encontró el registro con UUID {dspace_uuid} en la cola de enriquecimiento.")
     return resultado
 
-@router.post("/enrich-next")
+@router.post("/enrich-next", dependencies=[Depends(require_curator_or_admin)])
 async def enrich_next_batch(
     limit: int = Query(1, ge=1, le=50, description="Cantidad de registros pendientes a enriquecer en este lote"),
     classify_with_ai: bool = Query(True, description="Ejecutar clasificación temática OCDE y ODS con IA (Ollama)"),
@@ -1559,7 +1644,7 @@ async def enrich_next_batch(
     service = EnrichmentService()
     return await service.enrich_batch(limit=limit, estado_filtro="PENDIENTE", classify_with_ai=classify_with_ai, db=db)
 
-@router.post("/generate-vriic-sample")
+@router.post("/generate-vriic-sample", dependencies=[Depends(require_admin)])
 async def generate_vriic_sample(
     sample_size: int = Query(35, ge=5, le=50, description="Cantidad de publicaciones clasificadas para la muestra (alrededor de 30 a 40)"),
     output_filename: str = Query("muestra_clasificaciones_vriic.xlsx", description="Nombre del archivo Excel a generar en la raíz del proyecto"),
@@ -1584,7 +1669,7 @@ async def generate_vriic_sample(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error generando la muestra VRIIC: {str(e)}")
 
-@router.post("/reset-classifications")
+@router.post("/reset-classifications", dependencies=[Depends(require_admin)])
 def reset_classifications(
     item_id: Optional[int] = Query(None, description="ID numérico del registro específico a resetear"),
     dspace_uuid: Optional[str] = Query(None, description="UUID de DSpace específico a resetear"),
@@ -1599,7 +1684,7 @@ def reset_classifications(
     service = EnrichmentService()
     return service.reset_classifications(db=db, item_id=item_id, dspace_uuid=dspace_uuid, reset_all=reset_all)
 
-@router.get("/download-vriic-sample")
+@router.get("/download-vriic-sample", dependencies=[Depends(require_admin)])
 def download_vriic_sample(
     filename: str = Query("muestra_clasificaciones_vriic.xlsx", description="Nombre del archivo a descargar")
 ):
@@ -1617,7 +1702,85 @@ def download_vriic_sample(
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     )
 
-@router.get("/campaign/status")
+@router.post("/classify-excel", dependencies=[Depends(require_admin)])
+async def classify_excel_file(
+    request: Request,
+    input_filename: str = Query("muestra_clasificaciones_vriic.xlsx", description="Nombre del archivo Excel en la raíz del proyecto"),
+    overwrite: bool = Query(False, description="Si es True, sobrescribe el mismo archivo en la raíz del proyecto; si es False, guarda clasificado_<nombre>"),
+):
+    """
+    Clasifica áreas OCDE y ODS a partir de un Excel (plantilla VRIIC) usando MS2 sin guardar nada en BD,
+    respetando el formato y orden original de las publicaciones.
+    Si no se adjunta archivo en la petición, lee directamente 'input_filename' desde la raíz del proyecto.
+    """
+    import io
+    import os
+    from fastapi.responses import StreamingResponse
+    from services.enrichment_service import EnrichmentService
+
+    content_type = (request.headers.get("content-type") or "").lower()
+    excel_bytes = b""
+    safe_name = os.path.basename(input_filename) or "muestra_clasificaciones_vriic.xlsx"
+    out_filename = safe_name if overwrite else f"clasificado_{safe_name}"
+    output_disk_path: Optional[str] = None
+
+    if "multipart/form-data" in content_type:
+        form = await request.form()
+        upload = form.get("file")
+        if upload is None or not hasattr(upload, "read"):
+            raise HTTPException(status_code=400, detail="Debe adjuntar el archivo Excel en el campo 'file'.")
+        excel_bytes = await upload.read()
+        if getattr(upload, "filename", None):
+            base_up = os.path.basename(str(upload.filename))
+            out_filename = base_up if overwrite else f"clasificado_{base_up}"
+    else:
+        body_bytes = await request.body()
+        if body_bytes:
+            excel_bytes = body_bytes
+        else:
+            repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+            candidate_dirs = [
+                os.getenv("PROJECT_ROOT_DIR", ""),
+                "/app/project_root",
+                os.getcwd(),
+                repo_root,
+            ]
+            found_path = None
+            for base_dir in candidate_dirs:
+                if not base_dir:
+                    continue
+                candidate = os.path.join(base_dir, safe_name)
+                if os.path.isfile(candidate):
+                    found_path = candidate
+                    break
+            if not found_path:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"No se encontró '{safe_name}' en la raíz del proyecto.",
+                )
+            with open(found_path, "rb") as f_in:
+                excel_bytes = f_in.read()
+            target_dir = os.path.dirname(found_path)
+            output_disk_path = found_path if overwrite else os.path.join(target_dir, out_filename)
+
+    if not excel_bytes:
+        raise HTTPException(status_code=400, detail="El archivo Excel recibido está vacío.")
+
+    service = EnrichmentService()
+    try:
+        out_bytes = await service.classify_excel_template(excel_bytes, output_path=output_disk_path)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error clasificando Excel con MS2: {str(e)}")
+
+    return StreamingResponse(
+        io.BytesIO(out_bytes),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{out_filename}"'},
+    )
+
+@router.get("/campaign/status", dependencies=[Depends(require_curator_or_admin)])
 def get_campaign_status():
     """
     Retorna el estado en tiempo real de la campaña de enriquecimiento (autónoma o manual),
@@ -1629,7 +1792,7 @@ def get_campaign_status():
         from campaign_service import campaign_manager
     return campaign_manager.get_status()
 
-@router.post("/campaign/start")
+@router.post("/campaign/start", dependencies=[Depends(require_admin)])
 async def start_campaign(
     classify_with_ai: bool = Query(True, description="Clasificar áreas OCDE y ODS con IA (Ollama)"),
     auto_harvest: bool = Query(False, description="Escanear DSpace-CRIS previamente solo si la cola está vacía"),
@@ -1658,7 +1821,7 @@ async def start_campaign(
         curator_user=curator_user
     )
 
-@router.post("/campaign/stop")
+@router.post("/campaign/stop", dependencies=[Depends(require_admin)])
 async def stop_campaign():
     """
     Solicita la detención elegante de la campaña de enriquecimiento en curso.
@@ -1669,7 +1832,7 @@ async def stop_campaign():
         from campaign_service import campaign_manager
     return campaign_manager.stop_campaign()
 
-@router.post("/campaign/reset")
+@router.post("/campaign/reset", dependencies=[Depends(require_admin)])
 def reset_campaign_state():
     """
     Fuerza el reinicio del estado de la campaña en memoria a Inactivo (IDLE).

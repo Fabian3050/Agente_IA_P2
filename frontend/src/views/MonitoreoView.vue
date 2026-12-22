@@ -52,7 +52,7 @@
           </div>
         </div>
 
-        <div class="flex items-center gap-2 shrink-0 flex-wrap">
+        <div v-if="isAdmin" class="flex items-center gap-2 shrink-0 flex-wrap">
           <button
             v-if="!campaignStatus?.is_running"
             @click="triggerManualCampaign"
@@ -680,7 +680,13 @@ import { proposalService } from '../services/proposalService'
 import { auditService } from '../services/auditService'
 import { authService } from '../services/authService'
 import { calculateRecordCompletitud, formatCompletitudDetalle } from '../utils/completitud'
-import type { MonitoreoRecord } from '../types'
+import type { MonitoreoRecord, User } from '../types'
+
+const props = defineProps<{
+  user?: User | null
+}>()
+
+const isAdmin = computed(() => ['Administrador', 'Admin'].includes(props.user?.role || ''))
 
 const search = ref('')
 const selectedStatuses = ref<string[]>([])
