@@ -57,18 +57,24 @@ async def get_item_metadata(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error obteniendo el ítem {item_id}: {str(e)}")
 
-@router.get("/count-missing", dependencies=[Depends(require_curator_or_admin)])
+@router.get("/count-missing")
 async def count_missing(
     save_to_db: bool = Query(False, description="Guardar snapshot de métricas en histórico y poblar la cola de enriquecimiento en BD"),
     use_cache: bool = Query(True, description="Usar caché local en disco para acelerar el escaneo"),
     dspace_service: DSpaceService = Depends(get_dspace_service),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    claims: dict = Depends(require_curator_or_admin),
 ):
     """
     Cuenta los items que no tienen abstract ni DOI dentro de valid_resource_types.
-    Opcionalmente guarda el histórico de métricas y la cola de enriquecimiento en la base de datos.
+    Opcionalmente guarda el histórico de métricas y la cola de enriquecimiento en la base de datos (solo Administrador).
     Aprovecha la caché local en disco para un procesamiento ultrarrápido.
     """
+    if save_to_db and claims.get("normalized_role") != "Admin":
+        raise HTTPException(
+            status_code=403,
+            detail="Solo el rol Administrador puede ejecutar detección masiva con persistencia (save_to_db=true).",
+        )
     try:
         return await dspace_service.count_missing_metadata_optimized(save_to_db=save_to_db, db=db, use_cache=use_cache)
     except Exception as e:

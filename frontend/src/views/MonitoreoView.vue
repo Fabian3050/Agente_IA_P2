@@ -119,6 +119,7 @@
 
         <div class="flex gap-2 ml-auto flex-wrap items-center">
           <button
+            v-if="isAdmin"
             @click="scanAndPopulateMissing"
             :disabled="scanningMissing || runningBatch || campaignStatus?.is_running"
             class="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white rounded-lg shadow-sm hover:opacity-95 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
@@ -131,6 +132,7 @@
           </button>
 
           <button
+            v-if="isAdmin"
             @click="runAgentOnAll"
             :disabled="runningBatch || scanningMissing || campaignStatus?.is_running"
             class="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white rounded-lg shadow-sm hover:opacity-95 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
@@ -225,6 +227,7 @@
               <td colspan="7" class="text-center py-12 text-slate-500 text-xs">
                 <p class="mb-3 text-slate-600 font-medium">No hay publicaciones registradas en la cola de monitoreo actualmente.</p>
                 <button
+                  v-if="isAdmin"
                   @click="scanAndPopulateMissing"
                   :disabled="scanningMissing"
                   class="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white rounded-lg shadow-sm hover:opacity-95 transition-all cursor-pointer disabled:opacity-50"
@@ -1092,6 +1095,7 @@ const toggleStatus = (opt: string) => {
 }
 
 const runAgentOnAll = async () => {
+  if (!isAdmin.value) return
   if (campaignStatus.value?.is_running) {
     alert('La campaña de enriquecimiento está actualmente en ejecución. El enriquecimiento masivo manual está pausado para no sobrecargar el sistema.')
     return
@@ -1181,6 +1185,7 @@ const exportSummary = () => {
 }
 
 const scanAndPopulateMissing = async () => {
+  if (!isAdmin.value) return
   if (campaignStatus.value?.is_running) {
     alert('La campaña de enriquecimiento está actualmente en ejecución. El escaneo de repositorio está temporalmente pausado.')
     return

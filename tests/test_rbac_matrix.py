@@ -2,6 +2,7 @@ import os
 import sys
 import unittest
 import uuid
+from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -158,6 +159,83 @@ class TestRBACMatrix(unittest.TestCase):
 
         # Admin SÍ puede ejecutar /v3/proposals/detect-missing
         self.assertEqual(self.client_ms4.post("/v3/proposals/detect-missing", json={"items": []}, headers=self.h_admin).status_code, 200)
+
+    def test_seg01_pending_fixes_and_extended_matrix(self):
+        # 1. Curador ejecuta detección masiva con persistencia -> 403
+        r_cur_persist = self.client_ms4.get("/dspace/count-missing?save_to_db=true", headers=self.h_curator)
+        self.assertEqual(r_cur_persist.status_code, 403)
+
+        # 2 y 3. count-missing con mock de DSpaceService: Curador sin persistencia -> 200, Admin con persistencia -> 200
+        dspace_router_mod = import_service_module("ms4_orchestrator", "api.dspace_router")
+        mock_dspace_svc = MagicMock()
+        mock_dspace_svc.count_missing_metadata_optimized = AsyncMock(
+            return_value={"total_items": 10, "total_sin_abstract": 2, "total_sin_doi": 1}
+        )
+        ms4_main = import_service_module("ms4_orchestrator", "main")
+        ms4_main.app.dependency_overrides[dspace_router_mod.get_dspace_service] = lambda: mock_dspace_svc
+        try:
+            r_cur_read = self.client_ms4.get("/dspace/count-missing?save_to_db=false", headers=self.h_curator)
+            self.assertEqual(r_cur_read.status_code, 200)
+
+            r_adm_persist = self.client_ms4.get("/dspace/count-missing?save_to_db=true", headers=self.h_admin)
+            self.assertEqual(r_adm_persist.status_code, 200)
+        finally:
+            ms4_main.app.dependency_overrides.pop(dspace_router_mod.get_dspace_service, None)
+
+        # 4. Curador ejecuta verificación previa a la carga -> 403
+        r_cur_precheck = self.client_ms4.post("/batches/test_batch.csv/pre-import-check", headers=self.h_curator)
+        self.assertEqual(r_cur_precheck.status_code, 403)
+
+        # 5 y 6. Curador y Académico consultan auditoría de una publicación -> 403
+        ms3_main = import_service_module("ms3_auth", "main")
+        client_ms3 = TestClient(ms3_main.app)
+        self.assertEqual(client_ms3.get(f"/audit/{self.prop_a.id}", headers=self.h_curator).status_code, 403)
+        self.assertEqual(client_ms3.get(f"/audit/{self.prop_a.id}", headers=self.h_acad_a).status_code, 403)
+
+        # 7 y 8. Usuario sin token ejecuta /pipeline/{id} y /curate/{id} -> 401
+        self.assertEqual(self.client_ms4.post(f"/pipeline/{self.prop_a.id}").status_code, 401)
+        self.assertEqual(
+            self.client_ms4.post(
+                f"/curate/{self.prop_a.id}",
+                json={"user_id": str(uuid.uuid4()), "decision": "Aprobar"},
+            ).status_code,
+            401,
+        )
+
+        # 9. Curador ejecuta curaduría autorizada (/curate/{id}) -> 200
+        st_rev = self.db.query(Status).filter(Status.name == ProposalStatus.EN_REVISION).first()
+        it_rev = DSpaceItem(uuid_dspace="uuid-cur-rev", title="Pub Rev", doi="10.1/rev")
+        self.db.add(it_rev)
+        self.db.flush()
+        prop_rev = EnrichmentProposal(id_dspace_item=it_rev.id, id_status=st_rev.id, proposal_number=1, is_active=True)
+        self.db.add(prop_rev)
+        self.db.commit()
+        r_curate = self.client_ms4.post(
+            f"/curate/{prop_rev.id}",
+            json={"user_id": str(uuid.uuid4()), "decision": "Aprobar"},
+            headers=self.h_curator,
+        )
+        self.assertEqual(r_curate.status_code, 200)
+
+        # 10. Administrador consulta auditoría (/audit/ y /audit/{id}) -> 200
+        ms3_base = import_service_module("ms3_auth", "common.database").Base
+        import_service_module("ms3_auth", "models")
+        ms3_engine = create_sqlite_test_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        MS3SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=ms3_engine)
+        ms3_base.metadata.create_all(bind=ms3_engine)
+        ms3_db = MS3SessionLocal()
+        ms3_get_db = import_service_module("ms3_auth", "common.database").get_db
+        ms3_main.app.dependency_overrides[ms3_get_db] = lambda: ms3_db
+        try:
+            self.assertEqual(client_ms3.get("/audit/", headers=self.h_admin).status_code, 200)
+            self.assertEqual(client_ms3.get(f"/audit/{self.prop_a.id}", headers=self.h_admin).status_code, 200)
+        finally:
+            ms3_main.app.dependency_overrides.pop(ms3_get_db, None)
+            ms3_db.close()
 
 
 if __name__ == "__main__":
