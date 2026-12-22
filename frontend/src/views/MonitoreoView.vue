@@ -1192,7 +1192,7 @@ const scanAndPopulateMissing = async () => {
   }
   scanningMissing.value = true
   try {
-    const res = await proposalService.getCountMissing(true)
+    const res = await proposalService.getCountMissing(true, false)
     if (res) {
       const guardado = res.db_guardado
       const nuevos = guardado?.nuevos_en_cola ?? 0
@@ -1204,7 +1204,13 @@ const scanAndPopulateMissing = async () => {
       mensaje += `• Publicaciones con campos incompletos detectadas: ${totalCandidatos}\n`
       if (guardado) {
         mensaje += `• Nuevos elementos guardados en la cola de enriquecimiento: ${nuevos}\n`
-        mensaje += `• Elementos que ya existían en la cola: ${existentes}`
+        mensaje += `• Elementos que ya existían en la cola: ${existentes}\n`
+        if (guardado.identidades_autoria_actualizadas != null) {
+          mensaje += `• Identidades de autoría institucional actualizadas: ${guardado.identidades_autoria_actualizadas}\n`
+        }
+        if (guardado.indice_personas_disponible === false) {
+          mensaje += 'No se pudo consultar el catálogo Person; solo se indexaron autoridades ORCID explícitas en las publicaciones.'
+        }
       }
 
       // Registrar trazabilidad inmutable del monitoreo en MS3

@@ -2,6 +2,7 @@ import os
 import sys
 import unittest
 import uuid
+from datetime import datetime, timedelta
 from contextlib import contextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi.testclient import TestClient
@@ -21,6 +22,9 @@ ProposalStatus = _ms4_models.ProposalStatus
 DSpaceItem = _ms4_models.DSpaceItem
 EnrichmentProposal = _ms4_models.EnrichmentProposal
 FieldProposal = _ms4_models.FieldProposal
+DSpacePublicationAuthor = _ms4_models.DSpacePublicationAuthor
+ORCID_A = "0000-0002-1825-0097"
+ORCID_B = "0000-0001-5109-3700"
 seed_statuses = import_service_module("ms4_orchestrator", "services.seed_service").seed_statuses
 create_signed_jwt = import_service_module("ms4_orchestrator", "common.rbac").create_signed_jwt
 
@@ -39,7 +43,7 @@ class TestRBACMatrix(unittest.TestCase):
 
         st_dub = self.db.query(Status).filter(Status.name == ProposalStatus.COINCIDENCIA_DUDOSA).first()
         # Publicación del Académico A
-        it_a = DSpaceItem(uuid_dspace="uuid-acad-a", title="Pub A", doi="10.1/a")
+        it_a = DSpaceItem(uuid_dspace=str(uuid.uuid4()), title="Pub A", doi="10.1/a")
         self.db.add(it_a)
         self.db.flush()
         self.prop_a = EnrichmentProposal(id_dspace_item=it_a.id, id_status=st_dub.id, proposal_number=1, is_active=True)
@@ -48,11 +52,11 @@ class TestRBACMatrix(unittest.TestCase):
         self.db.add(FieldProposal(
             id_proposal=self.prop_a.id,
             field_name="metadatos_recuperados",
-            proposed_value='{"orcid": "0000-0001-1111-1111"}',
+            proposed_value='{"orcid": "0000-0002-1825-0097"}',
         ))
 
         # Publicación del Académico B
-        it_b = DSpaceItem(uuid_dspace="uuid-acad-b", title="Pub B", doi="10.1/b")
+        it_b = DSpaceItem(uuid_dspace=str(uuid.uuid4()), title="Pub B", doi="10.1/b")
         self.db.add(it_b)
         self.db.flush()
         self.prop_b = EnrichmentProposal(id_dspace_item=it_b.id, id_status=st_dub.id, proposal_number=1, is_active=True)
@@ -61,8 +65,15 @@ class TestRBACMatrix(unittest.TestCase):
         self.db.add(FieldProposal(
             id_proposal=self.prop_b.id,
             field_name="metadatos_recuperados",
-            proposed_value='{"orcid": "0000-0002-2222-2222"}',
+            proposed_value='{"orcid": "0000-0001-5109-3700", "abstract": "Mención 0000-0002-1825-0097"}',
         ))
+        self.uuid_a, self.uuid_b = it_a.uuid_dspace, it_b.uuid_dspace
+        self.db.add_all([
+            DSpacePublicationAuthor(id_dspace_item=it_a.id, identity_type="orcid",
+                                   identity_value=ORCID_A, verified_at=datetime.utcnow()),
+            DSpacePublicationAuthor(id_dspace_item=it_b.id, identity_type="orcid",
+                                   identity_value=ORCID_B, verified_at=datetime.utcnow()),
+        ])
         self.db.commit()
 
         self.ms4_main = import_service_module("ms4_orchestrator", "main")
@@ -72,7 +83,16 @@ class TestRBACMatrix(unittest.TestCase):
 
         self.h_admin = {"Authorization": f"Bearer {create_signed_jwt('Admin')}"}
         self.h_curator = {"Authorization": f"Bearer {create_signed_jwt('Curador_VRIIC')}"}
-        self.h_acad_a = {"Authorization": f"Bearer {create_signed_jwt('Academico', orcid='0000-0001-1111-1111')}"}
+        self.h_acad_a = {"Authorization": f"Bearer {create_signed_jwt('Academico', orcid=ORCID_A)}"}
+        self.h_acad_b = {"Authorization": f"Bearer {create_signed_jwt('Academico', orcid=ORCID_B)}"}
+        self.dspace_service = MagicMock()
+        self.dspace_service.get_fresh_author_metadata = AsyncMock(side_effect=lambda uid: {
+            "dc.contributor.author.orcid": [
+                {"value": ORCID_A if uid == self.uuid_a else ORCID_B}
+            ],
+        })
+        self.dspace_mod = import_service_module("ms4_orchestrator", "api.dspace_router")
+        self.ms4_main.app.dependency_overrides[self.dspace_mod.get_dspace_service] = lambda: self.dspace_service
 
     def tearDown(self):
         self.ms4_main.app.dependency_overrides.clear()
@@ -158,6 +178,90 @@ class TestRBACMatrix(unittest.TestCase):
         with self.ms3_client() as client:
             check(client, "ms3")
 
+    def test_seg05_all_academic_reads_use_same_author_index(self):
+        for headers, expected in ((self.h_acad_a, self.prop_a.id), (self.h_acad_b, self.prop_b.id)):
+            with self.subTest(proposal=expected):
+                r = self.client_ms4.get("/dspace/enrichment-queue?size=1", headers=headers)
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(r.json()["total"], 1)
+                self.assertEqual(r.json()["items"][0]["id"], str(expected))
+                stats = self.client_ms4.get("/dspace/enrichment-queue/stats", headers=headers)
+                self.assertEqual(stats.json()["total_en_cola"], 1)
+                dashboard = self.client_ms4.get("/dspace/dashboard-stats", headers=headers)
+                self.assertEqual(dashboard.json()["total_publicaciones_propias"], 1)
+                pending = self.client_ms4.get(f"/dspace/validation-records?orcid={ORCID_B}", headers=headers)
+                self.assertEqual([row["id"] for row in pending.json()], [str(expected)])
+        for invalid in (None, "%", "0000-0002-1825-0098", ORCID_A + "extra"):
+            headers = {"Authorization": f"Bearer {create_signed_jwt('Academico', orcid=invalid)}"}
+            self.assertEqual(self.client_ms4.get("/dspace/enrichment-queue", headers=headers).json()["total"], 0)
+            self.assertEqual(self.client_ms4.get("/dspace/dashboard-stats", headers=headers).json()["total_publicaciones_propias"], 0)
+            self.assertEqual(self.client_ms4.get("/dspace/validation-records", headers=headers).json(), [])
+            self.assertEqual(self.client_ms4.post(f"/dspace/validation-records/{self.prop_a.id}/validate", headers=headers).status_code, 403)
+        for headers in (self.h_admin, self.h_curator):
+            self.assertEqual(self.client_ms4.get("/dspace/enrichment-queue", headers=headers).json()["total"], 2)
+
+    def test_seg05_validation_ownership_live_and_session_actor(self):
+        from common.rbac import verify_jwt_token
+        for identifier in (self.prop_b.id, self.uuid_b, uuid.uuid4()):
+            response = self.client_ms4.post(f"/dspace/validation-records/{identifier}/validate", headers=self.h_acad_a)
+            self.assertEqual(response.status_code, 403)
+        self.dspace_service.get_fresh_author_metadata.assert_not_awaited()
+
+        # La autoría eliminada de DSpace tras indexación impide validar.
+        self.dspace_service.get_fresh_author_metadata.side_effect = None
+        self.dspace_service.get_fresh_author_metadata.return_value = {"dc.contributor.author.orcid": [{"value": ORCID_B}]}
+        response = self.client_ms4.post(f"/dspace/validation-records/{self.prop_a.id}/validate", headers=self.h_acad_a)
+        self.assertEqual(response.status_code, 403)
+        self.db.refresh(self.prop_a)
+        self.assertEqual(self.prop_a.status.name, ProposalStatus.COINCIDENCIA_DUDOSA)
+        self.dspace_service.get_fresh_author_metadata.side_effect = RuntimeError("DSpace no disponible")
+        self.assertEqual(self.client_ms4.post(f"/dspace/validation-records/{self.prop_a.id}/validate", headers=self.h_acad_a).status_code, 503)
+        self.dspace_service.get_fresh_author_metadata.side_effect = None
+        self.dspace_service.get_fresh_author_metadata.return_value = {"dc.contributor.author.orcid": [{"value": ORCID_A}]}
+        client = import_service_module("ms4_orchestrator", "clients.ms_clients")
+        with patch.object(client.MS3Client, "record_audit_sync") as audit:
+            r = self.client_ms4.post(
+                f"/dspace/validation-records/{self.uuid_a}/validate?user_id={uuid.uuid4()}",
+                headers=self.h_acad_a,
+            )
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(audit.call_args.kwargs["user_id"], verify_jwt_token(
+                self.h_acad_a["Authorization"].split()[1])["sub"])
+        self.assertEqual(self.client_ms4.post(
+            f"/dspace/validation-records/{self.prop_a.id}/validate", headers=self.h_acad_a
+        ).status_code, 409)
+
+    def test_seg05_expired_index_and_person_relationship(self):
+        self.db.query(DSpacePublicationAuthor).filter(
+            DSpacePublicationAuthor.id_dspace_item == self.prop_a.id_dspace_item
+        ).update({"verified_at": datetime.utcnow()-timedelta(hours=25)})
+        self.db.commit()
+        self.assertEqual(self.client_ms4.get("/dspace/enrichment-queue", headers=self.h_acad_a).json()["total"], 0)
+        self.assertEqual(self.client_ms4.post(f"/dspace/validation-records/{self.prop_a.id}/validate", headers=self.h_acad_a).status_code, 403)
+
+        from services.publication_access import replace_author_index
+        person = str(uuid.uuid4())
+        replace_author_index(self.db, {self.uuid_a: {("person", person)},
+                                      self.uuid_b: {("orcid", ORCID_B)}}, datetime.utcnow(),
+                             {person: ORCID_A})
+        self.db.commit()
+        self.assertEqual(self.client_ms4.get("/dspace/enrichment-queue", headers=self.h_acad_a).json()["total"], 1)
+        self.dspace_service.get_fresh_author_metadata.side_effect = lambda uid: (
+            {"dc.contributor.author": [{"value": "Autor", "authority": person, "confidence": 600}]}
+            if uid == self.uuid_a else {"person.identifier.orcid": [{"value": ORCID_A}]}
+        )
+        with patch.object(import_service_module("ms4_orchestrator", "clients.ms_clients").MS3Client, "record_audit_sync"):
+            self.assertEqual(self.client_ms4.post(
+                f"/dspace/validation-records/{self.prop_a.id}/validate", headers=self.h_acad_a
+            ).status_code, 200)
+        # Una instantánea más antigua no puede restituir asociaciones eliminadas.
+        replace_author_index(self.db, {}, datetime.utcnow())
+        self.db.commit()
+        replace_author_index(self.db, {self.uuid_a: {("orcid", ORCID_A)}},
+                             datetime.utcnow()-timedelta(hours=1))
+        self.db.commit()
+        self.assertEqual(self.db.query(DSpacePublicationAuthor).count(), 0)
+
     def test_ms4_rbac_matrix_permissions(self):
         # 1. Sin token -> 401 Unauthorized
         self.assertEqual(self.client_ms4.get("/dspace/dashboard-stats").status_code, 401)
@@ -169,7 +273,7 @@ class TestRBACMatrix(unittest.TestCase):
         self.assertEqual(r_dash_acad.json()["total_publicaciones_propias"], 1)
 
         # 3. Consultar publicaciones y validar propias (Académico solo ve/valida las suyas)
-        r_val_acad = self.client_ms4.get("/dspace/validation-records?orcid=0000-0002-2222-2222", headers=self.h_acad_a)
+        r_val_acad = self.client_ms4.get(f"/dspace/validation-records?orcid={ORCID_B}", headers=self.h_acad_a)
         self.assertEqual(r_val_acad.status_code, 200)
         # Aunque intentó spoofear orcid de B, el servidor fuerza su propio ORCID (A)
         self.assertEqual(len(r_val_acad.json()), 1)
@@ -178,7 +282,8 @@ class TestRBACMatrix(unittest.TestCase):
         # Académico NO puede validar publicación de B (403), pero SÍ la suya (200)
         r_val_b = self.client_ms4.post(f"/dspace/validation-records/{self.prop_b.id}/validate", headers=self.h_acad_a)
         self.assertEqual(r_val_b.status_code, 403)
-        r_val_a = self.client_ms4.post(f"/dspace/validation-records/{self.prop_a.id}/validate", headers=self.h_acad_a)
+        with patch.object(import_service_module("ms4_orchestrator", "clients.ms_clients").MS3Client, "record_audit_sync"):
+            r_val_a = self.client_ms4.post(f"/dspace/validation-records/{self.prop_a.id}/validate", headers=self.h_acad_a)
         self.assertEqual(r_val_a.status_code, 200)
 
         # 4. Académico NO puede modificar, aprobar, rechazar, reprocesar, enriquecer ni exportar CSV (403)
@@ -260,7 +365,7 @@ class TestRBACMatrix(unittest.TestCase):
             r_adm_persist = self.client_ms4.get("/dspace/count-missing?save_to_db=true", headers=self.h_admin)
             self.assertEqual(r_adm_persist.status_code, 200)
         finally:
-            ms4_main.app.dependency_overrides.pop(dspace_router_mod.get_dspace_service, None)
+            ms4_main.app.dependency_overrides[dspace_router_mod.get_dspace_service] = lambda: self.dspace_service
 
         # 4. Curador ejecuta verificación previa a la carga -> 403
         r_cur_precheck = self.client_ms4.post("/batches/test_batch.csv/pre-import-check", headers=self.h_curator)

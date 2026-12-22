@@ -76,6 +76,40 @@ class DSpaceItem(Base):
     )
 
 
+    author_identities = relationship(
+        "DSpacePublicationAuthor", back_populates="dspace_item",
+        cascade="all, delete-orphan",
+    )
+
+
+class DSpacePublicationAuthor(Base):
+    """Asociación de autoría verificada en DSpace, no editable por curaduría."""
+    __tablename__ = "dspace_publication_author"
+    __table_args__ = (
+        CheckConstraint("identity_type IN ('orcid', 'person')", name="ck_author_identity_type"),
+        Index("ix_dspace_author_lookup", "identity_type", "identity_value", "verified_at"),
+        {"schema": "ms4_orchestrator", "extend_existing": True},
+    )
+
+    id_dspace_item = Column(
+        Uuid, ForeignKey("ms4_orchestrator.dspace_item.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    identity_type = Column(String(10), primary_key=True)
+    identity_value = Column(String(36), primary_key=True)
+    source_person_uuid = Column(String(36), nullable=True)
+    verified_at = Column(DateTime, nullable=False)
+    dspace_item = relationship("DSpaceItem", back_populates="author_identities")
+
+
+class DSpaceAuthorIndexSnapshot(Base):
+    """Marca temporal persistente del último escaneo completo (fila única)."""
+    __tablename__ = "dspace_author_index_snapshot"
+    __table_args__ = {"schema": "ms4_orchestrator", "extend_existing": True}
+    id = Column(Integer, primary_key=True)
+    verified_at = Column(DateTime, nullable=False)
+
+
 class EnrichmentProposal(Base):
     __tablename__ = "enrichment_proposal"
     __table_args__ = (

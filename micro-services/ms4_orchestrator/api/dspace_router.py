@@ -4,6 +4,10 @@ from typing import Optional
 from datetime import datetime
 
 from services.dspace_service import DSpaceService
+from services.publication_access import scope_publications, filter_by_author_orcid, linked_person_for_academic
+from services.publication_identity import (
+    normalize_orcid, matches_academic_authorship, extract_author_identities, extract_person_orcid,
+)
 from common.database import get_db
 from common.rbac import require_admin, require_curator_or_admin, require_any_authenticated
 from models import (
@@ -162,16 +166,7 @@ def get_enrichment_queue(
     """
     from sqlalchemy import or_
     query = db.query(EnrichmentProposal).join(DSpaceItem).join(Status)
-    if claims.get("normalized_role") == "Academico":
-        user_orcid = str(claims.get("orcid") or "").strip()
-        if not user_orcid:
-            return {"total": 0, "page": page, "size": size, "items": []}
-        query = query.filter(
-            EnrichmentProposal.field_proposals.any(
-                (FieldProposal.field_name == "metadatos_recuperados") &
-                (FieldProposal.proposed_value.ilike(f"%{user_orcid}%"))
-            )
-        )
+    query = scope_publications(query, claims)
     if estado:
         estados_list = [e.strip().upper() for e in estado.split(",") if e.strip()] if "," in estado else [estado.strip().upper()]
         v4_states = []
@@ -239,21 +234,11 @@ def get_enrichment_queue_stats(
     """
     from sqlalchemy import func
     if claims.get("normalized_role") == "Academico":
-        user_orcid = str(claims.get("orcid") or "").strip()
-        if not user_orcid:
-            return {"total_en_cola": 0, "por_estado": {}, "limited_view": True}
-        q = (
+        q = scope_publications(
             db.query(Status.name, func.count(EnrichmentProposal.id))
-            .join(EnrichmentProposal, EnrichmentProposal.id_status == Status.id)
-            .filter(
-                EnrichmentProposal.field_proposals.any(
-                    (FieldProposal.field_name == "metadatos_recuperados") &
-                    (FieldProposal.proposed_value.ilike(f"%{user_orcid}%"))
-                )
-            )
-            .group_by(Status.name)
-            .all()
-        )
+            .join(EnrichmentProposal, EnrichmentProposal.id_status == Status.id),
+            claims,
+        ).group_by(Status.name).all()
         por_estado = {}
         total = 0
         for st_name, count in q:
@@ -298,26 +283,18 @@ def get_dashboard_stats(
     from datetime import datetime, timedelta
 
     if claims.get("normalized_role") == "Academico":
-        user_orcid = str(claims.get("orcid") or "").strip()
+        user_orcid = normalize_orcid(claims.get("orcid"))
         por_estado = {}
         total_propias = 0
-        if user_orcid:
-            q_acad = (
-                db.query(Status.name, func.count(EnrichmentProposal.id))
-                .join(EnrichmentProposal, EnrichmentProposal.id_status == Status.id)
-                .filter(
-                    EnrichmentProposal.field_proposals.any(
-                        (FieldProposal.field_name == "metadatos_recuperados") &
-                        (FieldProposal.proposed_value.ilike(f"%{user_orcid}%"))
-                    )
-                )
-                .group_by(Status.name)
-                .all()
-            )
-            for st_name, count in q_acad:
-                ui_name = V4_TO_UI_ESTADO.get(st_name, st_name)
-                por_estado[ui_name] = por_estado.get(ui_name, 0) + count
-                total_propias += count
+        q_acad = scope_publications(
+            db.query(Status.name, func.count(EnrichmentProposal.id))
+            .join(EnrichmentProposal, EnrichmentProposal.id_status == Status.id),
+            claims,
+        ).group_by(Status.name).all()
+        for st_name, count in q_acad:
+            ui_name = V4_TO_UI_ESTADO.get(st_name, st_name)
+            por_estado[ui_name] = por_estado.get(ui_name, 0) + count
+            total_propias += count
         return {
             "limited_view": True,
             "orcid": user_orcid or None,
@@ -847,25 +824,8 @@ def get_reports_analytics(
         "period_label": period_label
     }
 
-@router.get("/validation-records")
-def get_validation_records(
-    orcid: Optional[str] = Query(None, description="ORCID del investigador para filtrar publicaciones"),
-    db: Session = Depends(get_db),
-    claims: dict = Depends(require_any_authenticated),
-):
-    """
-    Retorna los registros que requieren validación manual debido a que están en
-    COINCIDENCIA_DUDOSA o su match_score en candidate_match es menor al 80% (0.8).
-    Si el usuario es Académico, fuerza el filtrado estricto por su ORCID del token JWT.
-    """
+def _validation_candidate_scores(db):
     from sqlalchemy import text
-    from sqlalchemy.orm import joinedload, selectinload
-
-    if claims.get("normalized_role") == "Academico":
-        orcid = str(claims.get("orcid") or "").strip()
-        if not orcid:
-            return []
-
     scores_by_uuid = {}
     try:
         low_candidates_raw = db.execute(text(
@@ -893,7 +853,50 @@ def get_validation_records(
             db.rollback()
             print(f"[ValidationRecords] Advertencia fallback candidate_match (id_item_enrichment): {e_cm2}")
 
-    items = (
+    return scores_by_uuid
+
+
+def _validation_score(prop, d, scores):
+    uid = d.get("dspace_uuid") or str(prop.id)
+    score = scores.get(str(prop.id)) or scores.get(uid)
+    rec = d.get("metadatos_recuperados")
+    if score is None and isinstance(rec, dict):
+        try:
+            ms = float(rec.get("max_score", 0.0) or 0.0)
+            if ms > 0.0:
+                score = ms
+        except (ValueError, TypeError):
+            pass
+    return score
+
+
+def _is_pending_validation(prop, score):
+    return bool(prop.is_active and prop.status and (
+        prop.status.name == ProposalStatus.COINCIDENCIA_DUDOSA
+        or (prop.status.name in (ProposalStatus.EN_RECUPERACION, ProposalStatus.EN_CLASIFICACION)
+            and score is not None and 0.0 < score < 0.8)
+    ))
+
+
+@router.get("/validation-records")
+def get_validation_records(
+    orcid: Optional[str] = Query(None, description="ORCID del investigador para filtrar publicaciones"),
+    db: Session = Depends(get_db),
+    claims: dict = Depends(require_any_authenticated),
+):
+    """
+    Retorna los registros que requieren validación manual debido a que están en
+    COINCIDENCIA_DUDOSA o su match_score en candidate_match es menor al 80% (0.8).
+    Si el usuario es Académico, fuerza el filtrado estricto por su ORCID del token JWT.
+    """
+    from sqlalchemy.orm import joinedload, selectinload
+    is_academic = claims.get("normalized_role") == "Academico"
+    if is_academic and not normalize_orcid(claims.get("orcid")):
+        return []
+
+    scores_by_uuid = _validation_candidate_scores(db)
+
+    query = (
         db.query(EnrichmentProposal)
         .options(
             joinedload(EnrichmentProposal.dspace_item),
@@ -908,44 +911,23 @@ def get_validation_records(
             ProposalStatus.EXPORTADA, ProposalStatus.CERRADA,
             ProposalStatus.DETECTADA, ProposalStatus.RECHAZADA, ProposalStatus.INVALIDADA
         ]))
-        .all()
     )
+
+    query = scope_publications(query, claims)
+    if not is_academic and orcid:
+        query = filter_by_author_orcid(query, orcid)
+    items = query.all()
 
     validation_items = []
     for prop in items:
         d = proposal_to_queue_dict(prop)
-        uid = d.get("dspace_uuid") or str(prop.id)
-        score = scores_by_uuid.get(str(prop.id)) or scores_by_uuid.get(uid)
-
         rec = d.get("metadatos_recuperados") if isinstance(d.get("metadatos_recuperados"), dict) else {}
-        if score is None and rec.get("max_score") is not None:
-            ms = float(rec.get("max_score", 0.0) or 0.0)
-            if ms > 0.0:
-                score = ms
-
-        is_doubtful_status = bool(prop.status and prop.status.name == ProposalStatus.COINCIDENCIA_DUDOSA)
-        is_pending = is_doubtful_status or (score is not None and 0.0 < score < 0.8)
-
-        if is_pending:
-            item_orcid = rec.get("orcid") or rec.get("author_orcid")
-            if not item_orcid and isinstance(rec.get("authors"), list):
-                for a in rec.get("authors"):
-                    if isinstance(a, dict) and a.get("orcid"):
-                        item_orcid = a.get("orcid")
-                        break
-
-            if orcid:
-                target_orcid = orcid.strip().lower()
-                matches_orcid = False
-                if item_orcid and target_orcid in str(item_orcid).lower():
-                    matches_orcid = True
-                elif target_orcid in str(rec).lower():
-                    matches_orcid = True
-                elif target_orcid in str(d.get("titulo") or "").lower() or target_orcid in str(d.get("doi") or "").lower():
-                    matches_orcid = True
-
-                if not matches_orcid:
-                    continue
+        score = _validation_score(prop, d, scores_by_uuid)
+        if _is_pending_validation(prop, score):
+            # Mostrar el ORCID de sesión al académico; nunca usar el recuperado para autorizar.
+            item_orcid = normalize_orcid(claims.get("orcid")) if is_academic else (
+                normalize_orcid(rec.get("orcid")) or normalize_orcid(rec.get("author_orcid"))
+            )
 
             confianza_pct = int(round((score or 0.5) * 100))
             campos = []
@@ -995,30 +977,63 @@ def get_validation_records(
     return validation_items
 
 @router.post("/validation-records/{item_id}/validate")
-def validate_record(
+async def validate_record(
     item_id: str,
-    user_id: Optional[str] = Query(None, description="ID del usuario que realiza la validación"),
+    user_id: Optional[str] = Query(None, description="Identificador legado (no autoriza la operación)"),
     db: Session = Depends(get_db),
     claims: dict = Depends(require_any_authenticated),
+    dspace_service: DSpaceService = Depends(get_dspace_service),
 ):
-    """
-    Aprueba manualmente la validación de un registro, marcándolo como ENRIQUECIDO (En_revision).
-    Si el rol es Académico, verifica que la publicación corresponda a su ORCID.
-    """
-    item = find_proposal_by_identifier(db, item_id)
-    if not item:
-        raise HTTPException(status_code=404, detail=f"No se encontró el registro con ID {item_id}")
-
-    if claims.get("normalized_role") == "Academico":
-        user_orcid = str(claims.get("orcid") or "").strip().lower()
+    """Valida una publicación propia solo con autoría institucional comprobada."""
+    is_academic = claims.get("normalized_role") == "Academico"
+    if is_academic:
+        # Resolver tanto ID de propuesta como UUID de DSpace dentro del ámbito autorizado.
+        import uuid
+        query = scope_publications(db.query(EnrichmentProposal), claims)
+        try:
+            proposal_id = uuid.UUID(item_id)
+        except (ValueError, TypeError, AttributeError):
+            proposal_id = None
+        item = query.filter(EnrichmentProposal.id == proposal_id).first() if proposal_id else None
+        if item is None:
+            item = query.join(DSpaceItem).filter(DSpaceItem.uuid_dspace == item_id).first()
+        if item is None:
+            # Misma respuesta para inexistente y fuera de ámbito.
+            raise HTTPException(status_code=403, detail="No dispone de acceso a esta publicación")
+        if not item.dspace_item:
+            raise HTTPException(status_code=403, detail="No dispone de acceso a esta publicación")
+        # Verificación actual en DSpace antes de cualquier cambio de estado.
+        proposal_id = item.id
+        dspace_uuid = item.dspace_item.uuid_dspace
+        linked_person = linked_person_for_academic(db, item.id_dspace_item, claims)
+        try:
+            metadata = await dspace_service.get_fresh_author_metadata(dspace_uuid)
+            matches = matches_academic_authorship(claims, metadata)
+            if not matches and linked_person and ("person", linked_person) in extract_author_identities(metadata):
+                person_metadata = await dspace_service.get_fresh_author_metadata(linked_person)
+                matches = extract_person_orcid(person_metadata) == normalize_orcid(claims.get("orcid"))
+        except Exception:
+            raise HTTPException(status_code=503, detail="No se pudo comprobar la autoría institucional")
+        if not matches:
+            raise HTTPException(status_code=403, detail="No dispone de acceso a esta publicación")
+        # Recuperar puntajes antes de adquirir el bloqueo de fila (el fallback puede hacer rollback).
+        scores = _validation_candidate_scores(db) if item.status and item.status.name != ProposalStatus.COINCIDENCIA_DUDOSA else {}
+        db.expire_all()
+        item = scope_publications(db.query(EnrichmentProposal), claims).filter(
+            EnrichmentProposal.id == proposal_id
+        ).with_for_update().first()
+        if item is None or not item.dspace_item or item.dspace_item.uuid_dspace != dspace_uuid:
+            raise HTTPException(status_code=403, detail="No dispone de acceso a esta publicación")
         d_check = proposal_to_queue_dict(item)
-        rec_check = d_check.get("metadatos_recuperados") if isinstance(d_check.get("metadatos_recuperados"), dict) else {}
-        if not user_orcid or user_orcid not in str(rec_check).lower():
-            raise HTTPException(
-                status_code=403,
-                detail="Acceso denegado: un Académico solo puede validar publicaciones asociadas a su propio ORCID.",
-            )
-    user_id = user_id or claims.get("sub")
+        if not _is_pending_validation(item, _validation_score(item, d_check, scores)):
+            raise HTTPException(status_code=409, detail="La publicación no está pendiente de validación")
+    else:
+        item = find_proposal_by_identifier(db, item_id)
+        if not item:
+            raise HTTPException(status_code=404, detail=f"No se encontró el registro con ID {item_id}")
+
+    # El actor de esta validación nunca puede ser suplantado mediante la query.
+    user_id = claims["sub"]
 
     set_proposal_status(db, item, ProposalStatus.EN_REVISION, "Validacion_manual")
     item.updated_at = datetime.utcnow()

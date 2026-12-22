@@ -68,10 +68,8 @@ export const proposalService = {
     return Array.isArray(res.data) ? res.data : []
   },
 
-  async validateRecord(itemId: string | number, userId?: string): Promise<any> {
-    const res = await ms4Client.post(`/dspace/validation-records/${itemId}/validate`, null, {
-      params: userId ? { user_id: userId } : undefined
-    })
+  async validateRecord(itemId: string | number): Promise<any> {
+    const res = await ms4Client.post(`/dspace/validation-records/${itemId}/validate`)
     return res.data
   },
 
@@ -115,7 +113,7 @@ export const proposalService = {
     try {
       const res = await ms4Client.get<any>('/dspace/count-missing', {
         params: { save_to_db: saveToDb, use_cache: useCache },
-        timeout: 120000
+        timeout: saveToDb && !useCache ? 180000 : 120000
       })
       return res.data
     } catch (err: any) {

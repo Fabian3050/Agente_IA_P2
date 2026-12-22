@@ -19,7 +19,7 @@
           <p class="text-[11px] text-blue-800">
             Mostrando exclusivamente las publicaciones pendientes de validación asociadas a su ORCID:
             <span class="font-mono font-semibold bg-white/90 px-2 py-0.5 rounded border border-blue-300 ml-1 select-all text-blue-900">
-              {{ user?.orcid || '0000-0001-9876-5432' }}
+              {{ user?.orcid || 'No asignado' }}
             </span>
           </p>
         </div>
@@ -104,12 +104,12 @@
               <td :colspan="tableHeaders.length" class="text-center py-12 text-slate-500 text-xs">
                 <p class="font-medium text-slate-600 mb-1">
                   {{ user?.role === 'Academico'
-                    ? `No se encontraron publicaciones pendientes de validación asociadas a su ORCID (${user?.orcid || '0000-0001-9876-5432'}).`
+                    ? `No se encontraron publicaciones pendientes de validación asociadas a su ORCID (${user?.orcid || 'No asignado'}).`
                     : 'No hay metadatos pendientes de validación técnica en este filtro.' }}
                 </p>
                 <p class="text-[11px] text-slate-400">
                   {{ user?.role === 'Academico'
-                    ? 'Cuando existan publicaciones con puntaje de coincidencia menor al 80% vinculadas a su identificador, aparecerán aquí para su validación.'
+                    ? 'Si no aparecen publicaciones propias, solicite a la VRIIC verificar su ORCID y actualizar el índice de autoría institucional.'
                     : 'Los registros con coincidencia algorítmica menor al 80% aparecerán aquí para revisión manual.' }}
                 </p>
               </td>
@@ -577,9 +577,7 @@ const buildCamposLista = (p: any): string[] => {
 const loadProposals = async () => {
   loading.value = true
   try {
-    const isAcademico = props.user?.role === 'Academico'
-    const orcidParam = isAcademico && props.user?.orcid ? props.user.orcid : undefined
-    const list = await proposalService.getValidationRecords(orcidParam)
+    const list = await proposalService.getValidationRecords()
     if (list && list.length > 0) {
       validationRecords.value = list.map((p: any) => {
         const kws = parsedKeywords(p.palabras_clave)
@@ -671,8 +669,7 @@ const validateItem = async (item: any): Promise<boolean> => {
   processingId.value = item.id
   try {
     const targetId = item.rawId || item.fullId || item.id
-    const storedUser = authService.getStoredUser()
-    await proposalService.validateRecord(targetId, storedUser?.id)
+    await proposalService.validateRecord(targetId)
     showToast(`Registro #${item.id} validado y aprobado exitosamente como ENRIQUECIDO.`)
     await loadProposals()
     return true
