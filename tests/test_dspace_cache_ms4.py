@@ -417,7 +417,7 @@ class TestDSpaceCacheMS4(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ws_out.cell(6, 2).value, "u-2")
         self.assertEqual(ws_out.cell(6, 9).value, "ODS 3")
 
-        # Verificar endpoint POST /dspace/classify-excel con cuerpo binario y desde raíz del proyecto
+        # Verificar endpoint POST /dspace/classify-excel con cuerpo binario y desde directorio de evaluación autorizado
         with patch.object(EnrichmentService, "classify_excel_template", new=AsyncMock(return_value=out_bytes)):
             create_signed_jwt = import_service_module("ms4_orchestrator", "common.rbac").create_signed_jwt
             client = TestClient(ms4_main.app, headers={"Authorization": f"Bearer {create_signed_jwt('Admin')}"})
@@ -432,7 +432,7 @@ class TestDSpaceCacheMS4(unittest.IsolatedAsyncioTestCase):
             sample_path = os.path.join(self.test_cache_dir, "muestra_test.xlsx")
             with open(sample_path, "wb") as f_s:
                 f_s.write(in_bytes)
-            with patch.dict(os.environ, {"PROJECT_ROOT_DIR": self.test_cache_dir}):
+            with patch.dict(os.environ, {"EVALUATION_DIR": self.test_cache_dir}):
                 resp2 = client.post("/dspace/classify-excel?input_filename=muestra_test.xlsx&overwrite=true")
                 self.assertEqual(resp2.status_code, 200)
                 self.assertEqual(resp2.content, out_bytes)

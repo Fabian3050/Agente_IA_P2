@@ -20,6 +20,7 @@ from common.session_jwt import issue_session_token, verify_session_token
 
 from config import auth_config
 from models import User, Role
+from services.session_service import identity_snapshot, revoke_user_sessions
 
 logger = logging.getLogger(__name__)
 
@@ -584,7 +585,6 @@ class OIDCService:
         user = user_by_sub or user_by_email
         if user:
             user = db.query(User).filter(User.id == user.id).with_for_update().populate_existing().first()
-        from services.session_service import identity_snapshot, revoke_user_sessions
         previous_identity = identity_snapshot(user) if user else None
 
         if not user:

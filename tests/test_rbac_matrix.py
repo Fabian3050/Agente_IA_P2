@@ -220,15 +220,17 @@ class TestRBACMatrix(unittest.TestCase):
         self.assertEqual(self.client_ms4.post(f"/dspace/validation-records/{self.prop_a.id}/validate", headers=self.h_acad_a).status_code, 503)
         self.dspace_service.get_fresh_author_metadata.side_effect = None
         self.dspace_service.get_fresh_author_metadata.return_value = {"dc.contributor.author.orcid": [{"value": ORCID_A}]}
-        client = import_service_module("ms4_orchestrator", "clients.ms_clients")
-        with patch.object(client.MS3Client, "record_audit_sync") as audit:
-            r = self.client_ms4.post(
-                f"/dspace/validation-records/{self.uuid_a}/validate?user_id={uuid.uuid4()}",
-                headers=self.h_acad_a,
-            )
-            self.assertEqual(r.status_code, 200)
-            self.assertEqual(audit.call_args.kwargs["user_id"], verify_jwt_token(
-                self.h_acad_a["Authorization"].split()[1])["sub"])
+        r = self.client_ms4.post(
+            f"/dspace/validation-records/{self.uuid_a}/validate?user_id={uuid.uuid4()}",
+            headers=self.h_acad_a,
+        )
+        self.assertEqual(r.status_code, 200)
+        OutboxEvent = _ms4_models.OutboxEvent
+        audit = self.db.query(OutboxEvent).filter(OutboxEvent.status == "Pendiente").one()
+        self.assertEqual(audit.payload["user_id"], verify_jwt_token(
+            self.h_acad_a["Authorization"].split()[1])["sub"])
+        self.assertEqual(audit.payload["action"], "Validar")
+        self.assertEqual(audit.payload["proposal_id"], str(self.prop_a.id))
         self.assertEqual(self.client_ms4.post(
             f"/dspace/validation-records/{self.prop_a.id}/validate", headers=self.h_acad_a
         ).status_code, 409)

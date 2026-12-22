@@ -563,7 +563,13 @@ class TestMS3OIDC(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             created_prod = seed_initial_users(self.db)
         self.assertEqual(created_prod, 0)
-        self.assertEqual(self.db.query(User).count(), 0)
+        # No login-capable defaults; the fixed disabled technical actor is necessary
+        # for attributable scheduled audit events.
+        self.assertEqual(self.db.query(User).count(), 1)
+        system = self.db.query(User).one()
+        self.assertFalse(system.is_active)
+        self.assertEqual(system.approval_status, "REJECTED")
+        self.assertEqual(str(system.id), "00000000-0000-4000-8000-000000000001")
         self.assertIsNotNone(role_admin)
 
     def test_18_unknown_or_missing_approval_status_denied(self):
@@ -713,7 +719,8 @@ class TestSessionLifecycle(unittest.TestCase):
     def test_persisted_session_revocation_and_reactivation(self):
         from common.session_jwt import verify_session_token
         from fastapi import HTTPException
-        from services.session_service import register_session, resolve_session, revoke_user_sessions
+        service = import_service_module("ms3_auth", "services.session_service")
+        register_session, resolve_session, revoke_user_sessions = service.register_session, service.resolve_session, service.revoke_user_sessions
         engine = create_sqlite_test_engine("sqlite:///:memory:")
         Base.metadata.create_all(bind=engine)
         db = sessionmaker(bind=engine)()
