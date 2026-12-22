@@ -131,7 +131,7 @@
             <span>{{ scanningMissing ? 'Escaneando DSpace...' : 'Escanear y Guardar Incompletos (DSpace)' }}</span>
           </button>
 
-          <button
+          <!--button
             v-if="isAdmin"
             @click="runAgentOnAll"
             :disabled="runningBatch || scanningMissing || campaignStatus?.is_running"
@@ -141,7 +141,7 @@
           >
             <Zap :size="13" />
             <span>{{ runningBatch ? 'Enriqueciendo...' : 'Enriquecer todos los pendientes' }}</span>
-          </button>
+          </button-->
           <button
             @click="exportSummary"
             class="flex items-center gap-1.5 px-3 py-1.5 text-xs border border-gray-200 rounded-lg text-[#6b7a90] hover:bg-gray-50 transition-colors cursor-pointer"
