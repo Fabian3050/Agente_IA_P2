@@ -548,7 +548,6 @@ import Card from '../components/common/Card.vue'
 import SectionHeader from '../components/common/SectionHeader.vue'
 import Pagination from '../components/common/Pagination.vue'
 import { authService } from '../services/authService'
-import { auditService } from '../services/auditService'
 
 interface UserItem {
   id: string
@@ -821,16 +820,7 @@ const handleCreateUser = async () => {
       orcid: newUserOrcid.value.trim() || undefined
     })
 
-    try {
-      await auditService.recordAction({
-        action: 'Crear Usuario',
-        new_value: {
-          name: newUserName.value,
-          email: cleanEmail,
-          role: newUserRole.value
-        }
-      })
-    } catch {}
+
 
     isCreateModalOpen.value = false
     newUserName.value = ''

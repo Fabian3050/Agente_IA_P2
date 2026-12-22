@@ -152,7 +152,7 @@ class SessionJWTTests(unittest.TestCase):
                                 ("/curator", require_curator_or_admin),
                                 ("/user", require_any_authenticated)):
             app.add_api_route(url, lambda: {"ok": True}, dependencies=[Depends(dependency)])
-        with TestClient(app) as client:
+        with patch("common.session_introspection.check_active_session"), TestClient(app) as client:
             for role, expected in (("Admin", (200, 200, 200)),
                                    ("Curador_VRIIC", (403, 200, 200)),
                                    ("Academico", (403, 403, 200)),

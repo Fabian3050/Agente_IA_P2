@@ -197,6 +197,8 @@ class TestMS3OIDC(unittest.TestCase):
         self.db.commit()
 
         token, expires_in = self.oidc.create_session_jwt(user)
+        import_service_module("ms3_auth", "services.session_service").register_session(self.db, user, token)
+        self.db.commit()
         self.assertIsInstance(token, str)
         self.assertGreater(expires_in, 0)
 
@@ -218,6 +220,8 @@ class TestMS3OIDC(unittest.TestCase):
         self.db.commit()
 
         token, _ = self.oidc.create_session_jwt(user)
+        import_service_module("ms3_auth", "services.session_service").register_session(self.db, user, token)
+        self.db.commit()
         parts = token.split(".")
         with self.assertRaises(ValueError):
             self.oidc.verify_session_jwt(f"{parts[0]}.{parts[1]}.tamperedSignature")
@@ -246,6 +250,8 @@ class TestMS3OIDC(unittest.TestCase):
         self.assertEqual(ctx_401.exception.status_code, 401)
 
         token, _ = self.oidc.create_session_jwt(user_cur)
+        import_service_module("ms3_auth", "services.session_service").register_session(self.db, user_cur, token)
+        self.db.commit()
         resolved = get_current_user(credentials=HTTPAuthorizationCredentials(scheme="Bearer", credentials=token), db=self.db)
         self.assertEqual(resolved.id, user_cur.id)
 
@@ -264,6 +270,8 @@ class TestMS3OIDC(unittest.TestCase):
         self.db.add(user)
         self.db.commit()
         token, _ = self.oidc.create_session_jwt(user)
+        import_service_module("ms3_auth", "services.session_service").register_session(self.db, user, token)
+        self.db.commit()
         headers = {"Authorization": f"Bearer {token}"}
         for path in ("/auth/users", "/audit/"):
             self.assertEqual(self.client.get(path, headers=headers).status_code, 200)
@@ -274,9 +282,11 @@ class TestMS3OIDC(unittest.TestCase):
         self.db.commit()
         self.db.refresh(user)
         for path in ("/auth/users", "/audit/", "/auth/me"):
-            self.assertEqual(self.client.get(path, headers=headers).status_code, 403)
+            self.assertEqual(self.client.get(path, headers=headers).status_code, 401)
 
         curator_token, _ = self.oidc.create_session_jwt(user)
+        import_service_module("ms3_auth", "services.session_service").register_session(self.db, user, curator_token)
+        self.db.commit()
         curator_headers = {"Authorization": f"Bearer {curator_token}"}
         self.assertEqual(self.client.get("/auth/me", headers=curator_headers).status_code, 200)
         self.assertEqual(self.client.get("/audit/", headers=curator_headers).status_code, 403)
@@ -286,7 +296,7 @@ class TestMS3OIDC(unittest.TestCase):
             forged = create_signed_jwt(invalid_role, user_id=str(user.id))
             self.assertEqual(self.client.get("/auth/me", headers={
                 "Authorization": f"Bearer {forged}"
-            }).status_code, 403)
+            }).status_code, 401)
 
         unknown = create_signed_jwt("Admin")
         self.assertEqual(self.client.get("/auth/users", headers={
@@ -623,6 +633,8 @@ class TestMS3OIDC(unittest.TestCase):
         self.db.add(admin)
         self.db.commit()
         session_token, _ = self.oidc.create_session_jwt(admin)
+        import_service_module("ms3_auth", "services.session_service").register_session(self.db, admin, session_token)
+        self.db.commit()
         created = self.client.post("/auth/users", json={
             "email": "manual.test@usach.cl", "name": "Manual", "last_name": "Test",
             "role_name": "Curador_VRIIC",
@@ -696,3 +708,30 @@ class TestMS3OIDC(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestSessionLifecycle(unittest.TestCase):
+    def test_persisted_session_revocation_and_reactivation(self):
+        from common.session_jwt import verify_session_token
+        from fastapi import HTTPException
+        from services.session_service import register_session, resolve_session, revoke_user_sessions
+        engine = create_sqlite_test_engine("sqlite:///:memory:")
+        Base.metadata.create_all(bind=engine)
+        db = sessionmaker(bind=engine)()
+        try:
+            role = Role(name="Admin")
+            db.add(role); db.flush()
+            actor = User(id_role=role.id, name="Test", last_name="Session",
+                         email="session@usach.cl", is_active=True, approval_status="APPROVED")
+            db.add(actor); db.commit()
+            token, _ = _ms3_oidc.oidc_service.create_session_jwt(actor)
+            claims = verify_session_token(token)
+            with self.assertRaises(HTTPException):
+                resolve_session(db, claims)
+            register_session(db, actor, token); db.commit()
+            self.assertEqual(resolve_session(db, claims).id, actor.id)
+            revoke_user_sessions(db, actor.id); actor.is_active=False; db.commit()
+            actor.is_active=True; db.commit()
+            with self.assertRaises(HTTPException):
+                resolve_session(db, claims)
+        finally:
+            db.close(); engine.dispose()

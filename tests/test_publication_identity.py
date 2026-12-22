@@ -193,7 +193,7 @@ class TestFreshInstitutionalAuthorship(unittest.IsolatedAsyncioTestCase):
         self.service.get_all_items = AsyncMock(return_value=self.page)
         self.service.get_person_orcid_index = AsyncMock()
         await self.service.count_missing_metadata_optimized(save_to_db=True, db=object(), use_cache=True)
-        self.assertEqual(self.service.save_audit_and_queue.call_args.kwargs, {})
+        self.assertEqual(self.service.save_audit_and_queue.call_args.kwargs, {"actor_id": None})
         self.service.get_person_orcid_index.assert_not_awaited()
 
     async def test_incomplete_scan_cannot_publish_author_index(self):

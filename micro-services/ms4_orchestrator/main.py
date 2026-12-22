@@ -13,11 +13,12 @@ if os.path.exists(COMMON_DIR) and COMMON_DIR not in sys.path:
 
 from fastapi import FastAPI, Depends, HTTPException, Query
 from common.rbac import require_admin, require_curator_or_admin
-from fastapi.middleware.cors import CORSMiddleware
+from common.http_security import configure_http_security
 from sqlalchemy.orm import Session
 
 from common.session_jwt import validate_jwt_configuration
 from common.route_authorization import validate_route_authorization
+from common.service_auth import InternalServiceAuth, validate_service_configuration
 from common.database import get_db, Base, engine, SessionLocal, init_schemas
 from common.messaging import start_background_consumer
 from models import DetectItemRequest, CurateDecisionRequest, EnrichmentProposal, Status
@@ -31,16 +32,11 @@ logger = logging.getLogger(__name__)
 app = FastAPI(
     title="MS4: Conexión, Orquestación e Integración DSpace-CRIS",
     description="Microservicio 4 - Gateway principal, ciclo de vida formal (12 estados), proveniencia atómica y exportación CSV segura.",
-    version="3.0.0"
+    version="3.0.0", redirect_slashes=False, docs_url=None, redoc_url=None, openapi_url=None
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.add_middleware(InternalServiceAuth, service="ms4")
+configure_http_security(app)
 
 orchestrator = MS4Orchestrator()
 
@@ -61,9 +57,27 @@ def process_rabbitmq_response(payload: dict):
         db.close()
 
 
+async def audit_delivery_loop():
+    import asyncio
+    while True:
+        db = SessionLocal()
+        try:
+            await orchestrator.process_outbox_events(db, limit=25)
+        except Exception:
+            db.rollback()
+            logger.warning("No se pudo entregar el outbox de auditoría; se reintentará")
+        finally:
+            db.close()
+        await asyncio.sleep(10)
+
+
 @app.on_event("startup")
 def startup():
     validate_route_authorization(app, "ms4")
+    validate_service_configuration("ms4")
+    from config.config import settings
+    if os.getenv("APP_ENV", "production") == "production" and not settings.dspace_api_url.startswith("https://"):
+        raise RuntimeError("DSpace URL must use HTTPS in production")
     validate_jwt_configuration()
     init_schemas(engine)
     Base.metadata.create_all(bind=engine)
@@ -90,6 +104,7 @@ def startup():
         loop = asyncio.get_event_loop()
         campaign_manager.set_main_loop(loop)
         loop.create_task(campaign_manager.scheduler_worker_loop())
+        loop.create_task(audit_delivery_loop())
         logger.info("[MS4] Vigilancia del Scheduler de Campaña Anual iniciada exitosamente.")
     except Exception as e:
         logger.warning(f"[MS4] Advertencia al iniciar scheduler de campaña anual: {e}")
@@ -139,7 +154,8 @@ async def execute_pipeline(item_id: uuid.UUID, db: Session = Depends(get_db)):
 async def curate_publication(
     item_id: uuid.UUID,
     payload: CurateDecisionRequest,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    claims: dict = Depends(require_curator_or_admin),
 ):
     """
     Bloque 4: Decisión de curaduría humana con revalidación de concurrencia y registro en MS3.
@@ -151,7 +167,7 @@ async def curate_publication(
     result = await orchestrator.apply_curation(
         db=db,
         item=item,
-        user_id=payload.user_id,
+        user_id=uuid.UUID(claims["sub"]),
         decision=payload.decision,
         edited_fields=payload.edited_fields,
         rejection_reason=payload.rejection_reason,
@@ -162,11 +178,11 @@ async def curate_publication(
 
 
 @app.post("/export-csv", dependencies=[Depends(require_curator_or_admin)])
-def export_csv(db: Session = Depends(get_db)):
+def export_csv(db: Session = Depends(get_db), claims: dict = Depends(require_curator_or_admin)):
     """
     Bloque 5: Exportación masiva segura con CERO celdas vacías agrupadas por combinación.
     """
-    batches = orchestrator.export_csv_zero_empty_cells(db)
+    batches = orchestrator.export_csv_zero_empty_cells(db, user_id=claims["sub"])
     return {"total_batches": len(batches), "batches": batches}
 
 

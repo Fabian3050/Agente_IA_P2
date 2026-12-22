@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from common.database import SessionLocal
 from models import EnrichmentProposal, Status, ProposalStatus
-from clients.ms_clients import MS3Client
+from services.audit_outbox import enqueue_audit, SYSTEM_ACTOR_ID
 from services.dspace_service import DSpaceService
 from services.enrichment_service import EnrichmentService
 
@@ -209,7 +209,7 @@ class AnnualCampaignManager:
         db: Session = SessionLocal()
         enrichment_service = EnrichmentService()
         dspace_service = DSpaceService()
-        ms3_client = MS3Client()
+
 
         try:
             print("[CampaignManager] Iniciando pipeline de campaña...", flush=True)
@@ -311,9 +311,9 @@ class AnnualCampaignManager:
                 action_name = "Campaña Anual Programada" if is_scheduled else "Campaña Anual Manual"
                 user_id = self.curator_user.get("id") if self.curator_user else None
                 user_name = self.curator_user.get("name") if self.curator_user else ("Sistema / Agente Autónomo" if is_scheduled else "Curador VRIIC")
-                ms3_client.record_audit_sync(
+                enqueue_audit(db,
                     action=action_name,
-                    user_id=user_id,
+                    user_id=user_id or SYSTEM_ACTOR_ID,
                     new_value={
                         "total_procesados": self.processed_items,
                         "total_objetivo": self.total_items,
@@ -323,6 +323,7 @@ class AnnualCampaignManager:
                         "resumen": f"{action_name} ejecutada por {user_name}: {self.processed_items} publicaciones procesadas ({self.success_count} enriquecidas exitosamente)."
                     }
                 )
+                db.commit()
             except Exception as e_aud:
                 logger.warning(f"[CampaignManager] Error registrando auditoría en MS3: {e_aud}")
 

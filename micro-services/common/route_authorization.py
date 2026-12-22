@@ -79,7 +79,7 @@ POST /audit/
 POST /auth/introspect
 GET /auth/verify-role
 """),
-        (AUTHENTICATED, "GET /auth/me"),
+        (AUTHENTICATED, "GET /auth/me\nPOST /auth/logout"),
         (ADMIN, """
 GET /audit/
 GET /audit/{item_id}

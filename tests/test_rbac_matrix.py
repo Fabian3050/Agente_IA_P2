@@ -123,8 +123,10 @@ class TestRBACMatrix(unittest.TestCase):
                     id=uuid.UUID(claims["sub"]), id_role=role.id,
                     name="Usuario", last_name="Prueba",
                     email=f"{role_name.lower()}@usach.cl", is_active=True,
-                    approval_status="APPROVED",
+                    approval_status="APPROVED", orcid=claims.get("orcid"),
                 ))
+                db.flush()
+                db.add(ms3_models.AuthSession(jti=uuid.UUID(claims["jti"]), user_id=uuid.UUID(claims["sub"]), expires_at=datetime.utcfromtimestamp(claims["exp"])))
             db.commit()
             ms3_main.app.dependency_overrides[get_db] = lambda: db
             yield TestClient(ms3_main.app)

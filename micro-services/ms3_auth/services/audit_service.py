@@ -2,6 +2,7 @@ import uuid
 from datetime import datetime
 from typing import Optional, Dict, Any, List
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 from models import AuditLog, User, Role
 
 
@@ -23,6 +24,7 @@ class MS3AuditWorker:
         proposal_id: Optional[Any] = None,
         field_proposal_id: Optional[Any] = None,
         event_id: Optional[Any] = None,
+        commit: bool = True,
     ) -> AuditLog:
         def _parse_uuid_early(val: Optional[Any]) -> Optional[uuid.UUID]:
             if val is None or str(val).strip() == "":
@@ -32,30 +34,13 @@ class MS3AuditWorker:
             except (ValueError, TypeError):
                 return None
 
-        resolved_event_uuid = _parse_uuid_early(event_id)
-        if resolved_event_uuid is not None:
-            existing_event = db.query(AuditLog).filter(AuditLog.event_id == resolved_event_uuid).first()
-            if existing_event:
-                return existing_event
-        # Resolver o normalizar user_id a UUID válido de usuario existente
-        resolved_user_uuid: Optional[uuid.UUID] = None
-        if user_id:
-            try:
-                resolved_user_uuid = uuid.UUID(str(user_id))
-            except (ValueError, TypeError):
-                u = db.query(User).filter((User.email == str(user_id)) | (User.sub == str(user_id))).first()
-                if u:
-                    resolved_user_uuid = u.id
-
-        if not resolved_user_uuid:
-            # Fallback a usuario activo del sistema o primer usuario
-            default_user = db.query(User).filter(User.is_active == True).first()
-            if default_user:
-                resolved_user_uuid = default_user.id
-            else:
-                # Crear usuario de sistema para auditoría si la BD estuviese vacía
-                resolved_user_uuid = uuid.uuid4()
-
+        resolved_event_uuid = uuid.UUID(str(event_id)) if event_id else None
+        try:
+            resolved_user_uuid = uuid.UUID(str(user_id))
+        except (ValueError, TypeError):
+            raise ValueError("Actor de auditoría obligatorio e inválido")
+        if not db.query(User).filter(User.id == resolved_user_uuid).first():
+            raise ValueError("Actor de auditoría no registrado")
         # Normalizar acción según ck_audit_log_action
         act_clean = str(action).strip()
         act_lower = act_clean.lower()
@@ -104,15 +89,32 @@ class MS3AuditWorker:
             rejection_reason=rejection_reason,
             timestamp=datetime.utcnow()
         )
-        try:
+        def same_event(existing):
+            fields = ("id_user", "id_proposal", "id_field_proposal", "action", "previous_value", "new_value", "rejection_reason")
+            if any(getattr(existing, f) != getattr(entry, f) for f in fields):
+                raise ValueError("Identificador de evento reutilizado con contenido divergente")
+            return existing
+
+        if resolved_event_uuid:
+            existing = db.query(AuditLog).filter(AuditLog.event_id == resolved_event_uuid).first()
+            if existing:
+                return same_event(existing)
+            try:
+                with db.begin_nested():
+                    db.add(entry)
+                    db.flush()
+            except IntegrityError:
+                existing = db.query(AuditLog).filter(AuditLog.event_id == resolved_event_uuid).first()
+                if existing is None:
+                    raise
+                return same_event(existing)
+        else:
             db.add(entry)
+            db.flush()
+        if commit:
             db.commit()
             db.refresh(entry)
-            return entry
-        except Exception as e:
-            db.rollback()
-            print(f"[MS3AuditWorker] Reintento de auditoría omitido para no interrumpir la transacción del usuario: {e}")
-            return entry
+        return entry
 
     def get_logs_for_item(self, db: Session, item_id: Any) -> List[AuditLog]:
         try:
@@ -125,9 +127,7 @@ class MS3AuditWorker:
 
     def verify_permission(self, db: Session, user_id: uuid.UUID, required_role: str) -> bool:
         user = db.query(User).filter(User.id == user_id, User.is_active == True).first()
-        if not user or not user.role:
+        if not user or not user.role or user.approval_status != "APPROVED":
             return False
-        if user.role.name == "Admin":
-            return True
         return user.role.name == required_role
 

@@ -5,6 +5,7 @@ import sys
 from sqlalchemy import create_engine
 
 # Clave efímera exclusiva del proceso de pruebas, nunca de producción.
+os.environ["DATABASE_URL"] = "sqlite:///:memory:"
 os.environ["JWT_SECRET_KEY"] = secrets.token_urlsafe(48)
 os.environ["JWT_ALGORITHM"] = "HS256"
 os.environ["JWT_EXPIRATION_MINUTES"] = "60"

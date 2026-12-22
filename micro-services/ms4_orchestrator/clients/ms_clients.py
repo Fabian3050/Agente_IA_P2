@@ -1,6 +1,7 @@
 import os
 import httpx
 import uuid
+from common.service_auth import service_headers
 from typing import Dict, Any, Optional, List
 
 MS1_URL = os.getenv("MS1_RETRIEVAL_URL", "http://localhost:8001")
@@ -39,8 +40,8 @@ class MS1Client:
             payload["author"] = author
         if year is not None:
             payload["year"] = year
-        async with httpx.AsyncClient(timeout=45.0) as client:
-            resp = await client.post(url, json=payload)
+        async with httpx.AsyncClient(follow_redirects=False, trust_env=False, timeout=45.0) as client:
+            resp = await client.post(url, json=payload, headers=service_headers("ms1"))
             resp.raise_for_status()
             return resp.json()
 
@@ -64,8 +65,8 @@ class MS2Client:
             "repetition_number": 1,
             "persist": persist,
         }
-        async with httpx.AsyncClient(timeout=90.0) as client:
-            resp = await client.post(url, json=payload)
+        async with httpx.AsyncClient(follow_redirects=False, trust_env=False, timeout=90.0) as client:
+            resp = await client.post(url, json=payload, headers=service_headers("ms2"))
             resp.raise_for_status()
             return resp.json()
 
@@ -96,8 +97,8 @@ class MS3Client:
             "new_value": new_value,
             "rejection_reason": rejection_reason
         }
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(url, json=payload)
+        async with httpx.AsyncClient(follow_redirects=False, trust_env=False, timeout=10.0) as client:
+            resp = await client.post(url, json=payload, headers=service_headers("ms3"))
             resp.raise_for_status()
             return resp.json()
 
@@ -127,8 +128,8 @@ class MS3Client:
             "rejection_reason": rejection_reason
         }
         try:
-            with httpx.Client(timeout=5.0) as client:
-                resp = client.post(url, json=payload)
+            with httpx.Client(follow_redirects=False, trust_env=False, timeout=5.0) as client:
+                resp = client.post(url, json=payload, headers=service_headers("ms3"))
                 if resp.status_code in (200, 201):
                     return resp.json()
                 return None
@@ -137,7 +138,7 @@ class MS3Client:
 
     async def get_recent_activity(self, limit: int = 10) -> list:
         url = f"{MS3_URL.rstrip('/')}/audit/?limit={limit}"
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(follow_redirects=False, trust_env=False, timeout=10.0) as client:
             resp = await client.get(url)
             if resp.status_code == 200:
                 return resp.json()
@@ -146,7 +147,7 @@ class MS3Client:
     def get_recent_activity_sync(self, limit: int = 10) -> list:
         url = f"{MS3_URL.rstrip('/')}/audit/?limit={limit}"
         try:
-            with httpx.Client(timeout=2.5) as client:
+            with httpx.Client(follow_redirects=False, trust_env=False, timeout=2.5) as client:
                 resp = client.get(url)
                 if resp.status_code == 200:
                     return resp.json()
@@ -157,14 +158,14 @@ class MS3Client:
     async def verify_role(self, user_id: uuid.UUID, required_role: str) -> bool:
         url = f"{MS3_URL.rstrip('/')}/auth/verify-role"
         params = {"user_id": str(user_id), "required_role": required_role}
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(url, params=params)
+        async with httpx.AsyncClient(follow_redirects=False, trust_env=False, timeout=10.0) as client:
+            resp = await client.get(url, params=params, headers=service_headers("ms3"))
             return resp.status_code == 200
 
     async def introspect_token(self, token: str) -> Dict[str, Any]:
         url = f"{MS3_URL.rstrip('/')}/auth/introspect"
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(url, json={"token": token})
+        async with httpx.AsyncClient(follow_redirects=False, trust_env=False, timeout=10.0) as client:
+            resp = await client.post(url, json={"token": token}, headers=service_headers("ms3"))
             if resp.status_code == 200:
                 return resp.json()
             return {"active": False}

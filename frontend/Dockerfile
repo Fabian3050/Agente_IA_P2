@@ -8,9 +8,9 @@ FROM node:20-alpine AS builder
 WORKDIR /app
 
 # Argumentos de compilación opcionales para endpoints de microservicios
-ARG VITE_MS4_URL=http://localhost:8000
-ARG VITE_MS1_URL=http://localhost:8001
-ARG VITE_MS2_URL=http://localhost:8002
+ARG VITE_MS4_URL=/api/ms4
+ARG VITE_MS1_URL=/api/ms1
+ARG VITE_MS2_URL=/api/ms2
 ARG VITE_MS3_URL=/api/ms3
 
 ENV VITE_MS4_URL=$VITE_MS4_URL

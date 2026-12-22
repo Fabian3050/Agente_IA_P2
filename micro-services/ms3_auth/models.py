@@ -48,12 +48,24 @@ class User(Base):
     audit_logs = relationship(lambda: AuditLog, back_populates="user", overlaps="audit_logs,user")
 
 
+class AuthSession(Base):
+    __tablename__ = "auth_session"
+    __table_args__ = {"schema": "ms3_auth", "extend_existing": True}
+
+    jti = Column(Uuid, primary_key=True)
+    user_id = Column(Uuid, ForeignKey("ms3_auth.user.id"), nullable=False, index=True)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    revoked_at = Column(DateTime, nullable=True)
+
+
 class AuditLog(Base):
     __tablename__ = "audit_log"
     __table_args__ = (
         CheckConstraint(
             "action IN ('Abrir', 'Aprobar', 'Rechazar', 'Editar', 'Validar', 'Invalidar', "
-            "'Exportar', 'Inicio de sesión', 'Cierre de sesión', 'Monitoreo de registros', 'Crear Usuario')",
+            "'Exportar', 'Inicio de sesión', 'Cierre de sesión', 'Monitoreo de registros', 'Crear Usuario', "
+            "'Modificar Usuario', 'Aprobar Solicitud de Acceso', 'Rechazar Solicitud de Acceso', 'Modificar Estado Usuario', "
+            "'Campaña Anual Programada', 'Campaña Anual Manual', 'Reencolar', 'Cargar', 'Cerrar', 'Solicitud de Acceso', 'Enriquecimiento IA')",
             name="ck_audit_log_action",
         ),
         {"schema": "ms3_auth", "extend_existing": True},
@@ -83,7 +95,7 @@ class AuditLogCreateRequest(BaseModel):
     action: str = Field(description="Acción auditable ('Abrir', 'Aprobar', 'Rechazar', 'Editar', etc.)")
     previous_value: Optional[Dict[str, Any]] = None
     new_value: Optional[Dict[str, Any]] = None
-    rejection_reason: Optional[str] = None
+    rejection_reason: Optional[str] = Field(default=None, max_length=4000)
 
 
 class AuditLogDTO(BaseModel):
@@ -94,7 +106,7 @@ class AuditLogDTO(BaseModel):
     action: str
     previous_value: Optional[Dict[str, Any]] = None
     new_value: Optional[Dict[str, Any]] = None
-    rejection_reason: Optional[str] = None
+    rejection_reason: Optional[str] = Field(default=None, max_length=4000)
     timestamp: datetime
 
 
@@ -105,8 +117,8 @@ class UserDTO(BaseModel):
     email: str
     role_name: str
     sub: Optional[str] = None
-    orcid: Optional[str] = None
-    dspace_person_id: Optional[str] = None
+    orcid: Optional[str] = Field(default=None, max_length=50)
+    dspace_person_id: Optional[str] = Field(default=None, max_length=100)
     is_active: bool
     approval_status: Optional[str] = "APPROVED"
     last_login: Optional[datetime] = None
@@ -121,7 +133,7 @@ class TokenResponseDTO(BaseModel):
 
 class OIDCCallbackRequest(BaseModel):
     code: str
-    state: Optional[str] = None
+    state: Optional[str] = Field(default=None, max_length=512)
     redirect_uri: Optional[str] = None
 
 
@@ -134,8 +146,8 @@ class MockLoginRequest(BaseModel):
     role_name: str = "Curador_VRIIC"
     name: str = "Usuario"
     last_name: str = "Institucional"
-    orcid: Optional[str] = None
-    dspace_person_id: Optional[str] = None
+    orcid: Optional[str] = Field(default=None, max_length=50)
+    dspace_person_id: Optional[str] = Field(default=None, max_length=100)
 
     @field_validator("email")
     @classmethod
@@ -166,11 +178,11 @@ class CreateUserRequest(BaseModel):
 
 
 class UpdateUserRequest(BaseModel):
-    name: Optional[str] = None
-    last_name: Optional[str] = None
+    name: Optional[str] = Field(default=None, max_length=100)
+    last_name: Optional[str] = Field(default=None, max_length=100)
     role_name: Optional[str] = None
-    orcid: Optional[str] = None
-    dspace_person_id: Optional[str] = None
+    orcid: Optional[str] = Field(default=None, max_length=50)
+    dspace_person_id: Optional[str] = Field(default=None, max_length=100)
     is_active: Optional[bool] = None
     admin_user_id: Optional[str] = None
 
@@ -181,15 +193,15 @@ class ApproveUserRequest(BaseModel):
 
 
 class TokenIntrospectRequest(BaseModel):
-    token: str
+    token: str = Field(min_length=1, max_length=16384)
 
 
 class TokenIntrospectResponse(BaseModel):
     active: bool
     user_id: Optional[str] = None
     email: Optional[str] = None
-    name: Optional[str] = None
+    name: Optional[str] = Field(default=None, max_length=100)
     role: Optional[str] = None
-    orcid: Optional[str] = None
-    dspace_person_id: Optional[str] = None
+    orcid: Optional[str] = Field(default=None, max_length=50)
+    dspace_person_id: Optional[str] = Field(default=None, max_length=100)
     exp: Optional[int] = None

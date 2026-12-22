@@ -34,8 +34,6 @@ services:
       - db_password
     volumes:
       - pgdata:/var/lib/postgresql/data
-    ports:
-      - "5433:5432"
     networks:
       - agente_network
     healthcheck:
@@ -49,13 +47,10 @@ services:
     container_name: agente_rabbitmq
     restart: unless-stopped
     environment:
-      RABBITMQ_DEFAULT_USER: guest
-      RABBITMQ_DEFAULT_PASS: guest
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_ADMIN_USER:-agente_admin}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_ADMIN_PASSWORD:?configure RabbitMQ admin password}
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
-    ports:
-      - "5672:5672" # AMQP
-      - "15672:15672" # Management Dashboard
     networks:
       - agente_network
     healthcheck:
@@ -70,8 +65,45 @@ services:
     restart: unless-stopped
     volumes:
       - ollama_data:/root/.ollama
-    ports:
-      - "11434:11434"
+    networks:
+      - agente_network
+
+  db-bootstrap:
+    build:
+      context: .
+      dockerfile: micro-services/ms3_auth/Dockerfile
+    command: ["python", "/app/common/db_bootstrap.py"]
+    user: "0:0"
+    environment:
+      DB_HOST: postgres
+      DB_NAME: agente_ia
+      DB_USER: agente_user
+      DB_PASSWORD_FILE: /run/secrets/db_password
+      DB_MS1_PASSWORD: ${DB_MS1_PASSWORD:?configure database password}
+      DB_MS2_PASSWORD: ${DB_MS2_PASSWORD:?configure database password}
+      DB_MS3_PASSWORD: ${DB_MS3_PASSWORD:?configure database password}
+      DB_MS4_PASSWORD: ${DB_MS4_PASSWORD:?configure database password}
+    secrets:
+      - db_password
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - agente_network
+
+  rabbitmq-bootstrap:
+    build:
+      context: .
+      dockerfile: micro-services/ms3_auth/Dockerfile
+    command: ["python", "/app/common/rabbitmq_bootstrap.py"]
+    environment:
+      RABBITMQ_ADMIN_USER: ${RABBITMQ_ADMIN_USER:-agente_admin}
+      RABBITMQ_ADMIN_PASSWORD: ${RABBITMQ_ADMIN_PASSWORD:?configure RabbitMQ admin password}
+      RABBITMQ_MS1_PASSWORD: ${RABBITMQ_MS1_PASSWORD:?configure broker password}
+      RABBITMQ_MS4_PASSWORD: ${RABBITMQ_MS4_PASSWORD:?configure broker password}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
     networks:
       - agente_network
 
@@ -86,15 +118,26 @@ services:
     container_name: agente_ms1_retrieval
     restart: unless-stopped
     environment:
-      DATABASE_URL: postgresql://agente_user:postgres@postgres:5432/agente_ia
-      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
-    ports:
-      - "8001:8001"
+      SERVICE_KEY_MS1_MS3: ${SERVICE_KEY_MS1_MS3:?configure service credential}
+      SERVICE_KEY_MS4_MS1: ${SERVICE_KEY_MS4_MS1:?configure service credential}
+      MS3_AUTH_URL: http://ms3-auth:8003
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_USER: agente_ms1
+      RABBITMQ_PASSWORD: ${RABBITMQ_MS1_PASSWORD:?configure broker password}
+      APP_ENV: ${APP_ENV:-production}
+      SERVICE_ID: ms1
+      DB_HOST: postgres
+      DB_NAME: agente_ia
+      DB_USER: agente_ms1
+      DB_PASSWORD: ${DB_MS1_PASSWORD:?configure database password}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
     depends_on:
+      db-bootstrap:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
-      rabbitmq:
-        condition: service_healthy
+      rabbitmq-bootstrap:
+        condition: service_completed_successfully
     networks:
       - agente_network
 
@@ -109,14 +152,20 @@ services:
     container_name: agente_ms2_classification
     restart: unless-stopped
     environment:
-      DATABASE_URL: postgresql://agente_user:postgres@postgres:5432/agente_ia
-      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+      SERVICE_KEY_MS4_MS2: ${SERVICE_KEY_MS4_MS2:?configure service credential}
+      APP_ENV: ${APP_ENV:-production}
+      SERVICE_ID: ms2
+      DB_HOST: postgres
+      DB_NAME: agente_ia
+      DB_USER: agente_ms2
+      DB_PASSWORD: ${DB_MS2_PASSWORD:?configure database password}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    ports:
-      - "8002:8002"
     depends_on:
+      db-bootstrap:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       rabbitmq:
@@ -135,19 +184,26 @@ services:
     container_name: agente_ms3_auth
     restart: unless-stopped
     environment:
-      DATABASE_URL: postgresql://agente_user:postgres@postgres:5432/agente_ia
+      SERVICE_KEY_MS1_MS3: ${SERVICE_KEY_MS1_MS3:?configure service credential}
+      SERVICE_KEY_MS4_MS3: ${SERVICE_KEY_MS4_MS3:?configure service credential}
+      SERVICE_ID: ms3
+      DB_HOST: postgres
+      DB_NAME: agente_ia
+      DB_USER: agente_ms3
+      DB_PASSWORD: ${DB_MS3_PASSWORD:?configure database password}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
       APP_ENV: ${APP_ENV:-production}
       OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-https://accounts.google.com}
-      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID}
-      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET}
-      OIDC_REDIRECT_URI: ${OIDC_REDIRECT_URI:-http://localhost:5173/}
-      OIDC_ALLOWED_REDIRECT_URIS: ${OIDC_ALLOWED_REDIRECT_URIS:-http://localhost:5173/}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_REDIRECT_URI: ${OIDC_REDIRECT_URI:?configure OIDC redirect URI}
+      OIDC_ALLOWED_REDIRECT_URIS: ${OIDC_ALLOWED_REDIRECT_URIS:?configure allowed OIDC redirects}
       OIDC_ALLOWED_DOMAIN: ${OIDC_ALLOWED_DOMAIN:-usach.cl}
       OIDC_SCOPES: ${OIDC_SCOPES:-openid profile email}
       MOCK_OIDC_ENABLED: ${MOCK_OIDC_ENABLED:-false}
-    ports:
-      - "8003:8003"
     depends_on:
+      db-bootstrap:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
     networks:
@@ -164,25 +220,41 @@ services:
     container_name: agente_ms4_orchestrator
     restart: unless-stopped
     environment:
-      DATABASE_URL: postgresql://agente_user:postgres@postgres:5432/agente_ia
+      SERVICE_KEY_MS4_MS3: ${SERVICE_KEY_MS4_MS3:?configure service credential}
+      SERVICE_KEY_MS4_MS2: ${SERVICE_KEY_MS4_MS2:?configure service credential}
+      SERVICE_KEY_MS4_MS1: ${SERVICE_KEY_MS4_MS1:?configure service credential}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_USER: agente_ms4
+      RABBITMQ_PASSWORD: ${RABBITMQ_MS4_PASSWORD:?configure broker password}
+      APP_ENV: ${APP_ENV:-production}
+      SERVICE_ID: ms4
+      DB_HOST: postgres
+      DB_NAME: agente_ia
+      DB_USER: agente_ms4
+      DB_PASSWORD: ${DB_MS4_PASSWORD:?configure database password}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
       MS1_RETRIEVAL_URL: http://ms1-retrieval:8001
       MS2_CLASSIFICATION_URL: http://ms2-classification:8002
       MS3_AUTH_URL: http://ms3-auth:8003
-      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
       DSPACE_API_URL: ${DSPACE_API_URL:-https://sic.usach.cl/server/api}
       DSPACE_USERNAME: ${DSPACE_USERNAME:-agente-ia@usach.cl}
-      DSPACE_PASSWORD: ${DSPACE_PASSWORD}
+      DSPACE_PASSWORD: ${DSPACE_PASSWORD:-}
       DSPACE_CACHE_DIR: /app/cache_dspace
     volumes:
       - ./cache_dspace:/app/cache_dspace
-    ports:
-      - "8000:8000"
     secrets:
       - dspace_credentials
     depends_on:
-      - ms1-retrieval
-      - ms2-classification
-      - ms3-auth
+      db-bootstrap:
+        condition: service_completed_successfully
+      rabbitmq-bootstrap:
+        condition: service_completed_successfully
+      ms1-retrieval:
+        condition: service_started
+      ms2-classification:
+        condition: service_started
+      ms3-auth:
+        condition: service_started
     networks:
       - agente_network
 
@@ -194,9 +266,9 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
     container_name: agente_frontend
-    restart: unless-stopped
     ports:
-      - "5173:80"
+      - "127.0.0.1:5173:80"
+    restart: unless-stopped
     depends_on:
       - ms4-orchestrator
       - ms3-auth

@@ -562,8 +562,9 @@ class MS4Orchestrator:
         """Publica eventos Outbox pendientes hacia MS3 usando event_id idempotente."""
         pending = (
             db.query(OutboxEvent)
-            .filter(OutboxEvent.status == "Pendiente")
-            .order_by(OutboxEvent.created_at.asc())
+            .filter(OutboxEvent.status.in_(["Pendiente", "Fallido"]))
+            .order_by(OutboxEvent.retry_count.asc(), OutboxEvent.created_at.asc())
+            .with_for_update(skip_locked=True)
             .limit(limit)
             .all()
         )
@@ -589,9 +590,8 @@ class MS4Orchestrator:
                 sent += 1
             except Exception as exc:
                 ev.retry_count += 1
-                ev.last_error = str(exc)
-                if ev.retry_count >= 5:
-                    ev.status = "Fallido"
+                ev.last_error = "Entrega pendiente; se reintentará"
+                ev.status = "Pendiente"
                 failed += 1
         if pending:
             db.commit()
@@ -771,7 +771,8 @@ class MS4Orchestrator:
     def export_csv_zero_empty_cells(
         self,
         db: Session,
-        dspace_live_checker: Optional[Callable[[str], Optional[datetime]]] = None
+        dspace_live_checker: Optional[Callable[[str], Optional[datetime]]] = None,
+        user_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         expire_stale_exported_proposals(db, dspace_live_checker=dspace_live_checker)
         st_aprobada = self.get_status_by_name(db, ProposalStatus.APROBADA)
@@ -900,6 +901,9 @@ class MS4Orchestrator:
                     http_status_code=200,
                 ))
 
+            if user_id:
+                from services.audit_outbox import enqueue_audit
+                enqueue_audit(db, user_id=user_id, action="Exportar", new_value={"archivo": batch_filename, "total_exportados": len(item_rows)})
             db.commit()
             out_batches.append({
                 "batch_filename": batch_filename,

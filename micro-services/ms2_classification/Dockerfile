@@ -19,5 +19,5 @@ USER ms2user
 
 EXPOSE 8002
 
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8002"]
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--no-access-log", "--port", "8002"]
 

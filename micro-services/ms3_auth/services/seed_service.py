@@ -1,3 +1,4 @@
+import uuid
 import os
 import json
 import logging
@@ -39,6 +40,11 @@ def seed_initial_users(db: Session) -> int:
         seed_roles(db)
         roles_map = {r.name: r for r in db.query(Role).all()}
 
+    system_id = uuid.UUID("00000000-0000-4000-8000-000000000001")
+    if not db.query(User).filter(User.id == system_id).first():
+        db.add(User(id=system_id, id_role=roles_map["Academico"].id, name="Agente", last_name="Automático",
+                    email="system@invalid.example", is_active=False, approval_status="REJECTED"))
+        db.commit()
     users_to_seed = []
 
     # Opción A: Archivo JSON montado (ej. /app/config/initial_users.json)

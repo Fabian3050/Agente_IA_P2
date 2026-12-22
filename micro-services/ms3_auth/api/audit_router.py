@@ -1,7 +1,8 @@
 import uuid
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.orm import Session
 from common.database import get_db
+from common.service_auth import require_ms4_audit_writer
 from security import require_admin
 from models import AuditLogCreateRequest, AuditLogDTO
 from services.audit_service import MS3AuditWorker
@@ -9,11 +10,13 @@ from services.audit_service import MS3AuditWorker
 router = APIRouter(prefix="/audit", tags=["Audit Log"])
 audit_worker = MS3AuditWorker()
 
-@router.post("/", status_code=status.HTTP_201_CREATED)
+@router.post("/", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_ms4_audit_writer)])
 def record_audit(payload: AuditLogCreateRequest, db: Session = Depends(get_db)):
     """
     Registra una decisión de curaduría humana de manera inmutable (INSERT-only).
     """
+    if not payload.event_id or not payload.user_id:
+        raise HTTPException(422, "Evento y actor obligatorios")
     try:
         entry = audit_worker.record_action(
             db=db,
@@ -31,12 +34,15 @@ def record_audit(payload: AuditLogCreateRequest, db: Session = Depends(get_db)):
             "status": "recorded",
             "timestamp": entry.timestamp.isoformat()
         }
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Evento de auditoría inválido")
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=503, detail="No se pudo persistir la auditoría")
 
 @router.get("/", dependencies=[Depends(require_admin)])
 def list_all_audit_logs(
-    limit: int = 1000,
+    limit: int = Query(1000, ge=1, le=1000),
     db: Session = Depends(get_db)
 ):
     """Retorna los registros globales de auditoría inmutable (INSERT-only)."""

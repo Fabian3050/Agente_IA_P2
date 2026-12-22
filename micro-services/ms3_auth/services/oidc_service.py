@@ -582,6 +582,10 @@ class OIDCService:
             )
 
         user = user_by_sub or user_by_email
+        if user:
+            user = db.query(User).filter(User.id == user.id).with_for_update().populate_existing().first()
+        from services.session_service import identity_snapshot, revoke_user_sessions
+        previous_identity = identity_snapshot(user) if user else None
 
         if not user:
             # Todo usuario nuevo se registra como Académico pendiente de aprobación administrativa
@@ -632,6 +636,8 @@ class OIDCService:
             if dspace_person_id and not user.dspace_person_id:
                 user.dspace_person_id = dspace_person_id
 
+        if previous_identity is not None and previous_identity != identity_snapshot(user):
+            revoke_user_sessions(db, user.id)
         db.commit()
         db.refresh(user)
         return user

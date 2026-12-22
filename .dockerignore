@@ -1,0 +1,12 @@
+.git
+.env
+.env.*
+secrets
+**/__pycache__
+**/node_modules
+cache_dspace
+evaluation_files
+*.pem
+*.key
+*.crt
+*.cert

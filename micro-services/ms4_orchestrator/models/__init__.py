@@ -354,17 +354,17 @@ class OutboxEvent(Base):
 
 class DetectItemRequest(BaseModel):
     uuid_dspace: str
-    doi: Optional[str] = None
-    title: Optional[str] = None
+    doi: Optional[str] = Field(default=None, max_length=512)
+    title: Optional[str] = Field(default=None, max_length=1000)
     last_modified_dspace: Optional[datetime] = None
     force_reprocess: bool = False
     original_fields: Optional[Dict[str, Optional[str]]] = None
 
 
 class CurateDecisionRequest(BaseModel):
-    user_id: uuid.UUID
+    user_id: Optional[uuid.UUID] = None
     decision: str = Field(description="'Aprobar', 'Rechazar' o 'Editar'")
     edited_fields: Optional[Dict[str, str]] = None
-    rejection_reason: Optional[str] = None
+    rejection_reason: Optional[str] = Field(default=None, max_length=4000)
     dspace_live_last_modified: Optional[datetime] = None
     dspace_live_fields: Optional[Dict[str, Optional[str]]] = None

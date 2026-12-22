@@ -76,6 +76,15 @@ def get_current_claims(
     return claims
 
 
+def get_active_claims(
+    credentials: Optional[HTTPAuthorizationCredentials] = Security(http_bearer_scheme),
+) -> Dict[str, Any]:
+    claims = get_current_claims(credentials)
+    from common.session_introspection import check_active_session
+    check_active_session(credentials.credentials, claims)
+    return claims
+
+
 def normalize_allowed_roles(*roles: str):
     """Rechaza políticas mal configuradas en lugar de omitir roles."""
     normalized = frozenset(normalize_role(role) for role in roles)
@@ -95,7 +104,7 @@ def ensure_role_allowed(role: Optional[str], allowed_roles) -> None:
 def require_roles(*allowed_roles: str) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
     normalized_allowed = normalize_allowed_roles(*allowed_roles)
 
-    def _checker(claims: Dict[str, Any] = Security(get_current_claims)) -> Dict[str, Any]:
+    def _checker(claims: Dict[str, Any] = Security(get_active_claims)) -> Dict[str, Any]:
         # El rol procede exclusivamente del JWT verificado.
         ensure_role_allowed(claims.get("role"), normalized_allowed)
         return claims

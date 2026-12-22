@@ -13,6 +13,7 @@ from common.rbac import (
 )
 from common.route_authorization import mark_role_dependency
 from models import User
+from services.session_service import resolve_session
 
 
 def get_current_user(
@@ -21,33 +22,7 @@ def get_current_user(
 ) -> User:
     """Valida JWT, usuario y rol; no confía en un rol enviado por el cliente."""
     claims = get_current_claims(credentials)
-    token_role = normalize_role(claims.get("role"))
-    if token_role is None:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="El usuario no posee un rol válido",
-        )
-
-    # SEG-03 garantiza un UUID de sujeto válido.
-    user = db.query(User).filter(User.id == uuid.UUID(claims["sub"])).first()
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Usuario autenticado no existe en la base de datos",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    if not user.is_active or user.approval_status != "APPROVED":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="La cuenta no está habilitada para acceder al sistema",
-        )
-    current_role = normalize_role(user.role.name if user.role else None)
-    if current_role is None or current_role != token_role:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="El rol de la sesión no coincide con el rol institucional vigente",
-        )
-    return user
+    return resolve_session(db, claims)
 
 
 def require_user_roles(*roles: str) -> Callable[[User], User]:

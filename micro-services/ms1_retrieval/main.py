@@ -14,12 +14,13 @@ if os.path.exists(COMMON_DIR) and COMMON_DIR not in sys.path:
     sys.path.insert(0, os.path.abspath(os.path.join(CURRENT_DIR, "..")))
 
 from fastapi import FastAPI, Depends, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
+from common.http_security import configure_http_security
 from sqlalchemy.orm import Session
 
 from sqlalchemy import func, case
 from common.session_jwt import validate_jwt_configuration
 from common.route_authorization import validate_route_authorization
+from common.service_auth import InternalServiceAuth, validate_service_configuration
 from common.database import get_db, Base, engine, SessionLocal, init_schemas
 from common.messaging import publish_event, start_background_consumer
 from common.rbac import require_admin, require_curator_or_admin
@@ -33,16 +34,11 @@ logger = logging.getLogger(__name__)
 app = FastAPI(
     title="MS1: Recuperación de Metadatos",
     description="Microservicio 1 - Consultas asíncronas a APIs científicas, Fuzzy Matching y proveniencia atómica de candidatos.",
-    version="3.0.0"
+    version="3.0.0", redirect_slashes=False, docs_url=None, redoc_url=None, openapi_url=None
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.add_middleware(InternalServiceAuth, service="ms1")
+configure_http_security(app)
 
 worker = MS1RetrievalWorker()
 
@@ -137,9 +133,13 @@ def process_rabbitmq_request(payload: dict):
 @app.on_event("startup")
 def startup():
     validate_route_authorization(app, "ms1")
+    validate_service_configuration("ms1")
     validate_jwt_configuration()
     init_schemas(engine)
     Base.metadata.create_all(bind=engine)
+    if engine.dialect.name == "postgresql" and os.getenv("SERVICE_ID"):
+        with engine.begin() as conn:
+            conn.exec_driver_sql('GRANT SELECT ON ms1_retrieval.candidate_match, ms1_retrieval.external_api_source TO agente_ms4')
     try:
         start_background_consumer("dspace.retrieval.requests", process_rabbitmq_request)
         logger.info("[MS1] Consumidor de RabbitMQ iniciado para 'dspace.retrieval.requests'.")

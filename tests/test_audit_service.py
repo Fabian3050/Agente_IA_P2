@@ -146,12 +146,20 @@ class TestAuditSystem(unittest.TestCase):
         prop_uuid = str(uuid.uuid4())
         # POST /audit/
         payload = {
+            "event_id": str(uuid.uuid4()),
             "user_id": str(self.user.id),
             "proposal_id": prop_uuid,
             "action": "Aprobar",
             "new_value": {"titulo": "Paper Test", "estado": "SINCRONIZADO_DSPACE"}
         }
-        res_post = test_client.post("/audit/", json=payload)
+        import secrets
+        from unittest.mock import patch
+        edge_key = secrets.token_urlsafe(48)
+        self.assertEqual(test_client.post("/audit/", json=payload).status_code, 401)
+        with patch.dict(os.environ, {"SERVICE_KEY_MS4_MS3": edge_key}):
+            res_post = test_client.post("/audit/", json=payload, headers={
+                "X-Service-Id": "ms4", "X-Service-Authorization": edge_key,
+            })
         self.assertEqual(res_post.status_code, 201)
         data = res_post.json()
         self.assertEqual(data["status"], "recorded")
@@ -164,7 +172,10 @@ class TestAuditSystem(unittest.TestCase):
         )
         self.db.add(admin)
         self.db.commit()
-        admin_headers = {"Authorization": f"Bearer {create_signed_jwt('Admin', user_id=str(admin.id))}"}
+        token = create_signed_jwt("Admin", user_id=str(admin.id))
+        import_service_module("ms3_auth", "services.session_service").register_session(self.db, admin, token)
+        self.db.commit()
+        admin_headers = {"Authorization": f"Bearer {token}"}
 
         # GET /audit/
         res_get = test_client.get("/audit/?limit=10", headers=admin_headers)

@@ -7,9 +7,17 @@ from typing import Callable, Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
-RABBITMQ_URL = os.getenv("RABBITMQ_URL", "amqp://guest:guest@localhost:5672/")
-if RABBITMQ_URL.endswith("//"):
-    RABBITMQ_URL = RABBITMQ_URL[:-1]
+from urllib.parse import quote
+
+def rabbitmq_url():
+    explicit = os.getenv("RABBITMQ_URL")
+    if explicit:
+        return explicit
+    user = quote(os.environ["RABBITMQ_USER"], safe="")
+    password = quote(os.environ["RABBITMQ_PASSWORD"], safe="")
+    return f"amqp://{user}:{password}@{os.getenv('RABBITMQ_HOST', 'localhost')}:5672/%2F"
+
+ALLOWED_QUEUES = {"dspace.retrieval.requests", "dspace.retrieval.responses"}
 
 
 def publish_event(queue_name: str, payload: Dict[str, Any]) -> bool:
@@ -17,16 +25,19 @@ def publish_event(queue_name: str, payload: Dict[str, Any]) -> bool:
     Publica un evento JSON en la cola de RabbitMQ.
     Si RabbitMQ no está disponible, emite log sin bloquear el flujo principal.
     """
+    if queue_name not in ALLOWED_QUEUES:
+        raise ValueError("Invalid queue")
     try:
         import pika
-        parameters = pika.URLParameters(RABBITMQ_URL)
+        parameters = pika.URLParameters(rabbitmq_url())
         connection = pika.BlockingConnection(parameters)
         channel = connection.channel()
-        channel.queue_declare(queue=queue_name, durable=True)
 
         message = json.dumps(payload, default=str)
+        channel.confirm_delivery()
         channel.basic_publish(
-            exchange='',
+            exchange=queue_name,
+            mandatory=True,
             routing_key=queue_name,
             body=message,
             properties=pika.BasicProperties(delivery_mode=2)  # mensaje persistente
@@ -35,7 +46,7 @@ def publish_event(queue_name: str, payload: Dict[str, Any]) -> bool:
         logger.info(f"[RabbitMQ] Publicado en '{queue_name}': {payload.get('item_id', '')}")
         return True
     except Exception as e:
-        logger.warning(f"[RabbitMQ] No se pudo publicar en '{queue_name}': {e}")
+        logger.warning(f"[RabbitMQ] No se pudo publicar en '{queue_name}'")
         return False
 
 
@@ -47,13 +58,14 @@ def consume_messages(
     """
     Escucha y procesa continuamente mensajes de RabbitMQ en bucle con reconexión automática.
     """
+    if queue_name not in ALLOWED_QUEUES:
+        raise ValueError("Invalid queue")
     import pika
     while not (stop_event and stop_event.is_set()):
         try:
-            parameters = pika.URLParameters(RABBITMQ_URL)
+            parameters = pika.URLParameters(rabbitmq_url())
             connection = pika.BlockingConnection(parameters)
             channel = connection.channel()
-            channel.queue_declare(queue=queue_name, durable=True)
             channel.basic_qos(prefetch_count=1)
 
             def on_message(ch, method, properties, body):
@@ -69,7 +81,7 @@ def consume_messages(
             logger.info(f"[RabbitMQ] Consumidor activo escuchando en '{queue_name}'...")
             channel.start_consuming()
         except Exception as e:
-            logger.warning(f"[RabbitMQ] Conexión interrumpida en cola '{queue_name}': {e}. Reintentando en 5s...")
+            logger.warning(f"[RabbitMQ] Conexión interrumpida en cola '{queue_name}'. Reintentando en 5s...")
             time.sleep(5)
 
 

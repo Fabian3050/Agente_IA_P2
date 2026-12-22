@@ -2,9 +2,9 @@ import axios from 'axios'
 
 // Environment or default microservice endpoints
 export const MS_ENDPOINTS = {
-  MS4_ORCHESTRATOR: import.meta.env.VITE_MS4_URL || 'http://localhost:8000',
-  MS1_RETRIEVAL: import.meta.env.VITE_MS1_URL || 'http://localhost:8001',
-  MS2_CLASSIFICATION: import.meta.env.VITE_MS2_URL || 'http://localhost:8002',
+  MS4_ORCHESTRATOR: import.meta.env.VITE_MS4_URL || '/api/ms4',
+  MS1_RETRIEVAL: import.meta.env.VITE_MS1_URL || '/api/ms1',
+  MS2_CLASSIFICATION: import.meta.env.VITE_MS2_URL || '/api/ms2',
   MS3_AUTH: import.meta.env.VITE_MS3_URL || '/api/ms3',
 }
 
@@ -19,7 +19,7 @@ export function createApiClient(baseURL: string, defaultTimeout: number = 180000
 
   // Interceptor to inject JWT Bearer Token
   client.interceptors.request.use((config) => {
-    const token = localStorage.getItem('access_token') || sessionStorage.getItem('access_token')
+    const token = localStorage.getItem('access_token')
     if (token && config.headers) {
       config.headers.Authorization = `Bearer ${token}`
     }
@@ -31,8 +31,7 @@ export function createApiClient(baseURL: string, defaultTimeout: number = 180000
     (response) => response,
     (error) => {
       if (error.response && error.response.status === 401) {
-        // Clear token if expired or unauthorized
-        // console.warn('Sesión expirada o no autorizada')
+        if (error.config?.headers?.Authorization) window.dispatchEvent(new Event('agente-session-invalid'))
       }
       return Promise.reject(error)
     }

@@ -441,7 +441,7 @@ class DSpaceService:
             raise ValueError("Listado Person incompleto")
         return build_person_orcid_map(profiles)
 
-    async def count_missing_metadata_optimized(self, size: int = 100, max_concurrent: int = 5, save_to_db: bool = False, db = None, use_cache: bool = True):
+    async def count_missing_metadata_optimized(self, size: int = 100, max_concurrent: int = 5, save_to_db: bool = False, db = None, use_cache: bool = True, actor_id=None):
         """
         Recorre el repositorio en paralelo para máxima velocidad.
         Cuenta ítems sin abstract y sin DOI dentro de valid_resource_types.
@@ -776,17 +776,17 @@ class DSpaceService:
                 guardado_info = self.save_audit_and_queue(
                     resultado, total_candidatos_enriquecimiento, db,
                     author_snapshot=observed_authors, author_verified_at=author_verified_at,
-                    person_orcids=person_orcids,
+                    person_orcids=person_orcids, actor_id=actor_id,
                 )
                 guardado_info["indice_personas_disponible"] = person_index_available
             else:
-                guardado_info = self.save_audit_and_queue(resultado, total_candidatos_enriquecimiento, db)
+                guardado_info = self.save_audit_and_queue(resultado, total_candidatos_enriquecimiento, db, actor_id=actor_id)
             resultado["db_guardado"] = guardado_info
 
         return resultado
 
     def save_audit_and_queue(self, resultado_metricas: dict, candidatos: list, db, *,
-                             author_snapshot=None, author_verified_at=None, person_orcids=None):
+                             author_snapshot=None, author_verified_at=None, person_orcids=None, actor_id=None):
         """
         Persiste el snapshot histórico de métricas y registra los ítems candidatos
         a enriquecer en DSpaceItem + EnrichmentProposal + FieldProposal (esquema v4).
@@ -887,6 +887,10 @@ class DSpaceService:
             db.flush()
             author_count = replace_author_index(db, author_snapshot, author_verified_at, person_orcids)
 
+        if actor_id:
+            from services.audit_outbox import enqueue_audit
+            enqueue_audit(db, user_id=actor_id, action="Monitoreo de registros",
+                          new_value={"total_candidatos": len(candidatos), "nuevos_en_cola": nuevos_en_cola})
         db.commit()
 
         return {

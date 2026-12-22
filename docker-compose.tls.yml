@@ -1,0 +1,9 @@
+# Compose >= 2.24.4; launch with the base and override files.
+services:
+  frontend:
+    ports: !override
+      - "443:443"
+    volumes:
+      - ./deploy/nginx-tls.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${TLS_CERT_FILE:?configure TLS certificate}:/run/tls/fullchain.pem:ro
+      - ${TLS_KEY_FILE:?configure TLS private key}:/run/tls/privkey.pem:ro

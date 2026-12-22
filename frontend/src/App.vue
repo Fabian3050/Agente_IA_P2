@@ -159,35 +159,23 @@ const handleLoginSuccess = (user: User) => {
   currentPage.value = getDefaultPageForRole(user.role)
 }
 
-const handleLogout = () => {
-  authService.logout()
+const handleLogout = async () => {
+  try { await authService.logout() } catch { /* local session cleared; remote revocation could not be confirmed */ }
   currentUser.value = null
   isLoggedIn.value = false
 }
 
 onMounted(async () => {
-  // Check if session token exists
+  window.addEventListener('agente-session-invalid', () => {
+    authService.clearSession()
+    currentUser.value = null
+    isLoggedIn.value = false
+  })
   if (authService.isAuthenticated()) {
-    const user = authService.getStoredUser()
-    if (user) {
-      currentUser.value = user
-      isLoggedIn.value = true
-      currentPage.value = isPageAllowed(currentPage.value) ? currentPage.value : getDefaultPageForRole(user.role)
-      // Validar validez del token con MS3 (/auth/me)
-      try {
-        const remoteUser = await authService.getCurrentUser()
-        if (remoteUser) {
-          currentUser.value = remoteUser
-          if (!isPageAllowed(currentPage.value)) {
-            currentPage.value = getDefaultPageForRole(remoteUser.role)
-          }
-        }
-      } catch {
-        // Si el token expiró o es inválido, cerrar sesión
-        handleLogout()
-      }
-    }
-  }
+    const remoteUser = await authService.getCurrentUser()
+    if (remoteUser) handleLoginSuccess(remoteUser)
+    else authService.clearSession()
+  } else authService.clearSession()
 })
 </script>
 

@@ -135,3 +135,6 @@ Desktop.ini
 *.swp
 *.swo
 *~
+
+# Restricted evaluation workbooks
+evaluation_files/
