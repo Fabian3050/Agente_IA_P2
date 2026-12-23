@@ -4,6 +4,7 @@ import sys
 sys.path.insert(0, "/app")
 from sqlalchemy import text
 from common.database import engine, init_schemas, Base
+from common.db_permissions import grant_ms4_table_access
 
 SCHEMAS = {"ms1": "ms1_retrieval", "ms2": "ms2_classification", "ms3": "ms3_auth", "ms4": "ms4_orchestrator"}
 
@@ -44,6 +45,9 @@ def main():
         # Cross-schema reads retained for the existing reporting/validation queries.
         for schema in ("ms1_retrieval", "ms2_classification", "ms3_auth"):
             conn.execute(text(f"GRANT USAGE ON SCHEMA {schema} TO agente_ms4"))
+        print("Database bootstrap: applying cross-schema privileges", flush=True)
+        for schema in ("ms1_retrieval", "ms2_classification"):
+            grant_ms4_table_access(conn, schema, existing_only=True)
     print("Database bootstrap: creating MS3 tables", flush=True)
     # Load MS3 models using the MS3 image; create/migrate before runtime role starts.
     sys.path.insert(0, "/app")

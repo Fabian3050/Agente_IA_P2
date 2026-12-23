@@ -138,6 +138,12 @@ services:
         condition: service_healthy
       rabbitmq-bootstrap:
         condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
     networks:
       - agente_network
 
@@ -170,6 +176,12 @@ services:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=3).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
     networks:
       - agente_network
 
@@ -250,9 +262,9 @@ services:
       rabbitmq-bootstrap:
         condition: service_completed_successfully
       ms1-retrieval:
-        condition: service_started
+        condition: service_healthy
       ms2-classification:
-        condition: service_started
+        condition: service_healthy
       ms3-auth:
         condition: service_started
     networks:

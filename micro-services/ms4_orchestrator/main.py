@@ -80,7 +80,9 @@ def startup():
         raise RuntimeError("DSpace URL must use HTTPS in production")
     validate_jwt_configuration()
     init_schemas(engine)
-    Base.metadata.create_all(bind=engine)
+    Base.metadata.create_all(bind=engine, tables=[
+        table for table in Base.metadata.sorted_tables if table.schema == "ms4_orchestrator"
+    ])
 
     try:
         db = SessionLocal()

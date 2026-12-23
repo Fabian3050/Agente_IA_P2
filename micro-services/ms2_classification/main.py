@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from common.route_authorization import validate_route_authorization
 from common.service_auth import InternalServiceAuth, validate_service_configuration
+from common.db_permissions import grant_ms4_table_access
 from common.database import get_db, Base, engine, init_schemas
 from models import ClassificationRequest, ClassificationResultResponse, Category
 from services.classification_service import MS2ClassificationWorker
@@ -45,7 +46,7 @@ def startup():
     Base.metadata.create_all(bind=engine)
     if engine.dialect.name == "postgresql" and os.getenv("SERVICE_ID"):
         with engine.begin() as conn:
-            conn.exec_driver_sql('GRANT SELECT ON ms2_classification.llm_classification_log TO agente_ms4')
+            grant_ms4_table_access(conn, "ms2_classification")
 
 
 @app.get("/health")

@@ -21,6 +21,7 @@ from sqlalchemy import func, case
 from common.session_jwt import validate_jwt_configuration
 from common.route_authorization import validate_route_authorization
 from common.service_auth import InternalServiceAuth, validate_service_configuration
+from common.db_permissions import grant_ms4_table_access
 from common.database import get_db, Base, engine, SessionLocal, init_schemas
 from common.messaging import publish_event, start_background_consumer
 from common.rbac import require_admin, require_curator_or_admin
@@ -139,7 +140,7 @@ def startup():
     Base.metadata.create_all(bind=engine)
     if engine.dialect.name == "postgresql" and os.getenv("SERVICE_ID"):
         with engine.begin() as conn:
-            conn.exec_driver_sql('GRANT SELECT ON ms1_retrieval.candidate_match, ms1_retrieval.external_api_source TO agente_ms4')
+            grant_ms4_table_access(conn, "ms1_retrieval")
     try:
         start_background_consumer("dspace.retrieval.requests", process_rabbitmq_request)
         logger.info("[MS1] Consumidor de RabbitMQ iniciado para 'dspace.retrieval.requests'.")

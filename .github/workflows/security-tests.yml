@@ -56,28 +56,30 @@ jobs:
           export DATABASE_URL="postgresql+psycopg://$DB_USER:$DB_PASSWORD@$DB_HOST:$DB_PORT/$DB_NAME"
           export PYTHONPATH="micro-services:micro-services/ms3_auth"
           python micro-services/common/db_bootstrap.py
-          python micro-services/common/db_bootstrap.py
-          python - <<'PY'
-          import os
-          from sqlalchemy import create_engine, text
-          from sqlalchemy.engine import URL
-
-          for service in ("ms1", "ms2", "ms3", "ms4"):
-              url = URL.create(
-                  "postgresql+psycopg",
-                  username="agente_" + service,
-                  password=os.environ["DB_" + service.upper() + "_PASSWORD"],
-                  host=os.environ["DB_HOST"],
-                  port=int(os.environ["DB_PORT"]),
-                  database=os.environ["DB_NAME"],
-              )
-              engine = create_engine(url, hide_parameters=True)
-              with engine.connect() as conn:
-                  assert conn.execute(text("SELECT current_user")).scalar_one() == "agente_" + service
-                  if service == "ms3":
-                      assert conn.execute(text("SELECT has_table_privilege(current_user, 'ms3_auth.audit_log', 'INSERT')")).scalar_one()
-                      for privilege in ("UPDATE", "DELETE", "TRUNCATE"):
-                          assert not conn.execute(text("SELECT has_table_privilege(current_user, 'ms3_auth.audit_log', :p)"), {"p": privilege}).scalar_one()
-              engine.dispose()
-          print("All four role logins and audit permissions verified.")
+          # Exercise the same grant helper as MS1/MS2 startup on newly created ORM tables.
+          for service in ms1 ms2; do
+            if [ "$service" = ms1 ]; then directory=ms1_retrieval; else directory=ms2_classification; fi
+            password_var="DB_${service^^}_PASSWORD"
+            PYTHONPATH="micro-services:micro-services/$directory" \
+            DATABASE_URL="postgresql+psycopg://agente_$service:${!password_var}@$DB_HOST:$DB_PORT/$DB_NAME" \
+            python - "$directory" <<'PY'
+          import sys
+          from common.database import Base, engine
+          from common.db_permissions import grant_ms4_table_access
+          import models
+          Base.metadata.create_all(bind=engine)
+          with engine.begin() as conn:
+              grant_ms4_table_access(conn, sys.argv[1])
           PY
+          done
+          python tests/check_postgres_grants.py
+          # Simulate the previous deployment's missing/incorrect category privileges.
+          python - <<'PY'
+          from common.database import engine
+          with engine.begin() as conn:
+              conn.exec_driver_sql("REVOKE ALL PRIVILEGES ON ms2_classification.category FROM agente_ms4")
+              conn.exec_driver_sql("GRANT UPDATE ON ms2_classification.category TO agente_ms4")
+          PY
+          python micro-services/common/db_bootstrap.py
+          python micro-services/common/db_bootstrap.py
+          python tests/check_postgres_grants.py
