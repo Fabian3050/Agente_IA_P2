@@ -3,6 +3,8 @@ import io
 import json as _json
 import uuid
 import logging
+import asyncio
+import threading
 from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional, Tuple, Callable
 from collections import defaultdict
@@ -28,6 +30,8 @@ from services.proposal_adapter import (
 )
 
 logger = logging.getLogger(__name__)
+_PIPELINE_LOCK = threading.Lock()
+_PIPELINE_ACTIVE = set()
 
 
 class MS4Orchestrator:
@@ -214,6 +218,11 @@ class MS4Orchestrator:
         return alt_titles, first_author, pub_year
 
     def dispatch_retrieval_async(self, db: Session, proposal: EnrichmentProposal) -> bool:
+        proposal = lock_proposal(db, proposal)
+        require_state(proposal, ProposalStatus.DETECTADA, ProposalStatus.EN_RECUPERACION)
+        active = db.query(Job).filter_by(id_proposal=proposal.id, stage="Recuperacion", status="En_Progreso").first()
+        if active:
+            return False
         self._transition_status(db, proposal, ProposalStatus.EN_RECUPERACION, "Despacho_RabbitMQ_MS1")
         source_jobs: Dict[str, str] = {}
         primary_job_id = uuid.uuid4()
@@ -259,6 +268,13 @@ class MS4Orchestrator:
             logger.warning(f"[MS4] Propuesta {prop_id} no encontrada para respuesta de recuperación.")
             return
 
+        proposal = lock_proposal(db, proposal)
+        if not proposal.is_active or proposal.status.name != ProposalStatus.EN_RECUPERACION:
+            return
+        if payload.get("job_id"):
+            matching = db.query(Job).filter_by(id=uuid.UUID(str(payload["job_id"])), id_proposal=proposal.id).first()
+            if matching is None or matching.status != "En_Progreso":
+                return
         jobs = (
             db.query(Job)
             .filter(Job.id_proposal == proposal.id, Job.stage == "Recuperacion")
@@ -321,7 +337,7 @@ class MS4Orchestrator:
     ) -> None:
         if not value:
             return
-        val_str = ", ".join(str(x) for x in value) if isinstance(value, list) else str(value)
+        val_str = " || ".join(str(x) for x in value) if isinstance(value, list) else str(value)
         if not val_str.strip():
             return
 
@@ -331,6 +347,8 @@ class MS4Orchestrator:
             .first()
         )
         if existing:
+            if _normalize_field_value(existing.original_dspace_value):
+                return
             if existing.original_dspace_value is None and original_dspace_value is not None:
                 existing.original_dspace_value = original_dspace_value
             existing.proposed_value = val_str
@@ -358,7 +376,7 @@ class MS4Orchestrator:
         original_fields: Optional[Dict[str, Optional[str]]] = None,
     ) -> None:
         if consolidated.get("doi") and proposal.dspace_item and not proposal.dspace_item.doi:
-            proposal.dspace_item.doi = consolidated["doi"]
+            self._upsert_field_proposal(db, proposal.id, "dc.identifier.doi", consolidated["doi"], "MS1", "doi_candidato")
 
         orig_map = original_fields or {}
         fields_to_save = [
@@ -375,6 +393,7 @@ class MS4Orchestrator:
                 original_dspace_value=orig_map.get(f_name),
             )
 
+        db.query(ProposalFunding).filter_by(id_proposal=proposal.id).filter(ProposalFunding.is_approved == False).delete(synchronize_session=False)
         funders_list = consolidated.get("funders") or []
         if funders_list:
             for f in funders_list:
@@ -395,93 +414,133 @@ class MS4Orchestrator:
                 funding_grant_number=str(consolidated.get("funding_grant_number"))[:100] if consolidated.get("funding_grant_number") else None,
                 source=str(consolidated.get("funding_source") or "Crossref/OpenAlex")[:100],
             ))
-        db.commit()
+        db.flush()
 
     # -------------------------------------------------------------------------
     # 3. PIPELINE COMPLETO SÍNCRONO / ORQUESTADO
     # -------------------------------------------------------------------------
-    async def run_pipeline_for_item(self, db: Session, proposal: EnrichmentProposal) -> Dict[str, Any]:
-        job = Job(id_proposal=proposal.id, stage="Recuperacion", status="En_Progreso")
-        db.add(job)
-        db.commit()
-
-        dspace_item = proposal.dspace_item
-        exclusions = self._collect_reprocess_exclusions(db, dspace_item, current_proposal_id=proposal.id)
-        alt_titles_ms1, author_ms1, year_ms1 = self._extract_disambiguation_context(proposal)
+    async def run_pipeline_for_item(self, db, proposal, classify_with_ai=True, actor_id=None):
+        """Ruta común de campaña, ejecución individual y continuación de clasificación."""
+        pid = proposal.id
+        with _PIPELINE_LOCK:
+            if pid in _PIPELINE_ACTIVE:
+                return {"status": "BUSY"}
+            _PIPELINE_ACTIVE.add(pid)
+        conn = None
+        locked = False
         try:
-            res_ms1 = await self.ms1.retrieve(
-                item_id=proposal.id,
-                doi=dspace_item.doi if dspace_item else None,
-                title=dspace_item.title if dspace_item else None,
-                excluded_dois=exclusions["excluded_dois"] or None,
-                excluded_titles=exclusions["excluded_titles"] or None,
-                excluded_sources=exclusions["excluded_sources"] or None,
-                alternative_titles=alt_titles_ms1 or None,
-                author=author_ms1,
-                year=year_ms1,
-            )
-            outcome = res_ms1.get("outcome")
-            consolidated = res_ms1.get("consolidated", {})
-
-            if outcome == "COINCIDENCIA_DUDOSA":
-                if consolidated:
-                    self._apply_consolidated_metadata(db, proposal, consolidated)
-                self._transition_status(db, proposal, ProposalStatus.COINCIDENCIA_DUDOSA, "MS1_coincidencia_dudosa")
-                job.status = "Completado"
-                job.last_error = "Coincidencia dudosa: pendiente de validación humana"
+            if db.get_bind().dialect.name == "postgresql":
+                from sqlalchemy import text
+                conn = db.get_bind().connect()
+                key = int.from_bytes(pid.bytes[:8], "big", signed=True)
+                locked = bool(conn.execute(text("SELECT pg_try_advisory_lock(:key)"), {"key": key}).scalar())
+                if not locked:
+                    return {"status": "BUSY"}
+            proposal = lock_proposal(db, proposal)
+            require_state(proposal, ProposalStatus.DETECTADA, ProposalStatus.EN_RECUPERACION, ProposalStatus.EN_CLASIFICACION)
+            item = proposal.dspace_item
+            if proposal.status.name != ProposalStatus.EN_CLASIFICACION:
+                self._transition_status(db, proposal, ProposalStatus.EN_RECUPERACION, "Inicio_recuperacion")
+                job = self._stage_job(db, proposal, "Recuperacion")
+                exclusions = self._collect_reprocess_exclusions(db, item, current_proposal_id=pid)
+                alt, author, year = self._extract_disambiguation_context(proposal)
+                while job.retry_count < job.max_retries:
+                    job.status = "En_Progreso"
+                    job.retry_count += 1
+                    db.commit()
+                    try:
+                        res = await self.ms1.retrieve(item_id=pid, doi=item.doi, title=item.title,
+                            excluded_dois=exclusions["excluded_dois"], excluded_titles=exclusions["excluded_titles"],
+                            excluded_sources=exclusions["excluded_sources"], alternative_titles=alt, author=author, year=year)
+                        if res.get("outcome") == "ERROR":
+                            raise RuntimeError("Error de recuperación")
+                        outcome = res.get("outcome")
+                        consolidated = res.get("consolidated") or {}
+                        for source, status in (res.get("query_statuses") or {}).items():
+                            sj = Job(id_proposal=pid, stage="Recuperacion", source=source,
+                                     status="Fallido" if status == "fallida" else "Completado",
+                                     retry_count=(res.get("query_attempts") or {}).get(source, 1),
+                                     last_error="Fuente no disponible" if status == "fallida" else None)
+                            db.add(sj)
+                        upsert_field_proposal(db, proposal, "metadatos_recuperados", proposed_value={
+                            "best_source": res.get("best_source"), "max_score": res.get("max_score"),
+                            "doi": consolidated.get("doi"), "outcome": outcome,
+                            "query_statuses": res.get("query_statuses")}, source="MS1")
+                        if outcome not in ("DESCARTADA", "SIN_DATOS"):
+                            self._apply_consolidated_metadata(db, proposal, consolidated)
+                        job.status = "Completado"
+                        job.last_error = None
+                        self._transition_status(db, proposal,
+                            ProposalStatus.COINCIDENCIA_DUDOSA if outcome == "COINCIDENCIA_DUDOSA" else ProposalStatus.EN_CLASIFICACION,
+                            "MS1_coincidencia_dudosa" if outcome == "COINCIDENCIA_DUDOSA" else "MS1_consolidado")
+                        db.commit()
+                        if outcome == "COINCIDENCIA_DUDOSA":
+                            return {"status": outcome}
+                        break
+                    except Exception:
+                        db.rollback()
+                        job.status = "Reintentando" if job.retry_count < job.max_retries else "Fallido"
+                        job.last_error = "Error de recuperación; consulte los registros del servicio"
+                        db.commit()
+                        if job.status == "Reintentando":
+                            await asyncio.sleep(min(2 ** (job.retry_count - 1), 4))
+                if job.status != "Completado":
+                    self._transition_status(db, proposal, ProposalStatus.EN_REVISION, "MS1_error_max_reintentos")
+                    db.commit()
+                    return {"status": "ERROR_MS1"}
+            abstract_fp = next((f for f in proposal.field_proposals if f.field_name == "dc.description.abstract"), None)
+            abstract = (abstract_fp.original_dspace_value or abstract_fp.final_value or abstract_fp.proposed_value) if abstract_fp else None
+            if not classify_with_ai or not item.title or not abstract or len(abstract.strip()) < 50:
+                self._transition_status(db, proposal, ProposalStatus.EN_REVISION, "Sin_datos_revision_manual")
                 db.commit()
-                return {"status": "COINCIDENCIA_DUDOSA"}
-
-            if outcome in ["DESCARTADA", "SIN_DATOS"]:
-                job.status = "Fallido"
-                self._transition_status(db, proposal, ProposalStatus.EN_REVISION, f"MS1_{outcome}")
+                return {"status": "EN_REVISION"}
+            job = self._stage_job(db, proposal, "Clasificacion")
+            while job.retry_count < job.max_retries:
+                job.status = "En_Progreso"
+                job.retry_count += 1
                 db.commit()
-                return {"status": outcome}
-
-            self._apply_consolidated_metadata(db, proposal, consolidated)
-            job.status = "Completado"
-            self._transition_status(db, proposal, ProposalStatus.EN_CLASIFICACION, "MS1_consolidado")
+                try:
+                    res = await self.ms2.classify(item_id=pid, title=item.title, abstract=abstract, keywords=None)
+                    for scheme, key in (("OCDE", "ocde"), ("ODS", "ods")):
+                        vals = res.get(key + "_categories") or res.get("area_" + key)
+                        original = next((f.original_dspace_value for f in proposal.field_proposals if f.field_name == "area_" + key), None)
+                        if vals and not _normalize_field_value(original):
+                            upsert_item_categories(db, pid, scheme, vals, origin="LLM")
+                    job.status = "Completado"
+                    job.last_error = None
+                    self._transition_status(db, proposal, ProposalStatus.EN_REVISION, "MS2_clasificado")
+                    db.commit()
+                    return {"status": "EN_REVISION"}
+                except Exception:
+                    db.rollback()
+                    job.status = "Reintentando" if job.retry_count < job.max_retries else "Fallido"
+                    job.last_error = "Error de clasificación"
+                    db.commit()
+                    if job.status == "Reintentando":
+                        await asyncio.sleep(min(2 ** (job.retry_count - 1), 4))
+            self._transition_status(db, proposal, ProposalStatus.EN_REVISION, "MS2_error_max_reintentos")
             db.commit()
-        except Exception as e:
-            job.retry_count += 1
-            job.status = "Reintentando" if job.retry_count < job.max_retries else "Fallido"
-            job.last_error = str(e)
-            if job.retry_count >= job.max_retries:
-                self._transition_status(db, proposal, ProposalStatus.EN_REVISION, "MS1_error_max_reintentos")
-            db.commit()
-            return {"status": "ERROR_MS1", "error": str(e)}
+            return {"status": "ERROR_MS2"}
+        finally:
+            if conn is not None:
+                if locked:
+                    from sqlalchemy import text
+                    try:
+                        conn.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": key})
+                    finally:
+                        conn.close()
+                else:
+                    conn.close()
+            with _PIPELINE_LOCK:
+                _PIPELINE_ACTIVE.discard(pid)
 
-        job_cls = Job(id_proposal=proposal.id, stage="Clasificacion", status="En_Progreso")
-        db.add(job_cls)
+    def _stage_job(self, db, prop, stage):
+        job = db.query(Job).filter_by(id_proposal=prop.id, stage=stage, source=None).order_by(Job.created_at.desc()).first()
+        if job is None or job.status == "Completado":
+            job = Job(id_proposal=prop.id, stage=stage, status="Pendiente")
+            db.add(job)
         db.commit()
-
-        field_map = self._get_field_map(proposal)
-        try:
-            res_ms2 = await self.ms2.classify(
-                item_id=proposal.id,
-                title=dspace_item.title if dspace_item else None,
-                abstract=field_map.get("dc.description.abstract"),
-                keywords=field_map.get("dc.subject"),
-            )
-            ocde_raw = res_ms2.get("ocde_categories") or res_ms2.get("area_ocde")
-            if ocde_raw:
-                upsert_item_categories(db, proposal.id, "OCDE", ocde_raw, origin="LLM")
-            ods_raw = res_ms2.get("ods_categories") or res_ms2.get("area_ods")
-            if ods_raw:
-                upsert_item_categories(db, proposal.id, "ODS", ods_raw, origin="LLM")
-
-            job_cls.status = "Completado"
-            self._transition_status(db, proposal, ProposalStatus.EN_REVISION, "MS2_clasificado")
-            db.commit()
-            return {"status": "EN_REVISION"}
-        except Exception as e:
-            job_cls.retry_count += 1
-            job_cls.status = "Reintentando" if job_cls.retry_count < job_cls.max_retries else "Fallido"
-            job_cls.last_error = str(e)
-            if job_cls.retry_count >= job_cls.max_retries:
-                self._transition_status(db, proposal, ProposalStatus.EN_REVISION, "MS2_error_max_reintentos")
-            db.commit()
-            return {"status": "ERROR_MS2", "error": str(e)}
+        return job
 
     # -------------------------------------------------------------------------
     # 4. CURADURÍA HUMANA Y REVALIDACIÓN DE CONCURRENCIA

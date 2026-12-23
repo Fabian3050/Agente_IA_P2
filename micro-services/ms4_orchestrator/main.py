@@ -65,7 +65,9 @@ def process_rabbitmq_response(payload: dict):
         orchestrator.handle_retrieval_response(db, payload)
         logger.info(f"[MS4] Procesada respuesta RabbitMQ para ítem: {payload.get('item_id')}")
     except Exception as e:
-        logger.error(f"[MS4] Error procesando respuesta RabbitMQ en MS4: {e}")
+        logger.error("[MS4] Error procesando respuesta RabbitMQ en MS4")
+        db.rollback()
+        raise
     finally:
         db.close()
 

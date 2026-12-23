@@ -1,3 +1,4 @@
+import asyncio
 import time
 import uuid
 from datetime import datetime
@@ -59,6 +60,7 @@ class MS1RetrievalWorker:
     ) -> Dict[str, Any]:
         results_by_source = {}
         query_statuses = {}
+        query_attempts = {}
         match_scores = {}
         scored_candidates: List[Any] = []
         dspace_titles = [t for t in [title, *(alternative_titles or [])] if t and str(t).strip()]
@@ -111,61 +113,67 @@ class MS1RetrievalWorker:
                 match_scores[source_name] = 0.0
                 continue
 
-            try:
-                if has_doi:
-                    if source_name == "Crossref":
-                        meta = await get_by_doi_crossref(doi_clean)
-                    elif source_name == "OpenAlex":
-                        meta = await get_by_doi_openalex(doi_clean)
-                    elif source_name == "Unpaywall":
-                        meta = await get_metadata_by_doi_unpaywall(doi_clean)
-                    elif source_name == "Semantic Scholar":
-                        meta = await get_by_doi_semantic_scholar(doi_clean)
-                    elif source_name == "Europe PMC":
-                        meta = await get_by_doi_europe_pmc(doi_clean)
-                    if _is_excluded(meta):
-                        meta = None
-                else:
-                    if title:
-                        search_limit = 5 if (excluded_dois_set or excluded_titles_set) else 1
+            for attempt in range(1, 4):
+                query_attempts[source_name] = attempt
+                try:
+                    if has_doi:
                         if source_name == "Crossref":
-                            res_list = await search_crossref(title, limit=search_limit)
-                            meta = _pick_valid_candidate(res_list)
+                            meta = await get_by_doi_crossref(doi_clean)
                         elif source_name == "OpenAlex":
-                            candidates = await self.openalex_client.search_candidates_by_title(title, limit=search_limit)
-                            if candidates:
-                                meta_list = [c.get("metadata") for c in candidates if c.get("metadata")]
-                                meta = _pick_valid_candidate(meta_list)
-                                candidate_doi = meta.doi if meta else None
+                            meta = await get_by_doi_openalex(doi_clean)
+                        elif source_name == "Unpaywall":
+                            meta = await get_metadata_by_doi_unpaywall(doi_clean)
                         elif source_name == "Semantic Scholar":
-                            # Priorizar coincidencia exacta de título (/paper/search/match)
-                            meta = await get_by_exact_title_semantic_scholar(title)
-                            if _is_excluded(meta):
-                                meta = None
-                            if not meta:
-                                res_list = await search_semantic_scholar(title, limit=search_limit)
-                                meta = _pick_valid_candidate(res_list)
+                            meta = await get_by_doi_semantic_scholar(doi_clean)
                         elif source_name == "Europe PMC":
-                            res_list = await search_europe_pmc(title, limit=search_limit)
-                            meta = _pick_valid_candidate(res_list)
-
-                if meta:
-                    candidate_doi = meta.doi or candidate_doi
-                    if dspace_titles:
-                        score, _ = score_candidate(dspace_titles, author, year, meta)
+                            meta = await get_by_doi_europe_pmc(doi_clean)
+                        if _is_excluded(meta):
+                            meta = None
                     else:
-                        score = 0.0
-                    if not has_doi and score < TAU_DUBIOUS:
-                        query_result = "descartada"
+                        if title:
+                            search_limit = 5 if (excluded_dois_set or excluded_titles_set) else 1
+                            if source_name == "Crossref":
+                                res_list = await search_crossref(title, limit=search_limit)
+                                meta = _pick_valid_candidate(res_list)
+                            elif source_name == "OpenAlex":
+                                candidates = await self.openalex_client.search_candidates_by_title(title, limit=search_limit)
+                                if candidates:
+                                    meta_list = [c.get("metadata") for c in candidates if c.get("metadata")]
+                                    meta = _pick_valid_candidate(meta_list)
+                                    candidate_doi = meta.doi if meta else None
+                            elif source_name == "Semantic Scholar":
+                                # Priorizar coincidencia exacta de título (/paper/search/match)
+                                meta = await get_by_exact_title_semantic_scholar(title)
+                                if _is_excluded(meta):
+                                    meta = None
+                                if not meta:
+                                    res_list = await search_semantic_scholar(title, limit=search_limit)
+                                    meta = _pick_valid_candidate(res_list)
+                            elif source_name == "Europe PMC":
+                                res_list = await search_europe_pmc(title, limit=search_limit)
+                                meta = _pick_valid_candidate(res_list)
+    
+                    if meta:
+                        candidate_doi = meta.doi or candidate_doi
+                        if dspace_titles:
+                            score, _ = score_candidate(dspace_titles, author, year, meta)
+                        else:
+                            score = 0.0
+                        if not has_doi and score < TAU_DUBIOUS:
+                            query_result = "descartada"
+                        else:
+                            query_result = "exitosa"
+                        scored_candidates.append((score, source_name, meta))
                     else:
-                        query_result = "exitosa"
-                    scored_candidates.append((score, source_name, meta))
-                else:
-                    query_result = "sin_datos"
-
-            except Exception as e:
-                query_result = "fallida"
-                print(f"[MS1] Error consultando {source_name}: {e}")
+                        query_result = "sin_datos"
+    
+                except Exception as e:
+                    query_result = "fallida"
+                    print(f"[MS1] Error consultando {source_name}")
+                if query_result != "fallida":
+                    break
+                if attempt < 3:
+                    await asyncio.sleep(2 ** (attempt - 1))
 
             raw_json = meta.model_dump() if meta else {"error": query_result}
             cm = CandidateMatch(
@@ -225,7 +233,8 @@ class MS1RetrievalWorker:
             "max_score": max_score,
             "best_source": best_source,
             "consolidated": consolidated,
-            "query_statuses": query_statuses
+            "query_statuses": query_statuses,
+            "query_attempts": query_attempts
         }
 
     def _rank_sources(

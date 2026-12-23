@@ -1030,7 +1030,7 @@ async def validate_record(
     # El actor de esta validación nunca puede ser suplantado mediante la query.
     user_id = claims["sub"]
 
-    set_proposal_status(db, item, ProposalStatus.EN_REVISION, "Validacion_manual")
+    set_proposal_status(db, item, ProposalStatus.EN_CLASIFICACION, "Validacion_manual")
     item.updated_at = datetime.utcnow()
     db.flush()
     _DASHBOARD_STATS_CACHE["data"] = None
