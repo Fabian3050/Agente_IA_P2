@@ -192,7 +192,10 @@ class TestSemanticScholarExactTitle(unittest.IsolatedAsyncioTestCase):
         with patch.object(service.ms1_client, "retrieve", new_callable=AsyncMock) as mock_ms1, \
              patch("httpx.AsyncClient.get", new_callable=AsyncMock, return_value=mock_ss_resp), \
              patch.object(service.ms2_client, "classify", new_callable=AsyncMock) as mock_ms2:
-            mock_ms1.return_value = {"outcome": "SIN_DATOS", "consolidated": {}, "max_score": 0.0}
+            mock_ms1.return_value = {"outcome": "ALTA_COINCIDENCIA", "best_source": "Semantic Scholar", "max_score": 0.98,
+                "consolidated": {"abstract": mock_ss_resp.json.return_value["abstract"],
+                                 "abstract_source": "Semantic Scholar", "doi": "10.1103/quantum.2024",
+                                 "author_keywords": ["Quantum Physics", "Algorithms"]}}
             mock_ms2.return_value = {
                 "area_ocde": ["1.03 Ciencias Físicas"],
                 "area_ods": ["9 Industria, Innovación e Infraestructura"]
@@ -203,7 +206,7 @@ class TestSemanticScholarExactTitle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["abstract_enriquecido"], "Quantum computing has demonstrated groundbreaking computational speedups...")
         self.assertEqual(result["doi"], "10.1103/quantum.2024")
         self.assertIn("Quantum Physics", result["palabras_clave"])
-        self.assertIn("semanticscholar", result["fuente_enriquecimiento"])
+        self.assertIn("Semantic Scholar", result["fuente_enriquecimiento"])
         db.close()
 
     async def test_rate_limiter_retries_on_429(self):

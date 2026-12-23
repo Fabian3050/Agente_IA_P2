@@ -86,6 +86,8 @@ async def get_by_exact_title_semantic_scholar(title: str, client: Optional[httpx
                 # No se encontró coincidencia directa en /search/match
                 pass
         except Exception as e:
+            if isinstance(e, httpx.TransportError) or (isinstance(e, httpx.HTTPStatusError) and (e.response.status_code == 429 or e.response.status_code >= 500)):
+                raise
             print(f"[SemanticScholar] Error en /paper/search/match por título exacto: {e}")
 
         # 2. Endpoint complementario de búsqueda directa por prefijo de título: /paper/title:{title}
@@ -99,6 +101,8 @@ async def get_by_exact_title_semantic_scholar(title: str, client: Optional[httpx
                 if item and item.get("title"):
                     return _parse_semantic_scholar_item(item)
         except Exception as e:
+            if isinstance(e, httpx.TransportError) or (isinstance(e, httpx.HTTPStatusError) and (e.response.status_code == 429 or e.response.status_code >= 500)):
+                raise
             print(f"[SemanticScholar] Error en /paper/title por título exacto: {e}")
 
         return None
@@ -132,6 +136,8 @@ async def search_semantic_scholar(query: str, limit: int = 5) -> List[MetadataRe
             for item in items:
                 results.append(_parse_semantic_scholar_item(item))
         except Exception as e:
+            if isinstance(e, httpx.TransportError) or (isinstance(e, httpx.HTTPStatusError) and (e.response.status_code == 429 or e.response.status_code >= 500)):
+                raise
             print(f"Error fetching from Semantic Scholar: {e}")
             
     return results
@@ -152,6 +158,8 @@ async def get_by_doi_semantic_scholar(doi: str) -> Optional[MetadataResponse]:
             item = response.json()
             return _parse_semantic_scholar_item(item)
         except Exception as e:
+            if isinstance(e, httpx.TransportError) or (isinstance(e, httpx.HTTPStatusError) and (e.response.status_code == 429 or e.response.status_code >= 500)):
+                raise
             print(f"Error fetching from Semantic Scholar by DOI: {e}")
             
     return None
@@ -184,5 +192,7 @@ async def get_doi_by_title_and_abstract_semantic_scholar(title: Optional[str] = 
                 external_ids = items[0].get("externalIds", {})
                 return external_ids.get("DOI")
         except Exception as e:
+            if isinstance(e, httpx.TransportError) or (isinstance(e, httpx.HTTPStatusError) and (e.response.status_code == 429 or e.response.status_code >= 500)):
+                raise
             print(f"Error fetching DOI from Semantic Scholar by title and abstract: {e}")
     return None

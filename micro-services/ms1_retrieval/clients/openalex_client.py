@@ -38,6 +38,8 @@ class OpenAlexClient:
             response.raise_for_status()
             return self._parse_openalex_item(response.json())
         except Exception as e:
+            if isinstance(e, httpx.TransportError) or (isinstance(e, httpx.HTTPStatusError) and (e.response.status_code == 429 or e.response.status_code >= 500)):
+                raise
             print(f"[OpenAlex] Error recuperando DOI '{doi}': {e}")
             return None
 
@@ -92,6 +94,8 @@ class OpenAlexClient:
             candidates.sort(key=lambda x: x["similarity_score"], reverse=True)
 
         except Exception as e:
+            if isinstance(e, httpx.TransportError) or (isinstance(e, httpx.HTTPStatusError) and (e.response.status_code == 429 or e.response.status_code >= 500)):
+                raise
             print(f"[OpenAlex] Error buscando candidatos por título: {e}")
         finally:
             if not client:

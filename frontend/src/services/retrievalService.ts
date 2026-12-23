@@ -13,7 +13,7 @@ export const retrievalService = {
         latency: s.latency ? `${s.latency}` : '120ms',
         queries: s.queries_total ?? s.queries ?? 0,
         recovered: s.success_total ?? s.recovered ?? 0,
-        availability: s.availability_pct ?? 99.8,
+        availability: s.availability_pct ?? null,
         lastQuery: s.last_query || 'Reciente',
         docUrl: s.doc_url || 'https://scholar.google.com',
         avgScore: s.avg_match_score || 0.0

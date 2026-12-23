@@ -2,7 +2,7 @@ name: Security regression
 on:
   pull_request:
   push:
-    branches: [feature/ajustes-seguridad]
+    branches: [feature/ajustes-seguridad, feature/consolidacion-final, Develop]
 permissions:
   contents: read
 jobs:

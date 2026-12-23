@@ -67,6 +67,8 @@ async def search_europe_pmc(query: str, limit: int = 5) -> List[MetadataResponse
                     funding_source=funding_source
                 ))
         except Exception as e:
+            if isinstance(e, httpx.TransportError) or (isinstance(e, httpx.HTTPStatusError) and (e.response.status_code == 429 or e.response.status_code >= 500)):
+                raise
             print(f"Error fetching from Europe PMC: {e}")
             
     return results
@@ -140,6 +142,8 @@ async def get_by_doi_europe_pmc(doi: str) -> Optional[MetadataResponse]:
                 funding_source=funding_source
             )
         except Exception as e:
+            if isinstance(e, httpx.TransportError) or (isinstance(e, httpx.HTTPStatusError) and (e.response.status_code == 429 or e.response.status_code >= 500)):
+                raise
             print(f"Error fetching from Europe PMC by DOI: {e}")
             
     return None
@@ -171,5 +175,7 @@ async def get_doi_by_title_and_abstract_europe_pmc(title: Optional[str] = None, 
             if items:
                 return items[0].get("doi")
         except Exception as e:
+            if isinstance(e, httpx.TransportError) or (isinstance(e, httpx.HTTPStatusError) and (e.response.status_code == 429 or e.response.status_code >= 500)):
+                raise
             print(f"Error fetching DOI from Europe PMC by title and abstract: {e}")
     return None

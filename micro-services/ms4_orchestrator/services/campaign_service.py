@@ -192,6 +192,7 @@ class AnnualCampaignManager:
         """Fuerza el reinicio del estado de la campaña en memoria a Inactivo (IDLE)."""
         if self.is_running:
             return {"ok": False, "message": "Detenga la campaña antes de reiniciar.", "status": self.get_status()}
+        self.stop_requested = False
         self.status = "IDLE"
         self.current_step = "Estado de campaña reiniciado a Inactivo."
         self.current_item_title = None

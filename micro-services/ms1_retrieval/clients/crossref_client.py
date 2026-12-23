@@ -117,6 +117,8 @@ async def search_crossref(query: str, limit: int = 5) -> List[MetadataResponse]:
             for item in items:
                 results.append(_parse_crossref_item(item))
         except Exception as e:
+            if isinstance(e, httpx.TransportError) or (isinstance(e, httpx.HTTPStatusError) and (e.response.status_code == 429 or e.response.status_code >= 500)):
+                raise
             print(f"[Crossref] Error buscando por query '{query}': {e}")
             
     return results
@@ -137,6 +139,8 @@ async def get_by_doi_crossref(doi: str) -> Optional[MetadataResponse]:
             item = data.get("message", {})
             return _parse_crossref_item(item)
         except Exception as e:
+            if isinstance(e, httpx.TransportError) or (isinstance(e, httpx.HTTPStatusError) and (e.response.status_code == 429 or e.response.status_code >= 500)):
+                raise
             print(f"[Crossref] Error consultando DOI '{doi}': {e}")
             
     return None
@@ -165,5 +169,7 @@ async def get_doi_by_title_and_abstract_crossref(title: Optional[str] = None, ab
             if items:
                 return items[0].get("DOI")
         except Exception as e:
+            if isinstance(e, httpx.TransportError) or (isinstance(e, httpx.HTTPStatusError) and (e.response.status_code == 429 or e.response.status_code >= 500)):
+                raise
             print(f"[Crossref] Error buscando DOI por título: {e}")
     return None

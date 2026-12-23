@@ -14,6 +14,8 @@ Cubre los escenarios críticos de orquestación, concurrencia, exportación CSV,
 import os
 import sys
 import unittest
+import asyncio
+from unittest.mock import patch, AsyncMock
 import uuid
 import csv
 import io
@@ -151,20 +153,48 @@ class TestIntegrationV3(unittest.TestCase):
         self.assertEqual(prop.status.name, ProposalStatus.INVALIDADA)
         self.assertFalse(prop.is_active)
 
+    def test_consolidation_rejected_record_preserves_data(self):
+        _, prop = self._create_proposal("uuid-con-rej", ProposalStatus.EN_REVISION)
+        self.db.add(FieldProposal(id_proposal=prop.id, field_name="dc.subject", proposed_value="Candidato", source="Crossref"))
+        self.db.commit()
+        with patch.object(self.orchestrator.ms3, "record_audit", new_callable=AsyncMock):
+            asyncio.run(self.orchestrator.apply_curation(self.db, prop, uuid.uuid4(), "Rechazar", rejection_reason="No corresponde"))
+        self.assertEqual(prop.field_proposals[0].proposed_value, "Candidato")
+        self.assertEqual(prop.field_proposals[0].field_status, "Rechazado")
+        self.assertFalse(prop.is_active)
+        with self.assertRaises(ValueError):
+            asyncio.run(self.orchestrator.apply_curation(self.db, prop, uuid.uuid4(), "Aprobar"))
+
+    def test_consolidation_never_export_original_or_pending(self):
+        _, prop = self._create_proposal("uuid-con-no-overwrite", ProposalStatus.APROBADA)
+        self.db.add_all([
+            FieldProposal(id_proposal=prop.id, field_name="dc.description.abstract", original_dspace_value="Original",
+                          final_value="Nuevo", field_status="Aprobado"),
+            FieldProposal(id_proposal=prop.id, field_name="dc.subject", final_value="Pendiente", field_status="Pendiente"),
+            FieldProposal(id_proposal=prop.id, field_name="dc.rights.uri", final_value="cc-by", field_status="Aprobado"),
+        ])
+        self.db.commit()
+        batches = self.orchestrator.export_csv_zero_empty_cells(self.db, lambda uid: {"fields": {"dc.description.abstract": ["Original"]}})
+        self.assertEqual(batches[0]["columns"], ["dc.rights.uri", "id"])
+        with self.assertRaises(ValueError):
+            self.orchestrator.mark_as_loaded(self.db, prop.id)
+        result = self.orchestrator.mark_as_loaded(self.db, prop.id, dspace_live_fields={"dc.rights.uri": ["cc-by"], "dc.description.abstract": ["Original"]})
+        self.assertIn(result["result"], ("CERRADA", "EXPORTADA"))
+
     def test_csv_zero_empty_cells(self):
         fecha_mod = datetime.utcnow()
 
         _, prop1 = self._create_proposal("uuid-csv-001", ProposalStatus.APROBADA, title="Doc 1", last_modified_dspace=fecha_mod)
-        self.db.add(FieldProposal(id_proposal=prop1.id, field_name="dc.description.abstract", proposed_value="Abstract 1", final_value="Abstract 1"))
-        self.db.add(FieldProposal(id_proposal=prop1.id, field_name="dc.subject", proposed_value="IA, CRIS", final_value="IA, CRIS"))
+        self.db.add(FieldProposal(id_proposal=prop1.id, field_name="dc.description.abstract", proposed_value="Abstract 1", final_value="Abstract 1", field_status="Aprobado"))
+        self.db.add(FieldProposal(id_proposal=prop1.id, field_name="dc.subject", proposed_value="IA, CRIS", final_value="IA, CRIS", field_status="Aprobado"))
 
         _, prop2 = self._create_proposal("uuid-csv-002", ProposalStatus.APROBADA, title="Doc 2", last_modified_dspace=fecha_mod)
-        self.db.add(FieldProposal(id_proposal=prop2.id, field_name="dc.description.abstract", proposed_value="Abstract 2", final_value="Abstract 2"))
-        self.db.add(FieldProposal(id_proposal=prop2.id, field_name="dc.subject", proposed_value="Robotics, Vision", final_value="Robotics, Vision"))
+        self.db.add(FieldProposal(id_proposal=prop2.id, field_name="dc.description.abstract", proposed_value="Abstract 2", final_value="Abstract 2", field_status="Aprobado"))
+        self.db.add(FieldProposal(id_proposal=prop2.id, field_name="dc.subject", proposed_value="Robotics, Vision", final_value="Robotics, Vision", field_status="Aprobado"))
 
         _, prop3 = self._create_proposal("uuid-csv-003", ProposalStatus.APROBADA, title="Doc 3", last_modified_dspace=fecha_mod)
-        self.db.add(FieldProposal(id_proposal=prop3.id, field_name="dc.description.abstract", proposed_value="Abstract 3", final_value="Abstract 3"))
-        self.db.add(FieldProposal(id_proposal=prop3.id, field_name="dc.subject", proposed_value="Energy, Solar", final_value="Energy, Solar"))
+        self.db.add(FieldProposal(id_proposal=prop3.id, field_name="dc.description.abstract", proposed_value="Abstract 3", final_value="Abstract 3", field_status="Aprobado"))
+        self.db.add(FieldProposal(id_proposal=prop3.id, field_name="dc.subject", proposed_value="Energy, Solar", final_value="Energy, Solar", field_status="Aprobado"))
         self.db.add(_ms4_models.ProposalFunding(
             id_proposal=prop3.id,
             funding_agency="ANID",
@@ -288,7 +318,9 @@ class TestIntegrationV3(unittest.TestCase):
         ))
         self.db.commit()
 
-        res_loaded = self.orchestrator.mark_as_loaded(self.db, prop.id)
+        with self.assertRaises(ValueError):
+            self.orchestrator.mark_as_loaded(self.db, prop.id)
+        res_loaded = self.orchestrator.mark_as_loaded(self.db, prop.id, dspace_live_fields={"dc.description.abstract": "Resumen verificado"})
         self.assertEqual(res_loaded.get("result"), "CERRADA")
         self.db.refresh(prop)
         self.assertEqual(prop.status.name, ProposalStatus.CERRADA)
@@ -524,7 +556,10 @@ class TestIntegrationV3(unittest.TestCase):
         ms4_main.app.dependency_overrides[get_db] = lambda: self.db
         create_signed_jwt = import_service_module("ms4_orchestrator", "common.rbac").create_signed_jwt
         client = TestClient(ms4_main.app, headers={"Authorization": f"Bearer {create_signed_jwt('Admin')}"})
-        resp = client.post(f"/batches/{batch_filename}/pre-import-check")
+        ds = import_service_module("ms4_orchestrator", "services.dspace_service")
+        with patch.object(ds.DSpaceService, "get_fresh_author_metadata", new_callable=AsyncMock,
+                          return_value={"dc.description.abstract": [{"value": "Abstract manual en DSpace"}]}):
+            resp = client.post(f"/batches/{batch_filename}/pre-import-check")
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json()["batch_filename"], batch_filename)
         ms4_main.app.dependency_overrides.clear()

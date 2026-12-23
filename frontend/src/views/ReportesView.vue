@@ -260,7 +260,7 @@
               <div class="bg-gray-50 rounded-lg p-2.5 text-center">
                 <p class="text-[11px] text-[#6b7a90] mb-0.5">Efectividad</p>
                 <p class="text-sm font-semibold" :style="{ color: api.availability >= 80 ? '#2E7D32' : (api.availability >= 50 ? '#F57C00' : '#E53935') }">
-                  {{ api.availability }}%
+                  {{ api.availability == null ? "Sin datos" : api.availability + "%" }}
                 </p>
               </div>
             </div>
@@ -270,7 +270,7 @@
               <div
                 class="h-full rounded-full transition-all"
                 :style="{
-                  width: `${api.availability}%`,
+                  width: `${api.availability ?? 0}%`,
                   background: api.availability >= 80 ? '#00aea7' : (api.availability >= 50 ? '#F57C00' : '#E53935')
                 }"
               />

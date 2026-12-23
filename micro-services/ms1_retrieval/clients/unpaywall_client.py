@@ -48,6 +48,8 @@ async def get_by_doi_unpaywall(doi: str) -> Optional[dict]:
             response.raise_for_status()
             return response.json()
         except Exception as e:
+            if isinstance(e, httpx.TransportError) or (isinstance(e, httpx.HTTPStatusError) and (e.response.status_code == 429 or e.response.status_code >= 500)):
+                raise
             print(f"[Unpaywall] Error consultando DOI {doi}: {e}")
             return None
 

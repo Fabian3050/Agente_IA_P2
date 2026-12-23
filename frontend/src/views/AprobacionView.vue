@@ -17,6 +17,18 @@
       </Card>
     </div>
 
+    <Card v-if="canVerifyExport && exportedRows.length" customClass="mb-4 p-4">
+      <h3 class="text-sm font-semibold mb-2">Lotes pendientes de comprobación en DSpace</h3>
+      <p class="text-xs text-slate-500 mb-3">Compruebe el lote antes de cargarlo. Después de la importación, verifique los valores de cada publicación.</p>
+      <div v-for="batch in exportedBatches" :key="batch" class="flex items-center justify-between gap-3 py-2 border-b border-gray-100">
+        <span class="text-xs font-mono break-all">{{ batch }}</span>
+        <div class="flex gap-2 shrink-0">
+          <button :disabled="verificationBusy" @click="checkBatch(batch)" class="px-3 py-1 text-xs border rounded-md">Comprobar y descargar</button>
+          <button :disabled="verificationBusy" @click="verifyBatch(batch)" class="px-3 py-1 text-xs bg-teal-700 text-white rounded-md">Verificar carga</button>
+        </div>
+      </div>
+    </Card>
+
     <!-- Registros Enriquecidos Card -->
     <Card>
       <div class="p-4 border-b border-gray-50 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
@@ -140,14 +152,14 @@
                   <div class="w-14 h-1.5 bg-gray-100 rounded-full overflow-hidden">
                     <div
                       class="h-full rounded-full"
-                      :style="{ width: `${row.confianza}%`, background: row.confianza >= 90 ? '#2E7D32' : '#00aea7' }"
+                      :style="{ width: `${row.confianza ?? 0}%`, background: row.confianza >= 90 ? '#2E7D32' : '#00aea7' }"
                     />
                   </div>
                   <span
                     class="text-xs font-bold"
                     :style="{ color: row.confianza >= 90 ? '#2E7D32' : '#00aea7' }"
                   >
-                    {{ row.confianza }}%
+                    {{ row.confianza == null ? "Sin medición" : row.confianza + "%" }}
                   </span>
                 </div>
               </td>
@@ -831,6 +843,10 @@ const counters = computed(() => [
   { label: 'Editados', value: countEditados.value.toLocaleString('es-CL'), color: '#1565C0' },
 ])
 
+const canVerifyExport = computed(() => ['Admin', 'Administrador'].includes(authService.getStoredUser()?.role || ''))
+const exportedRows = ref<any[]>([])
+const exportedBatches = computed(() => [...new Set<string>(exportedRows.value.map(r => r.batch_filename).filter(Boolean))])
+const verificationBusy = ref(false)
 const pendingList = ref<any[]>([])
 const history = ref<any[]>([])
 const realProposals = ref<any[]>([])
@@ -839,11 +855,12 @@ const loadRealData = async () => {
   loading.value = true
   try {
     const [queueRes, proposals, auditLogs] = await Promise.all([
-      proposalService.getQueue({ estado: 'ENRIQUECIDO,EXPORTADO,SINCRONIZADO_DSPACE,COMPLETO', size: 1000 }),
+      proposalService.getQueue({ estado: 'ENRIQUECIDO,EXPORTADO,SINCRONIZADO_DSPACE,COMPLETO,RECHAZADO', size: 1000 }),
       proposalService.listProposals(),
-      auditService.getAuditLogs()
+      canVerifyExport.value ? auditService.getAuditLogs() : Promise.resolve([])
     ])
     realProposals.value = proposals
+    exportedRows.value = (queueRes.items || []).filter(it => it.estado_v4 === "Exportada" && it.batch_filename)
 
     // Limpiar caché obsoleta en localStorage para evitar falsas aprobaciones por dspace_uuid
     try {
@@ -893,7 +910,7 @@ const loadRealData = async () => {
         }
 
         const score = recMeta.max_score || recMeta.match_score
-        const confianza = score ? Math.round(Number(score) * 100) : 95
+        const confianza = score == null ? null : Math.round(Number(score) * 100)
 
         const mappedRecord = {
           fullId: it.id,
@@ -906,7 +923,7 @@ const loadRealData = async () => {
           camposList: campos,
           valor: preview,
           fuente: it.fuente_enriquecimiento || recMeta.best_source || (recMeta.sources ? (Array.isArray(recMeta.sources) ? recMeta.sources.join(', ') : recMeta.sources) : 'Agente IA / Fuentes Académicas'),
-          confianza: confianza >= 50 ? confianza : 95,
+          confianza,
           responsable: 'Curador VRIIC',
           rol: 'Curador',
           resumenOriginal: it.resumen_original || '[Campo incompleto / Sin resumen original]',
@@ -963,7 +980,7 @@ const loadRealData = async () => {
           camposList: [p.field_name || p.field || 'Metadato'],
           valor: p.suggested_value || p.new_value || p.value || 'Propuesta de valor recuperado',
           fuente: p.source || p.best_source || 'Motor IA / OpenAlex',
-          confianza: p.confidence ? Math.round(p.confidence * 100) : 95,
+          confianza: p.confidence == null ? null : Math.round(p.confidence * 100),
           responsable: 'Curador VRIIC',
           rol: 'Curador',
           resumenOriginal: '[Campo incompleto / No registrado]'
@@ -1198,15 +1215,46 @@ const saveEditedMetadata = async () => {
 }
 
 const reprocessRejected = async () => {
+  if (!confirm('Crear una nueva versión de las publicaciones rechazadas para la próxima campaña?')) return
   try {
-    const local = JSON.parse(localStorage.getItem('curator_resolved_records') || '{}')
-    for (const k of Object.keys(local)) {
-      if (local[k] === 'rechazado') delete local[k]
+    const data = await proposalService.getQueue({ estado: 'RECHAZADO', size: 1000 })
+    const latest = new Map<string, any>()
+    for (const row of data.items) latest.set(row.dspace_uuid, row)
+    let count = 0
+    for (const row of latest.values()) {
+      try { await proposalService.requeueQueueItem(row.id); count++ } catch {}
     }
-    localStorage.setItem('curator_resolved_records', JSON.stringify(local))
-  } catch {}
-  alert('Los registros rechazados han sido reiniciados para re-procesarse automáticamente con el agente inteligente.')
-  await loadRealData()
+    alert(`Se reencolaron ${count} publicaciones. Ejecute la campaña para procesarlas.`)
+    await loadRealData()
+  } catch (err: any) {
+    alert(err?.response?.data?.detail || err.message)
+  }
+}
+
+const checkBatch = async (filename: string) => {
+  verificationBusy.value = true
+  try {
+    const result = await proposalService.preImportCheck(filename)
+    for (const batch of result.clean_batches || []) downloadBatch(batch.csv_content, batch.batch_filename)
+    alert(result.clean_batches?.length ? 'Comprobación realizada. Utilice únicamente los archivos recién descargados.' : 'No quedan campos válidos para importar en este lote.')
+    await loadRealData()
+  } catch (err: any) { alert(err?.response?.data?.detail || err.message) }
+  finally { verificationBusy.value = false }
+}
+
+const verifyBatch = async (filename: string) => {
+  verificationBusy.value = true
+  try {
+    let count = 0, pending = 0
+    for (const row of exportedRows.value.filter(r => r.batch_filename === filename)) {
+      const result: any = await proposalService.markLoaded(row.id)
+      if (result.result === 'CERRADA') count++
+      else pending++
+    }
+    alert(`Verificación real: ${count} cerradas, ${pending} sin cierre completo.`)
+    await loadRealData()
+  } catch (err: any) { alert(err?.response?.data?.detail || err.message) }
+  finally { verificationBusy.value = false }
 }
 
 const openCsvPreviewModal = async () => {

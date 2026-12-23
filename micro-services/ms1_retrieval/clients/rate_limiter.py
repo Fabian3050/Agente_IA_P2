@@ -48,8 +48,10 @@ class ProviderRateLimiter:
         for attempt in range(max_retries + 1):
             await self.acquire(provider)
             resp = await client.get(url, **kwargs)
-            if resp.status_code != 429 or attempt >= max_retries:
+            if resp.status_code != 429 and resp.status_code < 500:
                 return resp
+            if attempt >= max_retries:
+                raise httpx.HTTPStatusError("Proveedor temporalmente no disponible", request=resp.request, response=resp)
 
             retry_after_raw = resp.headers.get("Retry-After") if getattr(resp, "headers", None) else None
             delay = 2.0 * (2 ** attempt)

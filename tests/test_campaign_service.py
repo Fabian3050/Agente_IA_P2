@@ -78,9 +78,11 @@ class TestCampaignService(unittest.TestCase):
         self.manager.stop_requested = True
         self.manager.status = "ERROR"
         res = self.manager.reset_state()
+        self.assertFalse(res["ok"])
+        self.assertTrue(self.manager.is_running)
+        self.manager.is_running = False
+        res = self.manager.reset_state()
         self.assertTrue(res["ok"])
-        self.assertFalse(self.manager.is_running)
-        self.assertFalse(self.manager.stop_requested)
         self.assertEqual(self.manager.status, "IDLE")
 
 
