@@ -259,6 +259,7 @@ class DSpaceService:
             "rights": rights_candidate, # Derechos de acceso
             "license": license_candidate, # Licencia (ej. cc-by)
             "uri": get_metadata_value("dc.identifier.uri"), # Link público usualmente
+            "last_modified": indexable_object.get("lastModified"),
             "all_metadata": metadata
         }
         
@@ -400,6 +401,36 @@ class DSpaceService:
             return None
         metadata = result.get("all_metadata")
         return metadata if isinstance(metadata, dict) else None
+
+    @staticmethod
+    def metadata_snapshot(metadata):
+        from services.proposal_adapter import DSPACE_RECONCILABLE_FIELDS, OCDE_DSPACE_FIELD, ODS_DSPACE_FIELD
+        aliases = {
+            "area_ocde": [OCDE_DSPACE_FIELD], "area_ods": [ODS_DSPACE_FIELD],
+            "dc.description.sponsorship": ["dc.description.sponsorship", "oairecerif.funding", "oairecerif.funder", "oaire.fundingStream", "dc.contributor.funder", "crisfund.funding", "project.funding"],
+            "dc.rights.accessRights": ["dc.rights.accessRights", "dc.rights", "oaire.openAccess"],
+            "dc.rights.uri": ["dc.rights.uri", "dc.rights.license", "oaire.licenseCondition", "cclicense.uri"],
+        }
+        return {field: [str(entry["value"]).strip() for key in aliases.get(field, [field])
+                        for entry in metadata.get(key, []) if isinstance(entry, dict) and entry.get("value") and str(entry["value"]).strip()]
+                for field in DSPACE_RECONCILABLE_FIELDS}
+
+    async def fetch_live_snapshots(self, proposals):
+        """Falla de forma cerrada: jamás sustituir DSpace por caché o datos de la propuesta."""
+        from fastapi import HTTPException
+        results = {}
+        for prop in proposals:
+            uid = prop.dspace_item.uuid_dspace
+            if uid in results:
+                continue
+            try:
+                metadata = await self.get_fresh_author_metadata(uid)
+                if not isinstance(metadata, dict):
+                    raise ValueError("Metadatos no disponibles")
+                results[uid] = {"fields": self.metadata_snapshot(metadata)}
+            except Exception as exc:
+                raise HTTPException(503, "No se pudo comprobar el registro vigente en DSpace-CRIS.") from exc
+        return results
 
     async def get_person_orcid_index(self):
         """Resuelve UUID Person de DSpace-CRIS a ORCID institucional exacto."""
@@ -635,6 +666,11 @@ class DSpaceService:
                 if is_missing_license:
                     falencias.append("SIN_LICENCIA")
 
+                original_fields = self.metadata_snapshot(item.get("all_metadata") or {})
+                if not original_fields["area_ocde"]:
+                    falencias.append("SIN_OCDE")
+                if not original_fields["area_ods"]:
+                    falencias.append("SIN_ODS")
                 # Si le falta cualquiera de los metadatos analizados, es candidato para enriquecimiento
                 if falencias:
                     candidatos_pag.append({
@@ -645,7 +681,9 @@ class DSpaceService:
                         "tipo_falencia": ", ".join(falencias),
                         "derechos_acceso": rights_val if not is_missing_rights else None,
                         "licencia": license_val if not is_missing_license else None,
-                        "resumen_original": abs_val if not is_any_missing_abs else None
+                        "resumen_original": abs_val if not is_any_missing_abs else None,
+                        "original_fields": original_fields,
+                        "last_modified_dspace": datetime.fromisoformat(item["last_modified"].replace("Z", "+00:00")).replace(tzinfo=None) if item.get("last_modified") else None
                     })
                     
             return (
@@ -847,3 +885,10 @@ class DSpaceService:
             "ya_existentes_en_cola": ya_existentes,
             "identidades_autoria_actualizadas": author_count,
         }
+async def live_export_checker(db, proposals=None):
+    from models import EnrichmentProposal, Status, ProposalStatus
+    if proposals is None:
+        proposals = db.query(EnrichmentProposal).join(Status).filter(
+            Status.name.in_([ProposalStatus.APROBADA, ProposalStatus.EXPORTADA])).all()
+    snapshots = await DSpaceService().fetch_live_snapshots(proposals)
+    return snapshots.get

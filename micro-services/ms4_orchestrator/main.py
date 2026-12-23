@@ -186,18 +186,19 @@ async def curate_publication(
         decision=payload.decision,
         edited_fields=payload.edited_fields,
         rejection_reason=payload.rejection_reason,
-        dspace_live_last_modified=payload.dspace_live_last_modified,
-        dspace_live_fields=payload.dspace_live_fields,
+        dspace_live_last_modified=None,
+        dspace_live_fields=None,
     )
     return result
 
 
 @app.post("/export-csv", dependencies=[Depends(require_curator_or_admin)])
-def export_csv(db: Session = Depends(get_db), claims: dict = Depends(require_curator_or_admin)):
+async def export_csv(db: Session = Depends(get_db), claims: dict = Depends(require_curator_or_admin)):
     """
     Bloque 5: Exportación masiva segura con CERO celdas vacías agrupadas por combinación.
     """
-    batches = orchestrator.export_csv_zero_empty_cells(db, user_id=claims["sub"])
+    from services.dspace_service import live_export_checker
+    batches = orchestrator.export_csv_zero_empty_cells(db, await live_export_checker(db), user_id=claims["sub"])
     return {"total_batches": len(batches), "batches": batches}
 
 
@@ -207,7 +208,12 @@ async def pre_import_check(batch_filename: str, db: Session = Depends(get_db)):
     Verificación previa a la carga por el Administrador:
     Reconcilia los ítems del lote contra DSpace-CRIS y regenera el CSV limpio si hubo cambios.
     """
-    res = orchestrator.pre_import_check_batch(db, batch_filename=batch_filename)
+    from services.dspace_service import live_export_checker
+    from models import DSpaceSyncLog
+    ids = [log.id_proposal for log in db.query(DSpaceSyncLog).filter_by(batch_filename=batch_filename, sync_type="Export_CSV").all()]
+    props = db.query(EnrichmentProposal).filter(EnrichmentProposal.id.in_(ids)).all()
+    checker = await live_export_checker(db, props)
+    res = orchestrator.pre_import_check_batch(db, batch_filename=batch_filename, dspace_live_checker=checker)
     if "error" in res:
         raise HTTPException(status_code=404, detail=res["error"])
     return res

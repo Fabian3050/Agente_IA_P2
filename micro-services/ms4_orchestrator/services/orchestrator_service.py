@@ -24,7 +24,7 @@ from services.proposal_adapter import (
     parse_dspace_live_result,
     reconcile_proposal_with_dspace,
     upsert_item_categories,
-    get_proposal_categories_by_scheme, get_or_create_status, require_state, lock_proposal, InvalidStateTransitionError, upsert_field_proposal,
+    get_proposal_categories_by_scheme, get_or_create_status, require_state, lock_proposal, InvalidStateTransitionError, upsert_field_proposal, DSPACE_RECONCILABLE_FIELDS, OCDE_DSPACE_FIELD, ODS_DSPACE_FIELD, _normalize_field_value,
 )
 
 logger = logging.getLogger(__name__)
@@ -744,256 +744,110 @@ class MS4Orchestrator:
     # -------------------------------------------------------------------------
     # 5. EXPORTACIÓN CSV EN DOS PASOS Y AGRUPACIÓN POR SUBCONJUNTO (CERO CELDAS VACÍAS)
     # -------------------------------------------------------------------------
-    def export_csv_zero_empty_cells(
-        self,
-        db: Session,
-        dspace_live_checker: Optional[Callable[[str], Optional[datetime]]] = None,
-        user_id: Optional[str] = None,
-    ) -> List[Dict[str, Any]]:
-        expire_stale_exported_proposals(db, dspace_live_checker=dspace_live_checker)
-        st_aprobada = self.get_status_by_name(db, ProposalStatus.APROBADA)
-        proposals = db.query(EnrichmentProposal).filter(EnrichmentProposal.id_status == st_aprobada.id).all()
-        if not proposals:
-            return []
+    def materialize_export_fields(self, db, prop):
+        """Una representación canónica verificable por cada campo normalizado."""
+        cats = get_proposal_categories_by_scheme(db, prop, approved_only=True)
+        values = {"area_ocde": cats["OCDE"], "area_ods": cats["ODS"],
+                  "dc.description.sponsorship": list(dict.fromkeys(f.funding_agency for f in prop.fundings if f.is_approved and f.funding_agency))}
+        for name, vals in values.items():
+            existing = next((f for f in prop.field_proposals if f.field_name == name), None)
+            if vals and (existing is None or existing.field_status == "Pendiente"):
+                upsert_field_proposal(db, prop, name, proposed_value=" || ".join(vals), field_status="Aprobado")
 
-        valid_proposals: List[EnrichmentProposal] = []
-        for prop in proposals:
-            dspace_item = prop.dspace_item
-            if dspace_live_checker and dspace_item:
-                live_modified, live_fields = parse_dspace_live_result(dspace_live_checker(dspace_item.uuid_dspace))
-                rec_res = reconcile_proposal_with_dspace(db, prop, live_modified, live_fields=live_fields)
-                if rec_res["status"] == "INVALIDATED_ALL":
-                    db.add(DSpaceSyncLog(
-                        id_proposal=prop.id,
-                        sync_type="Verification",
-                        http_status_code=409,
-                        details_json={"reason": "Invalidated_External_Change", **rec_res},
-                    ))
-                    db.commit()
-                    continue
-                if rec_res["status"] == "PARTIAL_INVALIDATED":
-                    db.add(DSpaceSyncLog(
-                        id_proposal=prop.id,
-                        sync_type="Verification",
-                        http_status_code=200,
-                        details_json={"reason": "Partial_Field_Invalidation", **rec_res},
-                    ))
-                    db.commit()
-            valid_proposals.append(prop)
-
-        if not valid_proposals:
-            return []
-
-        MULTIVALUE_CSV_FIELDS = {
-            "dc.subject",
-            "cris.concept",
-        }
-        INTERNAL_EXCLUDED_FIELDS = {
-            "tipo_recurso",
-            "tipo_falencia",
-            "metadatos_recuperados",
-            "dc.description.sponsorship",
-            "area_ocde",
-            "area_ods",
-        }
-
-        def _format_csv_val(field_name: str, raw_val: Any) -> str:
-            if raw_val is None:
-                return ""
-            s = str(raw_val).strip()
-            if not s or s in ("[]", "null", "None"):
-                return ""
-            if field_name in MULTIVALUE_CSV_FIELDS:
-                if s.startswith("["):
-                    try:
-                        parsed = _json.loads(s)
-                        if isinstance(parsed, list):
-                            items = []
-                            for x in parsed:
-                                if isinstance(x, dict):
-                                    lbl = x.get("codigo_disciplina") or x.get("numero_ods") or x.get("nombre_disciplina") or x.get("nombre_ods") or str(x)
-                                    items.append(str(lbl).strip())
-                                elif str(x).strip():
-                                    items.append(str(x).strip())
-                            return " || ".join(items)
-                    except Exception:
-                        pass
-                if " || " in s:
-                    return " || ".join(p.strip() for p in s.split("||") if p.strip())
-                if ", " in s:
-                    return " || ".join(p.strip() for p in s.split(",") if p.strip())
-            return s
-
-        batches = defaultdict(list)
-        for prop in valid_proposals:
-            dspace_uuid = prop.dspace_item.uuid_dspace if prop.dspace_item else str(prop.id)
-            row: Dict[str, str] = {"id": dspace_uuid}
-            for fp in prop.field_proposals:
-                if fp.field_status in ("Rechazado", "Invalidado") or fp.field_name in INTERNAL_EXCLUDED_FIELDS:
-                    continue
-                val = fp.final_value if fp.final_value is not None else fp.proposed_value
-                formatted = _format_csv_val(fp.field_name, val)
-                if formatted:
-                    row[fp.field_name] = formatted
-
-            # Serializar entidades normalizadas aprobadas (ProposalFunding e ItemCategory) con delimitador ' || '
-            if prop.fundings:
-                agencies = []
-                for f in prop.fundings:
-                    if getattr(f, "is_approved", False) and f.funding_agency and f.funding_agency.strip() and f.funding_agency.strip() not in agencies:
-                        agencies.append(f.funding_agency.strip())
-                if agencies:
-                    row["dc.description.sponsorship"] = " || ".join(agencies)
-
-            cats_approved = get_proposal_categories_by_scheme(db, prop, approved_only=True)
-            if cats_approved["OCDE"]:
-                row["area_ocde"] = " || ".join(cats_approved["OCDE"])
-            if cats_approved["ODS"]:
-                row["area_ods"] = " || ".join(cats_approved["ODS"])
-
-            if len(row) <= 1:
+    def csv_row(self, prop):
+        row = {"id": prop.dspace_item.uuid_dspace}
+        for fp in prop.field_proposals:
+            if fp.field_name not in DSPACE_RECONCILABLE_FIELDS or fp.field_status not in ("Aprobado", "Editado"):
                 continue
+            # El enriquecimiento agrega datos faltantes; nunca sobrescribe campos originales.
+            if _normalize_field_value(fp.original_dspace_value):
+                continue
+            val = fp.final_value if fp.final_value is not None else fp.proposed_value
+            if not _normalize_field_value(val):
+                continue
+            if fp.field_name in {"dc.subject", "cris.concept", "area_ocde", "area_ods", "dc.description.sponsorship"}:
+                val = _normalize_field_value(val)
+            key = {"area_ocde": OCDE_DSPACE_FIELD, "area_ods": ODS_DSPACE_FIELD}.get(fp.field_name, fp.field_name)
+            row[key] = str(val).strip()
+        return row
 
-            cols = tuple(sorted(row.keys()))
-            batches[cols].append((prop, row))
-
-        stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-        out_batches = []
-        for idx, (cols, item_rows) in enumerate(batches.items(), start=1):
-            batch_filename = f"batch_{stamp}_{idx}.csv"
+    def _group_csv(self, db, proposals, *, export=False, user_id=None):
+        batches = defaultdict(list)
+        for prop in proposals:
+            self.materialize_export_fields(db, prop)
+            row = self.csv_row(prop)
+            if len(row) > 1:
+                batches[tuple(["id"] + sorted(k for k in row if k != "id"))].append((prop, row))
+        result = []
+        for cols, entries in batches.items():
+            filename = f"batch_{datetime.utcnow():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:10]}.csv"
             buf = io.StringIO()
-            writer = csv.DictWriter(buf, fieldnames=list(cols), quoting=csv.QUOTE_ALL)
+            writer = csv.DictWriter(buf, fieldnames=cols, quoting=csv.QUOTE_ALL)
             writer.writeheader()
-
-            for prop, row in item_rows:
-                assert all(row.get(c) for c in cols), f"Error de gobierno: Celda vacía detectada en lote para propuesta {prop.id}"
+            for prop, row in entries:
                 writer.writerow(row)
-                self._transition_status(db, prop, ProposalStatus.EXPORTADA, "Exportacion_CSV")
-                prop.csv_expires_at = datetime.utcnow() + timedelta(days=CSV_EXPIRATION_DAYS)
-                db.add(DSpaceSyncLog(
-                    id_proposal=prop.id,
-                    batch_filename=batch_filename,
-                    sync_type="Export_CSV",
-                    http_status_code=200,
-                ))
+                if export:
+                    require_state(prop, ProposalStatus.APROBADA)
+                    self._transition_status(db, prop, ProposalStatus.EXPORTADA, "Exportacion_CSV")
+                    prop.csv_expires_at = datetime.utcnow() + timedelta(days=CSV_EXPIRATION_DAYS)
+                    db.add(DSpaceSyncLog(id_proposal=prop.id, batch_filename=filename, sync_type="Export_CSV", http_status_code=200))
+            if export and user_id:
+                self._enqueue_audit_outbox(db, user_id, entries[0][0].id, "Exportar", new_value={"archivo": filename, "total_exportados": len(entries)})
+            result.append({"batch_filename": filename, "columns": list(cols), "total_rows": len(entries),
+                           "proposal_ids": [str(p.id) for p, _ in entries], "csv_content": buf.getvalue()})
+        return result
 
-            if user_id:
-                from services.audit_outbox import enqueue_audit
-                enqueue_audit(db, user_id=user_id, action="Exportar", new_value={"archivo": batch_filename, "total_exportados": len(item_rows)})
-            db.commit()
-            out_batches.append({
-                "batch_filename": batch_filename,
-                "columns": list(cols),
-                "total_rows": len(item_rows),
-                "csv_content": buf.getvalue(),
-            })
-
-        return out_batches
+    def export_csv_zero_empty_cells(self, db, dspace_live_checker=None, user_id=None):
+        expire_stale_exported_proposals(db, dspace_live_checker=dspace_live_checker)
+        proposals = db.query(EnrichmentProposal).join(Status).filter(Status.name == ProposalStatus.APROBADA).all()
+        valid = []
+        for prop in proposals:
+            prop = lock_proposal(db, prop)
+            if not prop.is_active or prop.status.name != ProposalStatus.APROBADA:
+                continue
+            self.materialize_export_fields(db, prop)
+            if dspace_live_checker:
+                live_mod, live_fields = parse_dspace_live_result(dspace_live_checker(prop.dspace_item.uuid_dspace))
+                if live_fields is None and live_mod is None:
+                    raise InvalidStateTransitionError("No hay comprobación vigente de DSpace.")
+                rec = reconcile_proposal_with_dspace(db, prop, live_mod, live_fields)
+                if rec["status"] == "INVALIDATED_ALL":
+                    continue
+            valid.append(prop)
+        result = self._group_csv(db, valid, export=True, user_id=user_id)
+        db.commit()
+        return result
 
     export_approved_proposals_csv = export_csv_zero_empty_cells
 
-    def pre_import_check_batch(
-        self,
-        db: Session,
-        batch_filename: str,
-        dspace_live_checker: Optional[Callable[[str], Any]] = None,
-    ) -> Dict[str, Any]:
-        """
-        Verificación previa a la carga por el Administrador:
-        Ejecuta reconcile_proposal_with_dspace sobre las propuestas del lote indicado
-        y regenera un CSV limpio excluyendo campos invalidados en el intertanto.
-        """
-        logs = (
-            db.query(DSpaceSyncLog)
-            .filter(
-                DSpaceSyncLog.batch_filename == batch_filename,
-                DSpaceSyncLog.sync_type == "Export_CSV",
-            )
-            .all()
-        )
+    def pre_import_check_batch(self, db, batch_filename, dspace_live_checker=None):
+        logs = db.query(DSpaceSyncLog).filter_by(batch_filename=batch_filename, sync_type="Export_CSV").all()
         if not logs:
-            return {"error": f"Lote '{batch_filename}' no encontrado"}
-
-        proposal_ids = list(dict.fromkeys(l.id_proposal for l in logs))
-        proposals = db.query(EnrichmentProposal).filter(EnrichmentProposal.id.in_(proposal_ids)).all()
-
-        results = []
-        valid_proposals: List[EnrichmentProposal] = []
-        regenerated_needed = False
-
-        for prop in proposals:
-            dspace_item = prop.dspace_item
-            rec_res = {"status": "UNCHANGED", "invalidated_fields": [], "loaded_fields": []}
-            if dspace_live_checker and dspace_item:
-                live_mod, live_fields = parse_dspace_live_result(dspace_live_checker(dspace_item.uuid_dspace))
-                rec_res = reconcile_proposal_with_dspace(db, prop, live_mod, live_fields=live_fields)
-                if rec_res["invalidated_fields"] or rec_res["status"] in ("INVALIDATED_ALL", "PARTIAL_INVALIDATED"):
-                    regenerated_needed = True
-                    db.add(DSpaceSyncLog(
-                        id_proposal=prop.id,
-                        batch_filename=batch_filename,
-                        sync_type="Verification",
-                        http_status_code=409 if rec_res["status"] == "INVALIDATED_ALL" else 200,
-                        details_json={"event": "Pre_Import_Check", **rec_res},
-                    ))
-            results.append({
-                "proposal_id": str(prop.id),
-                "uuid_dspace": dspace_item.uuid_dspace if dspace_item else None,
-                "status": prop.status.name if prop.status else None,
-                **rec_res,
-            })
-            if rec_res["status"] not in ("INVALIDATED_ALL", "CLOSED_VERIFIED"):
-                valid_proposals.append(prop)
-
+            return {"error": "Lote no encontrado"}
+        if not dspace_live_checker:
+            raise InvalidStateTransitionError("Se requiere comprobación vigente de DSpace.")
+        valid, results = [], []
+        for log in logs:
+            prop = db.query(EnrichmentProposal).filter_by(id=log.id_proposal).one()
+            prop = lock_proposal(db, prop)
+            latest = db.query(DSpaceSyncLog).filter_by(id_proposal=prop.id, sync_type="Export_CSV").order_by(DSpaceSyncLog.synced_at.desc()).first()
+            if prop.status.name != ProposalStatus.EXPORTADA or not prop.csv_expires_at or prop.csv_expires_at <= datetime.utcnow() or latest.batch_filename != batch_filename:
+                results.append({"proposal_id": str(prop.id), "status": "LOTE_NO_VIGENTE"})
+                continue
+            self.materialize_export_fields(db, prop)
+            live_mod, fields = parse_dspace_live_result(dspace_live_checker(prop.dspace_item.uuid_dspace))
+            if fields is None:
+                raise InvalidStateTransitionError("No hay comprobación vigente de DSpace.")
+            rec = reconcile_proposal_with_dspace(db, prop, live_mod, fields)
+            results.append({"proposal_id": str(prop.id), **rec})
+            db.add(DSpaceSyncLog(id_proposal=prop.id, batch_filename=batch_filename, sync_type="Verification", http_status_code=200, details_json=rec))
+            if prop.status.name in (ProposalStatus.EXPORTADA, ProposalStatus.APROBADA):
+                valid.append(prop)
+        clean = self._group_csv(db, valid)
         db.commit()
+        return {"batch_filename": batch_filename, "checked_proposals": len(logs), "regenerated": True,
+                "results": results, "clean_batches": clean}
 
-        # Regenerar CSV limpio con los campos válidos restantes
-        clean_batches = defaultdict(list)
-        for prop in valid_proposals:
-            dspace_uuid = prop.dspace_item.uuid_dspace if prop.dspace_item else str(prop.id)
-            row: Dict[str, str] = {"id": dspace_uuid}
-            for fp in prop.field_proposals:
-                if fp.field_status in ("Rechazado", "Invalidado", "Cargado"):
-                    continue
-                if fp.field_name in {"tipo_recurso", "tipo_falencia", "metadatos_recuperados"}:
-                    continue
-                val = fp.final_value if fp.final_value is not None else fp.proposed_value
-                if val and str(val).strip():
-                    s = str(val).strip()
-                    if fp.field_name in {"dc.subject", "dc.description.sponsorship", "cris.concept", "area_ocde", "area_ods"} and ", " in s and " || " not in s:
-                        s = " || ".join(p.strip() for p in s.split(",") if p.strip())
-                    row[fp.field_name] = s
-            if "dc.description.sponsorship" not in row and prop.fundings:
-                agencies = list(dict.fromkeys(f.funding_agency.strip() for f in prop.fundings if f.funding_agency and f.funding_agency.strip()))
-                if agencies:
-                    row["dc.description.sponsorship"] = " || ".join(agencies)
-            if len(row) > 1:
-                clean_batches[tuple(sorted(row.keys()))].append(row)
-
-        regenerated_csvs = []
-        for cols, rows_list in clean_batches.items():
-            buf = io.StringIO()
-            writer = csv.DictWriter(buf, fieldnames=list(cols), quoting=csv.QUOTE_ALL)
-            writer.writeheader()
-            for r in rows_list:
-                writer.writerow(r)
-            regenerated_csvs.append({
-                "columns": list(cols),
-                "total_rows": len(rows_list),
-                "csv_content": buf.getvalue(),
-            })
-
-        return {
-            "batch_filename": batch_filename,
-            "checked_proposals": len(proposals),
-            "regenerated": regenerated_needed,
-            "results": results,
-            "clean_batches": regenerated_csvs,
-        }
-
-    # -------------------------------------------------------------------------
-    # 6. VERIFICACIÓN Y CIERRE DEL CICLO
-    # -------------------------------------------------------------------------
     def mark_as_loaded(
         self,
         db: Session,
@@ -1006,52 +860,16 @@ class MS4Orchestrator:
         if not proposal:
             return {"error": "Propuesta no encontrada"}
 
-        if dspace_live_fields is not None:
-            rec_res = reconcile_proposal_with_dspace(
-                db,
-                proposal,
-                dspace_live_last_modified or datetime.utcnow(),
-                live_fields=dspace_live_fields,
-            )
-            db.add(DSpaceSyncLog(
-                id_proposal=proposal.id,
-                sync_type="Verification",
-                http_status_code=409 if rec_res["status"] == "INVALIDATED_ALL" else http_status_code,
-                details_json={"event": "DSpace_Reconciliation", **rec_res},
-            ))
-            db.commit()
-            return {
-                "result": proposal.status.name.upper() if proposal.status else "EXPORTADA",
-                "reconciliation": rec_res,
-                "item_id": str(proposal.id),
-            }
-
-        for fp in proposal.field_proposals:
-            if fp.field_status in ("Aprobado", "Editado"):
-                fp.field_status = "Cargado"
-
-        db.add(DSpaceSyncLog(
-            id_proposal=proposal.id,
-            sync_type="Verification",
-            http_status_code=http_status_code,
-            details_json={"event": "DSpace_Import_Verified"},
-        ))
-        self._transition_status(db, proposal, ProposalStatus.CERRADA, "Verificacion_DSpace_exitosa")
-        proposal.csv_expires_at = None
+        proposal = lock_proposal(db, proposal)
+        require_state(proposal, ProposalStatus.EXPORTADA)
+        if dspace_live_fields is None:
+            raise InvalidStateTransitionError("No se puede cerrar sin comprobar los valores reales de DSpace.")
+        self.materialize_export_fields(db, proposal)
+        rec = reconcile_proposal_with_dspace(db, proposal, dspace_live_last_modified, dspace_live_fields)
+        db.add(DSpaceSyncLog(id_proposal=proposal.id, sync_type="Verification",
+                            http_status_code=200, details_json=rec))
         db.commit()
-        return {"result": "CERRADA", "item_id": str(proposal.id)}
+        return {"result": proposal.status.name.upper(), "reconciliation": rec, "item_id": str(proposal.id)}
 
-    def mark_as_closed(self, db: Session, item_id: uuid.UUID) -> Dict[str, Any]:
-        proposal = db.query(EnrichmentProposal).filter(EnrichmentProposal.id == item_id).first()
-        if not proposal:
-            return {"error": "Propuesta no encontrada"}
-
-        self._transition_status(db, proposal, ProposalStatus.CERRADA, "Cierre_manual")
-        db.add(DSpaceSyncLog(
-            id_proposal=proposal.id,
-            sync_type="Verification",
-            http_status_code=200,
-            details_json={"event": "Cycle_Closed"},
-        ))
-        db.commit()
-        return {"result": "CERRADA", "item_id": str(proposal.id)}
+    def mark_as_closed(self, db, item_id, **kwargs):
+        return self.mark_as_loaded(db, item_id, **kwargs)

@@ -162,10 +162,8 @@ export const proposalService = {
 
   async exportApprovedQueueCSV(params: { user_id?: string; user_name?: string; user_email?: string }): Promise<{
     status: string
-    filename: string
     total_exported: number
-    columns: string[]
-    csv_content: string
+    batches: Array<{ batch_filename: string; columns: string[]; total_rows: number; proposal_ids: string[]; csv_content: string }>
   }> {
     const res = await ms4Client.post('/dspace/enrichment-queue/export-csv', params)
     return res.data
@@ -189,6 +187,11 @@ export const proposalService = {
 
   async enrichBatch(limit: number = 10): Promise<any> {
     const res = await ms4Client.post('/dspace/enrich-next', null, { params: { limit }, timeout: 300000 })
+    return res.data
+  },
+
+  async preImportCheck(filename: string): Promise<any> {
+    const res = await ms4Client.post(`/batches/${encodeURIComponent(filename)}/pre-import-check`)
     return res.data
   },
 

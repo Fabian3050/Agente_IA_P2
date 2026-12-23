@@ -174,7 +174,10 @@ def get_or_create_status(db: Session, name: str) -> Status:
 
 CSV_EXPIRATION_DAYS = int(os.getenv("CSV_EXPIRATION_DAYS", "7"))
 
+OCDE_DSPACE_FIELD = os.getenv("DSPACE_OCDE_FIELD", "area_ocde")
+ODS_DSPACE_FIELD = os.getenv("DSPACE_ODS_FIELD", "area_ods")
 DSPACE_RECONCILABLE_FIELDS = {
+    "dc.identifier.doi", "area_ocde", "area_ods",
     "dc.description.abstract",
     "dc.subject",
     "dc.description.sponsorship",
@@ -195,7 +198,12 @@ def _normalize_field_value(val: Any) -> str:
     s = str(val).strip()
     if not s or s.lower() in ("none", "null", "[]"):
         return ""
-    if " || " in s:
+    if s.startswith("["):
+        try:
+            return _normalize_field_value(json.loads(s))
+        except (ValueError, TypeError):
+            pass
+    if "||" in s:
         parts = [p.strip() for p in s.split("||") if p.strip()]
         return " || ".join(sorted(parts))
     return s
@@ -215,7 +223,7 @@ def parse_dspace_live_result(raw: Any) -> tuple[Optional[datetime], Optional[Dic
     if isinstance(raw, tuple) and len(raw) == 2:
         return raw[0], raw[1]
     if isinstance(raw, dict):
-        return raw.get("last_modified") or raw.get("last_modified_dspace"), raw.get("fields") or raw.get("live_fields")
+        return raw.get("last_modified") or raw.get("last_modified_dspace"), raw["fields"] if "fields" in raw else raw.get("live_fields")
     return None, None
 
 
@@ -247,16 +255,15 @@ def reconcile_proposal_with_dspace(
             return {"status": "INVALIDATED_ALL", "invalidated_fields": [fp.field_name for fp in proposal.field_proposals], "loaded_fields": []}
         return {"status": "UNCHANGED", "invalidated_fields": [], "loaded_fields": []}
 
-    if live_last_modified and stored_mod and live_last_modified == stored_mod:
-        return {"status": "UNCHANGED", "invalidated_fields": [], "loaded_fields": []}
-
     current_status = proposal.status.name if proposal.status else ProposalStatus.DETECTADA
+    if current_status in ProposalStatus.TERMINAL_STATES:
+        return {"status": "TERMINAL", "invalidated_fields": [], "loaded_fields": []}
     loaded_fields: List[str] = []
     invalidated_fields: List[str] = []
 
     reconcilable_fps = [
         fp for fp in proposal.field_proposals
-        if fp.field_name in DSPACE_RECONCILABLE_FIELDS and fp.field_status != "Rechazado"
+        if fp.field_name in DSPACE_RECONCILABLE_FIELDS and fp.field_status != "Rechazado" and _normalize_field_value(fp.final_value if fp.final_value is not None else fp.proposed_value)
     ]
 
     for fp in reconcilable_fps:
@@ -273,10 +280,10 @@ def reconcile_proposal_with_dspace(
             fp.updated_at = datetime.utcnow()
             loaded_fields.append(fp.field_name)
         # Caso B: Sin cambios en este campo
-        elif live_norm == orig_norm:
+        elif live_norm == orig_norm and not live_norm:
             continue
         # Caso C: Conflicto externo específico en este campo
-        elif live_norm != final_norm:
+        elif live_norm or orig_norm:
             fp.field_status = "Invalidado"
             fp.updated_at = datetime.utcnow()
             invalidated_fields.append(fp.field_name)

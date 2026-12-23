@@ -1225,6 +1225,17 @@ const openCsvPreviewModal = async () => {
   }
 }
 
+const downloadBatch = (content: string, filename: string) => {
+  const url = URL.createObjectURL(new Blob([content], { type: 'text/csv;charset=utf-8;' }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  URL.revokeObjectURL(url)
+}
+
 const exportSafeCSV = async () => {
   exporting.value = true
   try {
@@ -1241,18 +1252,12 @@ const exportSafeCSV = async () => {
       return
     }
 
-    const blob = new Blob([result.csv_content], { type: 'text/csv;charset=utf-8;' })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.setAttribute('download', result.filename || 'publicaciones_aprobadas.csv')
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
-    URL.revokeObjectURL(url)
-
+    for (const batch of result.batches) {
+      downloadBatch(batch.csv_content, batch.batch_filename)
+    }
     csvPreviewData.value = null
-    alert(`¡Exportación CSV completada!\nArchivo: ${result.filename}\nPublicaciones aprobadas exportadas: ${result.total_exported}\nColumnas: ${result.columns?.join(', ')}`)
+    alert(`Exportación completada: ${result.total_exported} publicaciones en ${result.batches.length} lotes. Compruebe los lotes antes de importarlos en DSpace.`)
+    await loadRealData()
   } catch (err: any) {
     alert(`Error al exportar CSV de publicaciones aprobadas: ${err?.response?.data?.detail || err.message || err}`)
   } finally {

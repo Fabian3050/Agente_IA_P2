@@ -12,6 +12,7 @@ from models import (
     Job, DSpaceSyncLog
 )
 from services.orchestrator_service import MS4Orchestrator
+from services.dspace_service import live_export_checker
 
 router = APIRouter(
     prefix="/v3/proposals",
@@ -247,18 +248,18 @@ async def curate_proposal(
         decision=payload.decision,
         edited_fields=payload.edited_fields,
         rejection_reason=payload.rejection_reason,
-        dspace_live_last_modified=payload.dspace_live_last_modified
+        dspace_live_last_modified=None
     )
     return res
 
 
 @router.post("/export-csv")
-def export_approved_proposals(db: Session = Depends(get_db), claims: dict = Depends(require_curator_or_admin)):
+async def export_approved_proposals(db: Session = Depends(get_db), claims: dict = Depends(require_curator_or_admin)):
     """
     Genera lotes CSV estructurados para DSpace con CERO celdas vacías
     según el protocolo de exportación segura en dos pasos.
     """
-    batches = orchestrator.export_csv_zero_empty_cells(db, user_id=claims["sub"])
+    batches = orchestrator.export_csv_zero_empty_cells(db, await live_export_checker(db), user_id=claims["sub"])
     return {
         "status": "success",
         "total_batches": len(batches),
@@ -267,18 +268,15 @@ def export_approved_proposals(db: Session = Depends(get_db), claims: dict = Depe
 
 
 @router.post("/{item_id}/mark-loaded", dependencies=[Depends(require_admin)])
-def mark_as_loaded(item_id: uuid.UUID, http_status_code: int = 200, db: Session = Depends(get_db)):
-    """Transita una propuesta desde 'Exportada' a 'Cargada' tras importación en DSpace-CRIS."""
-    res = orchestrator.mark_as_loaded(db, item_id, http_status_code=http_status_code)
-    if "error" in res:
-        raise HTTPException(status_code=404, detail=res["error"])
-    return res
+async def mark_as_loaded(item_id: uuid.UUID, db: Session = Depends(get_db)):
+    item = db.query(EnrichmentProposal).filter_by(id=item_id).first()
+    if not item:
+        raise HTTPException(404, "Propuesta no encontrada")
+    checker = await live_export_checker(db, [item])
+    live = checker(item.dspace_item.uuid_dspace)
+    return orchestrator.mark_as_loaded(db, item_id, dspace_live_fields=live["fields"])
 
 
 @router.post("/{item_id}/mark-closed", dependencies=[Depends(require_admin)])
-def mark_as_closed(item_id: uuid.UUID, db: Session = Depends(get_db)):
-    """Transita una propuesta desde 'Cargada' a 'Cerrada' completando el ciclo formal."""
-    res = orchestrator.mark_as_closed(db, item_id)
-    if "error" in res:
-        raise HTTPException(status_code=404, detail=res["error"])
-    return res
+async def mark_as_closed(item_id: uuid.UUID, db: Session = Depends(get_db)):
+    return await mark_as_loaded(item_id, db)
