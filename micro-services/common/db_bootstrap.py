@@ -8,6 +8,7 @@ from common.database import engine, init_schemas, Base
 SCHEMAS = {"ms1": "ms1_retrieval", "ms2": "ms2_classification", "ms3": "ms3_auth", "ms4": "ms4_orchestrator"}
 
 def main():
+    print("Database bootstrap: initializing schemas", flush=True)
     init_schemas()
     passwords = {s: os.environ["DB_" + s.upper() + "_PASSWORD"] for s in SCHEMAS}
     if any(len(p) < 24 for p in passwords.values()) or len(set(passwords.values())) != 4:
@@ -18,12 +19,17 @@ def main():
         qdb = conn.dialect.identifier_preparer.quote(dbname)
         conn.execute(text(f"REVOKE CONNECT, TEMPORARY ON DATABASE {qdb} FROM PUBLIC"))
         for short, schema in SCHEMAS.items():
+            print(f"Database bootstrap: provisioning {short}", flush=True)
             role = "agente_" + short
             if not conn.execute(text("SELECT 1 FROM pg_roles WHERE rolname=:r"), {"r": role}).first():
                 conn.execute(text(f"CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT"))
-            # Format safely on server: quote literal, not string interpolation of secret.
-            ddl = conn.execute(text("SELECT format('ALTER ROLE %I PASSWORD %L', :r, :p)"),
-                               {"r": role, "p": passwords[short]}).scalar_one()
+            # format() accepts polymorphic arguments. PostgreSQL cannot infer their
+            # types under server-side parameter binding (SQLSTATE 42P18); cast both.
+            # %I and %L still quote the identifier and literal on the server.
+            ddl = conn.execute(
+                text("SELECT format('ALTER ROLE %I PASSWORD %L', CAST(:r AS text), CAST(:p AS text))"),
+                {"r": role, "p": passwords[short]},
+            ).scalar_one()
             conn.exec_driver_sql(ddl)
             conn.execute(text(f"GRANT CONNECT ON DATABASE {qdb} TO {role}"))
             conn.execute(text(f"REVOKE ALL ON SCHEMA {schema} FROM PUBLIC"))
@@ -38,10 +44,12 @@ def main():
         # Cross-schema reads retained for the existing reporting/validation queries.
         for schema in ("ms1_retrieval", "ms2_classification", "ms3_auth"):
             conn.execute(text(f"GRANT USAGE ON SCHEMA {schema} TO agente_ms4"))
+    print("Database bootstrap: creating MS3 tables", flush=True)
     # Load MS3 models using the MS3 image; create/migrate before runtime role starts.
     sys.path.insert(0, "/app")
     import models
     Base.metadata.create_all(bind=engine)
+    print("Database bootstrap: applying audit constraints and privileges", flush=True)
     with engine.begin() as conn:
         for ddl in (
             'ALTER TABLE ms3_auth."user" ADD COLUMN IF NOT EXISTS sub VARCHAR(255)',
@@ -75,5 +83,9 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except Exception:
-        raise SystemExit("Database bootstrap failed; verify credentials, schema and previous migration state") from None
+    except Exception as exc:
+        # Avoid printing SQL statements, parameter values or connection URLs.
+        cause = getattr(exc, "orig", exc)
+        sqlstate = getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None)
+        state = f", SQLSTATE {sqlstate}" if isinstance(sqlstate, str) and len(sqlstate) == 5 and sqlstate.isalnum() else ""
+        raise SystemExit(f"Database bootstrap failed ({type(cause).__name__}{state}); verify credentials, schema and previous migration state") from None

@@ -28,3 +28,56 @@ jobs:
           node-version: '20'
       - run: npm ci
       - run: npm run build
+  postgres-bootstrap:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r micro-services/ms3_auth/requirements.txt
+      - name: Validate bootstrap on isolated PostgreSQL 15 (psycopg 3)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export POSTGRES_PASSWORD="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+          export DB_PASSWORD="$POSTGRES_PASSWORD"
+          export DB_USER=agente_user DB_NAME=agente_ia DB_HOST=127.0.0.1
+          for ms in MS1 MS2 MS3 MS4; do
+            export "DB_${ms}_PASSWORD=$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+          done
+          docker run -d --name postgres-bootstrap-ci --env POSTGRES_PASSWORD --env POSTGRES_USER=agente_user --env POSTGRES_DB=agente_ia -p 127.0.0.1::5432 postgres:15-alpine
+          trap 'docker rm -f postgres-bootstrap-ci >/dev/null 2>&1 || true' EXIT
+          for attempt in $(seq 1 60); do
+            if docker exec postgres-bootstrap-ci pg_isready -h 127.0.0.1 -U agente_user -d agente_ia >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          export DB_PORT="$(docker port postgres-bootstrap-ci 5432/tcp | awk -F: '{print $NF}')"
+          export DATABASE_URL="postgresql+psycopg://$DB_USER:$DB_PASSWORD@$DB_HOST:$DB_PORT/$DB_NAME"
+          export PYTHONPATH="micro-services:micro-services/ms3_auth"
+          python micro-services/common/db_bootstrap.py
+          python micro-services/common/db_bootstrap.py
+          python - <<'PY'
+          import os
+          from sqlalchemy import create_engine, text
+          from sqlalchemy.engine import URL
+
+          for service in ("ms1", "ms2", "ms3", "ms4"):
+              url = URL.create(
+                  "postgresql+psycopg",
+                  username="agente_" + service,
+                  password=os.environ["DB_" + service.upper() + "_PASSWORD"],
+                  host=os.environ["DB_HOST"],
+                  port=int(os.environ["DB_PORT"]),
+                  database=os.environ["DB_NAME"],
+              )
+              engine = create_engine(url, hide_parameters=True)
+              with engine.connect() as conn:
+                  assert conn.execute(text("SELECT current_user")).scalar_one() == "agente_" + service
+                  if service == "ms3":
+                      assert conn.execute(text("SELECT has_table_privilege(current_user, 'ms3_auth.audit_log', 'INSERT')")).scalar_one()
+                      for privilege in ("UPDATE", "DELETE", "TRUNCATE"):
+                          assert not conn.execute(text("SELECT has_table_privilege(current_user, 'ms3_auth.audit_log', :p)"), {"p": privilege}).scalar_one()
+              engine.dispose()
+          print("All four role logins and audit permissions verified.")
+          PY
