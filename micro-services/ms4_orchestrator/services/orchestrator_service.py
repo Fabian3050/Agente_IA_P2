@@ -295,6 +295,9 @@ class MS4Orchestrator:
 
         outcome = payload.get("outcome")
         consolidated = payload.get("consolidated") or {}
+        upsert_field_proposal(db, proposal, "metadatos_recuperados", proposed_value={
+            "best_source": payload.get("best_source"), "max_score": payload.get("max_score"),
+            "doi": consolidated.get("doi"), "outcome": outcome, "query_statuses": query_statuses}, source="MS1")
 
         if outcome == "COINCIDENCIA_DUDOSA":
             if consolidated:
@@ -453,7 +456,7 @@ class MS4Orchestrator:
                         res = await self.ms1.retrieve(item_id=pid, doi=item.doi, title=item.title,
                             excluded_dois=exclusions["excluded_dois"], excluded_titles=exclusions["excluded_titles"],
                             excluded_sources=exclusions["excluded_sources"], alternative_titles=alt, author=author, year=year)
-                        if res.get("outcome") == "ERROR":
+                        if res.get("outcome") == "ERROR" or (res.get("query_statuses") and all(v == "fallida" for v in res["query_statuses"].values())):
                             raise RuntimeError("Error de recuperación")
                         outcome = res.get("outcome")
                         consolidated = res.get("consolidated") or {}
@@ -916,9 +919,12 @@ class MS4Orchestrator:
             rec = reconcile_proposal_with_dspace(db, prop, live_mod, fields)
             results.append({"proposal_id": str(prop.id), **rec})
             db.add(DSpaceSyncLog(id_proposal=prop.id, batch_filename=batch_filename, sync_type="Verification", http_status_code=200, details_json=rec))
-            if prop.status.name in (ProposalStatus.EXPORTADA, ProposalStatus.APROBADA):
+            if prop.status.name in (ProposalStatus.EXPORTADA, ProposalStatus.APROBADA) and len(self.csv_row(prop)) > 1:
+                if prop.status.name == ProposalStatus.EXPORTADA:
+                    self._transition_status(db, prop, ProposalStatus.APROBADA, "Reemision_CSV")
                 valid.append(prop)
-        clean = self._group_csv(db, valid)
+        # Every clean file gets a new persisted batch and supersedes the previous file.
+        clean = self._group_csv(db, valid, export=True)
         db.commit()
         return {"batch_filename": batch_filename, "checked_proposals": len(logs), "regenerated": True,
                 "results": results, "clean_batches": clean}

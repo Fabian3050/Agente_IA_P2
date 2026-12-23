@@ -232,6 +232,10 @@ services:
     container_name: agente_ms4_orchestrator
     restart: unless-stopped
     environment:
+      DSPACE_OCDE_FIELD: ${DSPACE_OCDE_FIELD:-area_ocde}
+      DSPACE_ODS_FIELD: ${DSPACE_ODS_FIELD:-area_ods}
+      DSPACE_CACHE_TTL_SECONDS: ${DSPACE_CACHE_TTL_SECONDS:-3600}
+      CSV_EXPIRATION_DAYS: ${CSV_EXPIRATION_DAYS:-7}
       SERVICE_KEY_MS4_MS3: ${SERVICE_KEY_MS4_MS3:?configure service credential}
       SERVICE_KEY_MS4_MS2: ${SERVICE_KEY_MS4_MS2:?configure service credential}
       SERVICE_KEY_MS4_MS1: ${SERVICE_KEY_MS4_MS1:?configure service credential}

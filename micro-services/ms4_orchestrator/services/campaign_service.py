@@ -236,7 +236,7 @@ class AnnualCampaignManager:
                         await dspace_service.count_missing_metadata_optimized(save_to_db=True, use_cache=False, db=db, actor_id=SYSTEM_ACTOR_ID)
                     except Exception as e_scan:
                         logger.warning(f"[CampaignManager] Advertencia en escaneo inicial de DSpace: {e_scan}")
-                        print(f"[CampaignManager] Advertencia en escaneo inicial: {e_scan}", flush=True)
+                        raise RuntimeError("No se pudo completar el escaneo institucional") from e_scan
                 else:
                     self.current_step = f"Cola detectada con {pending_count} registros pendientes o en proceso. Iniciando enriquecimiento directo..."
                     print(f"[CampaignManager] {self.current_step}", flush=True)

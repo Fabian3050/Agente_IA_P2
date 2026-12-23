@@ -137,6 +137,7 @@ EVENT_TARGETS = {
     "Reconciliacion_carga_completa": {ProposalStatus.CERRADA},
     "Reconciliacion_carga_parcial": {ProposalStatus.APROBADA},
     "Expiracion_CSV_reapertura_Aprobada": {ProposalStatus.APROBADA},
+    "Reemision_CSV": {ProposalStatus.APROBADA},
     "Verificacion_DSpace_exitosa": {ProposalStatus.CERRADA},
     "Clasificacion_muestra_VRIIC": {ProposalStatus.EN_REVISION},
     "Reset_clasificacion": {ProposalStatus.EN_REVISION, ProposalStatus.DETECTADA},

@@ -947,6 +947,15 @@ const loadRealData = async () => {
           estadoV4 === 'Exportada' ||
           estadoV4 === 'Cerrada'
 
+        if (estadoUI === 'RECHAZADO') {
+          resolvedQueueHistory.push({
+            registro: `#${String(it.id || '').substring(0, 8)}`, campo: campoLabel,
+            valor: preview, fuente: it.fuente_enriquecimiento || 'Fuentes académicas',
+            responsable: 'Curador VRIIC', rol: 'Curador', estado: 'rechazado',
+            fecha: it.updated_at ? new Date(it.updated_at).toLocaleDateString('es-CL') : 'Sin fecha'
+          })
+          continue
+        }
         if (isBackendApproved) {
           const updDate = it.updated_at ? new Date(it.updated_at) : new Date()
           const auditKind = resolvedAuditMap.get(String(it.id))
