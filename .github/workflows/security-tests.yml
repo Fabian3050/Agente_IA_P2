@@ -1,0 +1,85 @@
+name: Security regression
+on:
+  pull_request:
+  push:
+    branches: [feature/ajustes-seguridad]
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt pytest pika python-multipart
+      - run: python -m compileall -q micro-services tests
+      - run: python -m pytest -q tests
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: npm ci
+      - run: npm run build
+  postgres-bootstrap:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r micro-services/ms3_auth/requirements.txt
+      - name: Validate bootstrap on isolated PostgreSQL 15 (psycopg 3)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export POSTGRES_PASSWORD="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+          export DB_PASSWORD="$POSTGRES_PASSWORD"
+          export DB_USER=agente_user DB_NAME=agente_ia DB_HOST=127.0.0.1
+          for ms in MS1 MS2 MS3 MS4; do
+            export "DB_${ms}_PASSWORD=$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+          done
+          docker run -d --name postgres-bootstrap-ci --env POSTGRES_PASSWORD --env POSTGRES_USER=agente_user --env POSTGRES_DB=agente_ia -p 127.0.0.1::5432 postgres:15-alpine
+          trap 'docker rm -f postgres-bootstrap-ci >/dev/null 2>&1 || true' EXIT
+          for attempt in $(seq 1 60); do
+            if docker exec postgres-bootstrap-ci pg_isready -h 127.0.0.1 -U agente_user -d agente_ia >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          export DB_PORT="$(docker port postgres-bootstrap-ci 5432/tcp | awk -F: '{print $NF}')"
+          export DATABASE_URL="postgresql+psycopg://$DB_USER:$DB_PASSWORD@$DB_HOST:$DB_PORT/$DB_NAME"
+          export PYTHONPATH="micro-services:micro-services/ms3_auth"
+          python micro-services/common/db_bootstrap.py
+          # Exercise the same grant helper as MS1/MS2 startup on newly created ORM tables.
+          for service in ms1 ms2; do
+            if [ "$service" = ms1 ]; then directory=ms1_retrieval; else directory=ms2_classification; fi
+            password_var="DB_${service^^}_PASSWORD"
+            PYTHONPATH="micro-services:micro-services/$directory" \
+            DATABASE_URL="postgresql+psycopg://agente_$service:${!password_var}@$DB_HOST:$DB_PORT/$DB_NAME" \
+            python - "$directory" <<'PY'
+          import sys
+          from common.database import Base, engine
+          from common.db_permissions import grant_ms4_table_access
+          import models
+          Base.metadata.create_all(bind=engine)
+          with engine.begin() as conn:
+              grant_ms4_table_access(conn, sys.argv[1])
+          PY
+          done
+          python tests/check_postgres_grants.py
+          # Simulate the previous deployment's missing/incorrect category privileges.
+          python - <<'PY'
+          from common.database import engine
+          with engine.begin() as conn:
+              conn.exec_driver_sql("REVOKE ALL PRIVILEGES ON ms2_classification.category FROM agente_ms4")
+              conn.exec_driver_sql("GRANT UPDATE ON ms2_classification.category TO agente_ms4")
+          PY
+          python micro-services/common/db_bootstrap.py
+          python micro-services/common/db_bootstrap.py
+          python tests/check_postgres_grants.py

@@ -33,8 +33,8 @@ class DetectItemRequest(BaseModel):
 class DetectMissingItemPayload(BaseModel):
     item_id: Optional[str] = None
     uuid_dspace: Optional[str] = None
-    title: Optional[str] = None
-    doi: Optional[str] = None
+    title: Optional[str] = Field(default=None, max_length=1000)
+    doi: Optional[str] = Field(default=None, max_length=512)
     missing_fields: Optional[List[str]] = None
     last_modified_dspace: Optional[datetime] = None
 
@@ -42,13 +42,13 @@ class DetectMissingItemPayload(BaseModel):
 
 
 class DetectMissingBatchRequest(BaseModel):
-    items: List[DetectMissingItemPayload] = Field(default_factory=list)
+    items: List[DetectMissingItemPayload] = Field(default_factory=list, max_length=100)
 
     model_config = {"extra": "ignore"}
 
 
 class CurationDecisionRequest(BaseModel):
-    user_id: uuid.UUID = Field(description="UUID del usuario curador")
+    user_id: Optional[uuid.UUID] = None  # legacy; never used for authorization
     decision: str = Field(description="'Aprobar', 'Rechazar' o 'Editar'")
     edited_fields: Optional[Dict[str, str]] = Field(default=None, description="Diccionario {campo: nuevo_valor}")
     rejection_reason: Optional[str] = Field(default=None, description="Motivo en caso de rechazo")
@@ -251,7 +251,8 @@ def dispatch_async(item_id: uuid.UUID, db: Session = Depends(get_db)):
 async def curate_proposal(
     item_id: uuid.UUID,
     payload: CurationDecisionRequest,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    claims: dict = Depends(require_curator_or_admin),
 ):
     """Aplica la decisión del curador humano con revalidación de concurrencia y bitácora inmutable."""
     item = db.query(EnrichmentProposal).filter(EnrichmentProposal.id == item_id).first()
@@ -261,7 +262,7 @@ async def curate_proposal(
     res = await orchestrator.apply_curation(
         db=db,
         item=item,
-        user_id=payload.user_id,
+        user_id=uuid.UUID(claims["sub"]),
         decision=payload.decision,
         edited_fields=payload.edited_fields,
         rejection_reason=payload.rejection_reason,
@@ -271,12 +272,12 @@ async def curate_proposal(
 
 
 @router.post("/export-csv")
-def export_approved_proposals(db: Session = Depends(get_db)):
+def export_approved_proposals(db: Session = Depends(get_db), claims: dict = Depends(require_curator_or_admin)):
     """
     Genera lotes CSV estructurados para DSpace con CERO celdas vacías
     según el protocolo de exportación segura en dos pasos.
     """
-    batches = orchestrator.export_csv_zero_empty_cells(db)
+    batches = orchestrator.export_csv_zero_empty_cells(db, user_id=claims["sub"])
     return {
         "status": "success",
         "total_batches": len(batches),

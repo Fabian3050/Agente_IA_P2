@@ -29,7 +29,7 @@ class EnrichmentService:
         self.ms1_client = MS1Client()
         self.ms2_client = MS2Client()
 
-    async def enrich_item(self, item: EnrichmentProposal, db: Session, classify_with_ai: bool = True) -> Dict[str, Any]:
+    async def enrich_item(self, item: EnrichmentProposal, db: Session, classify_with_ai: bool = True, actor_id=None) -> Dict[str, Any]:
         """
         Ejecuta el pipeline completo de enriquecimiento para una propuesta EnrichmentProposal (esquema v4).
         """
@@ -277,6 +277,10 @@ class EnrichmentService:
                 pass
 
         item.updated_at = datetime.utcnow()
+        if actor_id:
+            from services.audit_outbox import enqueue_audit
+            enqueue_audit(db, user_id=actor_id, item_id=str(item.id), action="Enriquecimiento IA",
+                          new_value={"estado": item.status.name if item.status else None})
         db.commit()
         db.refresh(item)
 
@@ -284,17 +288,17 @@ class EnrichmentService:
         res_dict["tiene_abstract"] = bool(res_dict.get("abstract_enriquecido"))
         return res_dict
 
-    async def enrich_item_by_id(self, item_id: Any, db: Session, classify_with_ai: bool = True) -> Optional[Dict[str, Any]]:
+    async def enrich_item_by_id(self, item_id: Any, db: Session, classify_with_ai: bool = True, actor_id=None) -> Optional[Dict[str, Any]]:
         item = find_proposal_by_identifier(db, item_id)
         if not item:
             return None
-        return await self.enrich_item(item, db, classify_with_ai=classify_with_ai)
+        return await self.enrich_item(item, db, classify_with_ai=classify_with_ai, actor_id=actor_id)
 
-    async def enrich_item_by_uuid(self, dspace_uuid: str, db: Session, classify_with_ai: bool = True) -> Optional[Dict[str, Any]]:
+    async def enrich_item_by_uuid(self, dspace_uuid: str, db: Session, classify_with_ai: bool = True, actor_id=None) -> Optional[Dict[str, Any]]:
         item = find_proposal_by_identifier(db, dspace_uuid)
         if not item:
             return None
-        return await self.enrich_item(item, db, classify_with_ai=classify_with_ai)
+        return await self.enrich_item(item, db, classify_with_ai=classify_with_ai, actor_id=actor_id)
 
     async def enrich_batch(self, limit: int = 5, estado_filtro: str = "PENDIENTE", classify_with_ai: bool = True, db: Session = None) -> Dict[str, Any]:
         from services.proposal_adapter import UI_TO_V4_ESTADOS

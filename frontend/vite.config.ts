@@ -24,11 +24,6 @@ export default defineConfig({
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/api\/ms1/, ''),
       },
-      '/api/ms2': {
-        target: 'http://localhost:8002',
-        changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/api\/ms2/, ''),
-      },
       '/api/ms3': {
         target: 'http://localhost:8003',
         changeOrigin: true,

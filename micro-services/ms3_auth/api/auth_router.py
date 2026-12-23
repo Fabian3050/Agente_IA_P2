@@ -1,11 +1,13 @@
 import uuid
+from html import escape
 from typing import Optional, List, Dict, Any
+from urllib.parse import urlencode
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Query, Response, status
 from fastapi.responses import JSONResponse, RedirectResponse, HTMLResponse
 from sqlalchemy.orm import Session
 
 from common.database import get_db
-from common.rbac import require_admin
+from common.service_auth import require_introspection_client, require_ms4_audit_writer
 from config import auth_config
 from models import (
     User, Role, UserDTO, TokenResponseDTO,
@@ -15,7 +17,11 @@ from models import (
 )
 from services.audit_service import MS3AuditWorker
 from services.oidc_service import oidc_service
-from security import get_current_user
+from security import require_admin, require_any_authenticated
+from common.rbac import get_current_claims
+from common.session_jwt import JWTValidationError
+from services.session_service import register_session, resolve_session, revoke_user_sessions, identity_snapshot, utcnow
+from models import AuthSession
 
 router = APIRouter(prefix="/auth", tags=["Authentication & RBAC"])
 audit_worker = MS3AuditWorker()
@@ -44,15 +50,18 @@ def login(
     try:
         tx = oidc_service.create_auth_transaction(redirect_uri=redirect_uri)
     except ValueError as ex:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ex))
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Solicitud inválida")
 
-    auth_url = oidc_service.get_authorization_url(
-        state=tx["state"],
-        redirect_uri=tx["redirect_uri"],
-        nonce=tx["nonce"],
-        code_challenge=tx["code_challenge"],
-        code_challenge_method=tx["code_challenge_method"],
-    )
+    try:
+        auth_url = oidc_service.get_authorization_url(
+            state=tx["state"],
+            redirect_uri=tx["redirect_uri"],
+            nonce=tx["nonce"],
+            code_challenge=tx["code_challenge"],
+            code_challenge_method=tx["code_challenge_method"],
+        )
+    except Exception:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="No se pudo iniciar la autenticación con el proveedor OIDC.")
 
     if auto_redirect:
         resp: Response = RedirectResponse(url=auth_url, status_code=status.HTTP_307_TEMPORARY_REDIRECT)
@@ -73,6 +82,7 @@ def login(
         secure=auth_config.is_production,
         path="/",
     )
+    resp.headers["Cache-Control"] = "no-store"
     return resp
 
 
@@ -87,22 +97,29 @@ def sso_login_page(
     nonce: Optional[str] = Query(None, description="Nonce OIDC"),
     code_challenge: Optional[str] = Query(None, description="PKCE code_challenge"),
     client_id: Optional[str] = Query("agente-ia-dspace-cris", description="ID de cliente OAuth"),
-    scope: Optional[str] = Query("openid profile email", description="Scopes solicitados")
+    scope: Optional[str] = Query("openid profile email", description="Scopes solicitados"),
+    ms3_oidc_tx: Optional[str] = Cookie(default=None),
 ):
     """
     Portal interactivo SSO institucional (exclusivo para desarrollo/testing con MOCK_OIDC_ENABLED=true).
     """
     _require_mock_enabled()
     try:
-        redirect_uri = oidc_service.validate_redirect_uri(redirect_uri)
+        tx = oidc_service.validate_mock_authorization(
+            state, nonce, code_challenge, redirect_uri, ms3_oidc_tx
+        )
+        redirect_uri = escape(tx["redirect_uri"], quote=True)
+        state = escape(state, quote=True)
+        nonce = escape(tx["nonce"], quote=True)
+        code_challenge = escape(code_challenge, quote=True)
     except ValueError as ex:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ex))
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Solicitud inválida")
     html_content = f"""<!DOCTYPE html>
 <html lang="es">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>USACH SSO · Servicio Central de Autenticación Unificada</title>
+  <title>USACH SSO · Sandbox de desarrollo</title>
   <style>
     :root {{
       --usach-navy: #1a2332;
@@ -350,14 +367,14 @@ def sso_login_page(
           <strong>Académico</strong>
           <span>Dr. Juan Pérez</span>
         </button>
-        <button type="button" class="profile-btn" onclick="selectUser('admin.dspace@usach.cl', 'María', 'González', 'Admin', '0000-0003-4567-8901')">
+        <button type="button" class="profile-btn" onclick="selectUser('admin.vriic@usach.cl', 'María', 'González', 'Admin', '')">
           ⚙️
           <strong>Administrador</strong>
           <span>Dra. María González</span>
         </button>
       </div>
 
-      <form method="GET" action="/auth/sso/authorize" id="ssoForm">
+      <form method="GET" action="/api/ms3/auth/sso/authorize" id="ssoForm">
         <input type="hidden" name="redirect_uri" value="{redirect_uri}">
         <input type="hidden" name="state" value="{state or ''}">
         <input type="hidden" name="nonce" value="{nonce or ''}">
@@ -394,8 +411,7 @@ def sso_login_page(
         </div>
 
         <div class="form-group">
-          <label class="form-label">Contraseña Institucional</label>
-          <input type="password" class="form-input" value="••••••••••••" placeholder="Contraseña institucional">
+          <p class="form-label">Simulación de desarrollo: no introduzca credenciales institucionales reales.</p>
         </div>
 
         <button type="submit" class="btn-submit">
@@ -439,7 +455,8 @@ def sso_authorize(
     name: str = Query("Fabián", description="Nombre"),
     last_name: str = Query("Escobedo", description="Apellido"),
     role: str = Query("Curador_VRIIC", description="Rol institucional"),
-    orcid: Optional[str] = Query(None, description="ORCID del investigador")
+    orcid: Optional[str] = Query(None, description="ORCID del investigador"),
+    ms3_oidc_tx: Optional[str] = Cookie(default=None),
 ):
     """
     Endpoint de autorización del portal interactivo SSO simulado (solo dev/test).
@@ -447,8 +464,11 @@ def sso_authorize(
     _require_mock_enabled()
     try:
         redirect_uri = oidc_service.validate_redirect_uri(redirect_uri)
+        oidc_service.validate_mock_authorization(
+            state, nonce, code_challenge, redirect_uri, ms3_oidc_tx
+        )
     except ValueError as ex:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ex))
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Solicitud inválida")
 
     clean_email = email.strip().lower()
     if not clean_email.endswith(f"@{auth_config.OIDC_ALLOWED_DOMAIN}"):
@@ -470,12 +490,11 @@ def sso_authorize(
         nonce=nonce,
         code_challenge=code_challenge,
         redirect_uri=redirect_uri,
+        tx_binding_id=ms3_oidc_tx,
     )
 
     sep = "&" if "?" in redirect_uri else "?"
-    target_url = f"{redirect_uri}{sep}code={auth_code}"
-    if state:
-        target_url += f"&state={state}"
+    target_url = f"{redirect_uri}{sep}{urlencode({'code': auth_code, 'state': state})}"
 
     return RedirectResponse(url=target_url, status_code=status.HTTP_303_SEE_OTHER)
 
@@ -486,7 +505,7 @@ def _verify_user_access_allowed(db: Session, user: User) -> None:
     Si es una solicitud nueva (approval_status == 'PENDING'), registra la solicitud y bloquea con HTTP 403.
     Si la solicitud fue rechazada o su acceso revocado, bloquea con HTTP 403.
     """
-    app_status = getattr(user, "approval_status", "APPROVED") or "APPROVED"
+    app_status = getattr(user, "approval_status", None)
     if app_status == "PENDING":
         try:
             audit_worker.record_action(
@@ -516,6 +535,11 @@ def _verify_user_access_allowed(db: Session, user: User) -> None:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Su acceso al sistema ha sido revocado o desactivado por el Administrador."
         )
+    if app_status != "APPROVED":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="El usuario no tiene una aprobación válida para acceder al sistema."
+        )
 
 
 async def _process_oidc_callback(
@@ -535,6 +559,7 @@ async def _process_oidc_callback(
     5. Verifica approval_status == 'APPROVED' e is_active == True y emite JWT interno.
     """
     response.delete_cookie(key=OIDC_TX_COOKIE, path="/")
+    response.headers["Cache-Control"] = "no-store"
     try:
         tx = oidc_service.consume_auth_transaction(
             state=state,
@@ -556,23 +581,23 @@ async def _process_oidc_callback(
 
         claims = oidc_service.verify_id_token(id_token, expected_nonce=tx["nonce"])
         user = oidc_service.provision_user_from_claims(db, claims, require_approval_for_new=True)
+        user = db.query(User).filter(User.id == user.id).with_for_update().populate_existing().first()
         _verify_user_access_allowed(db, user)
         jwt_token, expires_in = oidc_service.create_session_jwt(user)
+        register_session(db, user, jwt_token)
+        db.flush()
 
-        try:
-            audit_worker.record_action(
-                db=db,
-                user_id=user.id,
-                item_id=None,
-                action="Inicio de sesión",
-                new_value={
-                    "email": user.email,
-                    "role": user.role.name if user.role else "Academico",
-                    "method": "OIDC Institutional Callback"
-                }
-            )
-        except Exception as e_aud:
-            print(f"[AuthRouter] Advertencia registrando auditoría OIDC callback: {e_aud}")
+        audit_worker.record_action(
+            db=db,
+            user_id=user.id,
+            item_id=None,
+            action="Inicio de sesión",
+            new_value={
+                "email": user.email,
+                "role": user.role.name if user.role else "Academico",
+                "method": "OIDC Institutional Callback"
+            }
+        )
 
         user_dto = UserDTO(
             id=user.id,
@@ -597,9 +622,9 @@ async def _process_oidc_callback(
     except HTTPException:
         raise
     except ValueError as ex:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(ex))
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Solicitud inválida")
     except Exception as ex:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Fallo en callback OIDC: {str(ex)}")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Fallo en callback OIDC")
 
 
 @router.get("/callback", response_model=TokenResponseDTO)
@@ -645,7 +670,7 @@ def mock_login(
     """
     _require_mock_enabled()
     simulated_claims = {
-        "sub": f"usach-seed-{payload.email.strip().lower()}",
+        "sub": oidc_service.mock_subject(payload.email),
         "email": payload.email,
         "email_verified": True,
         "name": payload.name,
@@ -654,25 +679,28 @@ def mock_login(
         "dspace_person_id": payload.dspace_person_id
     }
 
-    user = oidc_service.provision_user_from_claims(db, simulated_claims, require_approval_for_new=True)
+    try:
+        user = oidc_service.provision_user_from_claims(db, simulated_claims, require_approval_for_new=True)
+    except ValueError as ex:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Solicitud inválida")
+    user = db.query(User).filter(User.id == user.id).with_for_update().populate_existing().first()
     _verify_user_access_allowed(db, user)
     jwt_token, expires_in = oidc_service.create_session_jwt(user)
+    register_session(db, user, jwt_token)
+    db.flush()
 
     # Registro inmutable de auditoría para inicio de sesión
-    try:
-        audit_worker.record_action(
-            db=db,
-            user_id=user.id,
-            item_id=None,
-            action="Inicio de sesión",
-            new_value={
-                "email": user.email,
-                "role": user.role.name if user.role else "Academico",
-                "method": "SSO USACH (Sandbox)"
-            }
-        )
-    except Exception as e_aud:
-        print(f"[AuthRouter] Advertencia registrando auditoría de mock login: {e_aud}")
+    audit_worker.record_action(
+        db=db,
+        user_id=user.id,
+        item_id=None,
+        action="Inicio de sesión",
+        new_value={
+            "email": user.email,
+            "role": user.role.name if user.role else "Academico",
+            "method": "SSO USACH (Sandbox)"
+        }
+    )
 
     user_dto = UserDTO(
         id=user.id,
@@ -700,7 +728,7 @@ def mock_login(
 # -----------------------------------------------------------------------------
 
 @router.get("/me", response_model=UserDTO)
-def get_authenticated_profile(current_user: User = Depends(get_current_user)):
+def get_authenticated_profile(current_user: User = Depends(require_any_authenticated)):
     """
     Retorna el perfil del usuario autenticado a partir del Bearer JWT Token.
     """
@@ -718,14 +746,15 @@ def get_authenticated_profile(current_user: User = Depends(get_current_user)):
     )
 
 
-@router.post("/introspect", response_model=TokenIntrospectResponse)
-def introspect_token(payload: TokenIntrospectRequest):
+@router.post("/introspect", response_model=TokenIntrospectResponse, dependencies=[Depends(require_introspection_client)])
+def introspect_token(payload: TokenIntrospectRequest, db: Session = Depends(get_db)):
     """
     Punto de introspección de tokens para MS4 o Gateway API:
     Verifica si el Bearer token es válido y retorna su identidad, rol y tiempo de expiración.
     """
     try:
         claims = oidc_service.verify_session_jwt(payload.token)
+        resolve_session(db, claims)
         return TokenIntrospectResponse(
             active=True,
             user_id=claims.get("sub"),
@@ -736,11 +765,24 @@ def introspect_token(payload: TokenIntrospectRequest):
             dspace_person_id=claims.get("dspace_person_id"),
             exp=claims.get("exp")
         )
-    except Exception:
+    except (JWTValidationError, HTTPException):
         return TokenIntrospectResponse(active=False)
 
 
-@router.get("/verify-role")
+@router.post("/logout", status_code=204)
+def logout(
+    user: User = Depends(require_any_authenticated),
+    claims: dict = Depends(get_current_claims),
+    db: Session = Depends(get_db),
+):
+    record = db.query(AuthSession).filter(AuthSession.jti == uuid.UUID(claims["jti"])).first()
+    record.revoked_at = utcnow()
+    db.flush()
+    audit_worker.record_action(db=db, user_id=user.id, action="Cierre de sesión")
+    return Response(status_code=204)
+
+
+@router.get("/verify-role", dependencies=[Depends(require_ms4_audit_writer)])
 def verify_role(
     user_id: uuid.UUID = Query(...),
     required_role: str = Query(...),
@@ -759,7 +801,8 @@ def verify_role(
 @router.post("/users", response_model=UserDTO, status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_admin)])
 def create_user(
     payload: CreateUserRequest,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_admin),
 ):
     """
     Registra manualmente un usuario en el sistema con su rol respectivo.
@@ -790,31 +833,28 @@ def create_user(
         name=payload.name.strip(),
         last_name=payload.last_name.strip(),
         email=clean_email,
-        sub=payload.sub or f"usach-sso-{clean_email}",
+        sub=payload.sub or None,
         orcid=payload.orcid,
         dspace_person_id=payload.dspace_person_id,
         is_active=payload.is_active
     )
     db.add(new_user)
-    db.commit()
+    db.flush()
     db.refresh(new_user)
 
     # Registro inmutable de auditoría para creación de usuario
-    try:
-        audit_worker.record_action(
-            db=db,
-            user_id=new_user.id,
-            item_id=None,
-            action="Crear Usuario",
-            new_value={
-                "email": new_user.email,
-                "role": role_record.name,
-                "name": f"{new_user.name} {new_user.last_name}",
-                "orcid": new_user.orcid
-            }
-        )
-    except Exception as e_aud:
-        print(f"[AuthRouter] Advertencia registrando auditoría de creación de usuario: {e_aud}")
+    audit_worker.record_action(
+        db=db,
+        user_id=actor.id,
+        item_id=None,
+        action="Crear Usuario",
+        new_value={
+            "email": new_user.email,
+            "role": role_record.name,
+            "name": f"{new_user.name} {new_user.last_name}",
+            "orcid": new_user.orcid
+        }
+    )
 
     return UserDTO(
         id=new_user.id,
@@ -833,7 +873,7 @@ def create_user(
 @router.get("/users", dependencies=[Depends(require_admin)])
 def list_users(db: Session = Depends(get_db)):
     """Lista todos los usuarios registrados (incluyendo solicitudes pendientes) y su rol asignado."""
-    users = db.query(User).all()
+    users = db.query(User).filter(User.id != uuid.UUID("00000000-0000-4000-8000-000000000001")).all()
     return [
         {
             "id": str(u.id),
@@ -857,12 +897,16 @@ def list_users(db: Session = Depends(get_db)):
 def update_user(
     user_id: uuid.UUID,
     payload: UpdateUserRequest,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_admin),
 ):
     """Modifica los datos, rol o permisos de un usuario existente en el sistema."""
-    user = db.query(User).filter(User.id == user_id).first()
+    if user_id == uuid.UUID("00000000-0000-4000-8000-000000000001"):
+        raise HTTPException(403, "Cuenta técnica protegida")
+    user = db.query(User).filter(User.id == user_id).with_for_update().first()
     if not user:
         raise HTTPException(status_code=404, detail="Usuario no encontrado")
+    previous_identity = identity_snapshot(user)
 
     prev_role = user.role.name if user.role else None
     prev_state = {"name": user.name, "last_name": user.last_name, "role": prev_role, "orcid": user.orcid, "is_active": user.is_active}
@@ -887,29 +931,28 @@ def update_user(
             )
         user.id_role = role_record.id
 
-    db.commit()
+    if previous_identity != identity_snapshot(user):
+        revoke_user_sessions(db, user.id)
+    db.flush()
     db.refresh(user)
 
     new_role = user.role.name if user.role else None
-    try:
-        actor_id = uuid.UUID(payload.admin_user_id) if payload.admin_user_id else user.id
-        audit_worker.record_action(
-            db=db,
-            user_id=actor_id,
-            item_id=None,
-            action="Modificar Usuario",
-            previous_value=prev_state,
-            new_value={
-                "email": user.email,
-                "name": user.name,
-                "last_name": user.last_name,
-                "role": new_role,
-                "orcid": user.orcid,
-                "is_active": user.is_active
-            }
-        )
-    except Exception as e_aud:
-        print(f"[AuthRouter] Advertencia registrando auditoría de modificación de usuario: {e_aud}")
+    actor_id = actor.id
+    audit_worker.record_action(
+        db=db,
+        user_id=actor_id,
+        item_id=None,
+        action="Modificar Usuario",
+        previous_value=prev_state,
+        new_value={
+            "email": user.email,
+            "name": user.name,
+            "last_name": user.last_name,
+            "role": new_role,
+            "orcid": user.orcid,
+            "is_active": user.is_active
+        }
+    )
 
     return UserDTO(
         id=user.id,
@@ -930,12 +973,16 @@ def update_user(
 def approve_user_request(
     user_id: uuid.UUID,
     payload: Optional[ApproveUserRequest] = None,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_admin),
 ):
     """Aprueba una solicitud de acceso pendiente, activando al usuario en el sistema."""
-    user = db.query(User).filter(User.id == user_id).first()
+    if user_id == uuid.UUID("00000000-0000-4000-8000-000000000001"):
+        raise HTTPException(403, "Cuenta técnica protegida")
+    user = db.query(User).filter(User.id == user_id).with_for_update().first()
     if not user:
         raise HTTPException(status_code=404, detail="Solicitud de usuario no encontrada")
+    previous_identity = identity_snapshot(user)
 
     target_role = (payload.role_name if payload and payload.role_name else None) or (user.role.name if user.role else "Academico")
     role_record = db.query(Role).filter(Role.name == target_role).first()
@@ -945,24 +992,23 @@ def approve_user_request(
     user.id_role = role_record.id
     user.is_active = True
     user.approval_status = "APPROVED"
-    db.commit()
+    if previous_identity != identity_snapshot(user):
+        revoke_user_sessions(db, user.id)
+    db.flush()
     db.refresh(user)
 
-    try:
-        actor_id = uuid.UUID(payload.admin_user_id) if payload and payload.admin_user_id else user.id
-        audit_worker.record_action(
-            db=db,
-            user_id=actor_id,
-            item_id=None,
-            action="Aprobar Solicitud de Acceso",
-            new_value={
-                "email": user.email,
-                "role": role_record.name,
-                "status": "APPROVED"
-            }
-        )
-    except Exception as e_aud:
-        print(f"[AuthRouter] Advertencia registrando auditoría de aprobación de acceso: {e_aud}")
+    actor_id = actor.id
+    audit_worker.record_action(
+        db=db,
+        user_id=actor_id,
+        item_id=None,
+        action="Aprobar Solicitud de Acceso",
+        new_value={
+            "email": user.email,
+            "role": role_record.name,
+            "status": "APPROVED"
+        }
+    )
 
     return UserDTO(
         id=user.id,
@@ -983,31 +1029,33 @@ def approve_user_request(
 def reject_user_request(
     user_id: uuid.UUID,
     payload: Optional[dict] = None,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_admin),
 ):
     """Rechaza una solicitud de acceso pendiente."""
-    user = db.query(User).filter(User.id == user_id).first()
+    if user_id == uuid.UUID("00000000-0000-4000-8000-000000000001"):
+        raise HTTPException(403, "Cuenta técnica protegida")
+    user = db.query(User).filter(User.id == user_id).with_for_update().first()
     if not user:
         raise HTTPException(status_code=404, detail="Solicitud de usuario no encontrada")
+    previous_identity = identity_snapshot(user)
 
     user.is_active = False
     user.approval_status = "REJECTED"
-    db.commit()
+    if previous_identity != identity_snapshot(user):
+        revoke_user_sessions(db, user.id)
+    db.flush()
     db.refresh(user)
 
-    try:
-        admin_id = (payload or {}).get("admin_user_id")
-        actor_id = uuid.UUID(admin_id) if admin_id else user.id
-        audit_worker.record_action(
-            db=db,
-            user_id=actor_id,
-            item_id=None,
-            action="Rechazar Solicitud de Acceso",
-            new_value={"email": user.email, "status": "REJECTED"},
-            rejection_reason=(payload or {}).get("reason") or "Solicitud rechazada por el Administrador"
-        )
-    except Exception as e_aud:
-        print(f"[AuthRouter] Advertencia registrando auditoría de rechazo de acceso: {e_aud}")
+    actor_id = actor.id
+    audit_worker.record_action(
+        db=db,
+        user_id=actor_id,
+        item_id=None,
+        action="Rechazar Solicitud de Acceso",
+        new_value={"email": user.email, "status": "REJECTED"},
+        rejection_reason=(payload or {}).get("reason") or "Solicitud rechazada por el Administrador"
+    )
 
     return {"id": str(user.id), "email": user.email, "approval_status": "REJECTED"}
 
@@ -1016,30 +1064,33 @@ def reject_user_request(
 def toggle_user_status(
     user_id: uuid.UUID,
     is_active: bool = Query(..., description="Estado de activación del usuario"),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_admin),
 ):
     """Activa o revoca el acceso de un usuario en el sistema."""
-    user = db.query(User).filter(User.id == user_id).first()
+    if user_id == uuid.UUID("00000000-0000-4000-8000-000000000001"):
+        raise HTTPException(403, "Cuenta técnica protegida")
+    user = db.query(User).filter(User.id == user_id).with_for_update().first()
     if not user:
         raise HTTPException(status_code=404, detail="Usuario no encontrado")
+    previous_identity = identity_snapshot(user)
     user.is_active = is_active
-    db.commit()
+    if previous_identity != identity_snapshot(user):
+        revoke_user_sessions(db, user.id)
+    db.flush()
     db.refresh(user)
 
-    try:
-        audit_worker.record_action(
-            db=db,
-            user_id=user.id,
-            item_id=None,
-            action="Modificar Estado Usuario",
-            new_value={
-                "email": user.email,
-                "is_active": user.is_active,
-                "status": "Activo" if user.is_active else "Revocado"
-            }
-        )
-    except Exception as e_aud:
-        print(f"[AuthRouter] Advertencia registrando auditoría de cambio de estado: {e_aud}")
+    audit_worker.record_action(
+        db=db,
+        user_id=actor.id,
+        item_id=None,
+        action="Modificar Estado Usuario",
+        new_value={
+            "email": user.email,
+            "is_active": user.is_active,
+            "status": "Activo" if user.is_active else "Revocado"
+        }
+    )
 
     return {
         "id": str(user.id),

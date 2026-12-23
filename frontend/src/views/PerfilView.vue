@@ -57,7 +57,7 @@
             <label class="text-xs text-[#6b7a90] mb-1 block">Identificador ORCID</label>
             <input
               type="text"
-              :value="user?.orcid || (user?.role === 'Academico' ? '0000-0001-9876-5432' : '0000-0002-1825-0097')"
+              :value="user?.orcid || 'No asignado'"
               class="w-full px-3 py-2 text-xs border border-gray-200 rounded-lg bg-gray-50 text-[#1a2332] font-mono"
               readonly
             />

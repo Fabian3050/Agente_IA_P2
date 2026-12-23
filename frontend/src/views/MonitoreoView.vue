@@ -680,7 +680,6 @@ import Card from '../components/common/Card.vue'
 import Badge from '../components/common/Badge.vue'
 import SectionHeader from '../components/common/SectionHeader.vue'
 import { proposalService } from '../services/proposalService'
-import { auditService } from '../services/auditService'
 import { authService } from '../services/authService'
 import { calculateRecordCompletitud, formatCompletitudDetalle } from '../utils/completitud'
 import type { MonitoreoRecord, User } from '../types'
@@ -1110,18 +1109,7 @@ const runAgentOnAll = async () => {
     }))
     if (itemsToDetect.length > 0) {
       await proposalService.detectMissing(itemsToDetect)
-      try {
-        const storedUser = authService.getStoredUser()
-        await auditService.recordAction({
-          user_id: storedUser?.id,
-          action: 'Enriquecimiento en lote',
-          new_value: {
-            total_procesados: itemsToDetect.length,
-            ids: itemsToDetect.map(i => i.item_id),
-            resumen: `Procesamiento de enriquecimiento en lote ejecutado para ${itemsToDetect.length} publicaciones pendientes.`
-          }
-        })
-      } catch {}
+
       alert(`Se procesaron exitosamente ${itemsToDetect.length} registros con el agente de enriquecimiento IA.`)
       await loadRealQueue()
     } else {
@@ -1147,21 +1135,7 @@ const runAgentSingle = async (record: MonitoreoRecord | null) => {
   enrichingIds.value[record.id] = true
   try {
     await proposalService.enrichQueueItem(record.id || record.uuid || '')
-    try {
-      const storedUser = authService.getStoredUser()
-      await auditService.recordAction({
-        user_id: storedUser?.id,
-        item_id: record.uuid || String(record.id),
-        action: 'Enriquecimiento IA',
-        new_value: {
-          titulo: record.title,
-          doi: record.doi,
-          campo: record.campo,
-          uuid: record.uuid,
-          resumen: `Enriquecimiento individual ejecutado sobre publicación #${record.id} (${record.title}).`
-        }
-      })
-    } catch {}
+
     record.estado = 'Completado'
     completadosCount.value++
     pendientesCount.value = Math.max(0, pendientesCount.value - 1)
@@ -1192,7 +1166,7 @@ const scanAndPopulateMissing = async () => {
   }
   scanningMissing.value = true
   try {
-    const res = await proposalService.getCountMissing(true)
+    const res = await proposalService.getCountMissing(true, false)
     if (res) {
       const guardado = res.db_guardado
       const nuevos = guardado?.nuevos_en_cola ?? 0
@@ -1204,26 +1178,17 @@ const scanAndPopulateMissing = async () => {
       mensaje += `• Publicaciones con campos incompletos detectadas: ${totalCandidatos}\n`
       if (guardado) {
         mensaje += `• Nuevos elementos guardados en la cola de enriquecimiento: ${nuevos}\n`
-        mensaje += `• Elementos que ya existían en la cola: ${existentes}`
+        mensaje += `• Elementos que ya existían en la cola: ${existentes}\n`
+        if (guardado.identidades_autoria_actualizadas != null) {
+          mensaje += `• Identidades de autoría institucional actualizadas: ${guardado.identidades_autoria_actualizadas}\n`
+        }
+        if (guardado.indice_personas_disponible === false) {
+          mensaje += 'No se pudo consultar el catálogo Person; solo se indexaron autoridades ORCID explícitas en las publicaciones.'
+        }
       }
 
       // Registrar trazabilidad inmutable del monitoreo en MS3
-      try {
-        const storedUser = authService.getStoredUser()
-        await auditService.recordAction({
-          user_id: storedUser?.id,
-          action: 'Monitoreo de registros',
-          new_value: {
-            total_revisados: res.total_revisados,
-            total_candidatos: totalCandidatos,
-            nuevos_en_cola: nuevos,
-            ya_existentes: existentes,
-            resumen: `Monitoreo institucional de DSpace-CRIS ejecutado por ${storedUser?.fullName || 'Curador VRIIC'}: ${res.total_revisados?.toLocaleString('es-CL') || '0'} registros evaluados, ${totalCandidatos} con metadatos faltantes detectados (${nuevos} ingresados a la cola de enriquecimiento).`
-          }
-        })
-      } catch (auditErr) {
-        console.warn('Error registrando auditoría de monitoreo en MS3:', auditErr)
-      }
+
 
       alert(mensaje)
 

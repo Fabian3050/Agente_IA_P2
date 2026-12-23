@@ -61,6 +61,7 @@ export const authService = {
    */
   async getOidcAuthorizeUrl(redirectUri: string = window.location.origin + window.location.pathname): Promise<string> {
     const res = await ms3Client.get<{ authorization_url: string }>('/auth/login', {
+      withCredentials: true,
       params: {
         redirect_uri: redirectUri,
         auto_redirect: false,
@@ -84,7 +85,7 @@ export const authService = {
       code,
       state: state || undefined,
       redirect_uri: redirectUri,
-    })
+    }, { withCredentials: true })
     this.storeSession(res.data)
     return normalizeUser(res.data.user)
   },
@@ -120,23 +121,13 @@ export const authService = {
       const res = await ms3Client.get<any>('/auth/me')
       return normalizeUser(res.data)
     } catch {
-      return this.getStoredUser()
+      return null
     }
   },
 
   /**
    * Introspección criptográfica de token con MS3 (/auth/introspect).
    */
-  async introspectToken(token?: string): Promise<{ active: boolean; [key: string]: any }> {
-    const targetToken = token || localStorage.getItem('access_token') || ''
-    if (!targetToken) return { active: false }
-    try {
-      const res = await ms3Client.post('/auth/introspect', { token: targetToken })
-      return res.data
-    } catch {
-      return { active: false }
-    }
-  },
 
   /**
    * Lista usuarios registrados en MS3 (/auth/users).
@@ -216,7 +207,7 @@ export const authService = {
     const user = normalizeUser(data.user)
     localStorage.setItem('access_token', data.access_token)
     localStorage.setItem('auth_user', JSON.stringify(user))
-    localStorage.setItem('token_expires_in', String(data.expires_in))
+    localStorage.setItem('token_expires_in', String(Date.now() + data.expires_in * 1000))
     localStorage.setItem('token_type', data.token_type)
   },
 
@@ -232,7 +223,15 @@ export const authService = {
     return null
   },
 
-  logout() {
+  async logout() {
+    try {
+      if (localStorage.getItem('access_token')) await ms3Client.post('/auth/logout', null, { timeout: 5000 })
+    } finally {
+      this.clearSession()
+    }
+  },
+
+  clearSession() {
     localStorage.removeItem('access_token')
     localStorage.removeItem('auth_user')
     localStorage.removeItem('token_expires_in')
@@ -241,6 +240,6 @@ export const authService = {
   },
 
   isAuthenticated(): boolean {
-    return !!localStorage.getItem('access_token')
+    return !!localStorage.getItem('access_token') && Number(localStorage.getItem('token_expires_in')) > Date.now()
   },
 }

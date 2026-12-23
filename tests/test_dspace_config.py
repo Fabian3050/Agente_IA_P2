@@ -1,6 +1,8 @@
 import os
 import sys
 import unittest
+import secrets
+from unittest.mock import patch
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
@@ -18,7 +20,12 @@ class TestDSpaceConfig(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(settings.dspace_api_url.startswith(("http://", "https://")), 
                         f"dspace_api_url debe comenzar con protocolo HTTP/HTTPS: {settings.dspace_api_url}")
         self.assertEqual(settings.dspace_username, "agente-ia@usach.cl")
-        self.assertTrue(len(settings.dspace_password) > 0, "dspace_password no debe estar vacío")
+        # CI must not depend on real institutional credentials.
+        generated = secrets.token_urlsafe(32)
+        Settings = import_service_module("ms4_orchestrator", "config.config").Settings
+        with patch.dict(os.environ, {"DSPACE_PASSWORD": generated}):
+            configured = Settings()
+        self.assertEqual(configured.dspace_password, generated)
 
     def test_dspace_auth_client_initialization(self):
         """Verifica que DSpaceAuthClient hereda la URL y credenciales de configuración."""

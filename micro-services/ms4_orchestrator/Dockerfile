@@ -14,10 +14,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY micro-services/common /app/common
 COPY micro-services/ms4_orchestrator /app/
 
-RUN useradd -u 1004 ms4user && chown -R ms4user:ms4user /app
+RUN useradd -u 1004 ms4user && mkdir -p /app/evaluation_files && chown -R ms4user:ms4user /app
 USER ms4user
 
 EXPOSE 8000
 
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--no-access-log", "--port", "8000"]
 

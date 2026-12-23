@@ -3,6 +3,11 @@ import json
 import glob
 from clients.dspace_auth_client import DSpaceAuthClient
 import asyncio
+from datetime import datetime
+import httpx
+from services.publication_identity import (
+    extract_author_identities, normalize_person_id, extract_person_orcid, build_person_orcid_map,
+)
 
 def normalize_license(raw_license: str = None) -> str | None:
     """Normaliza identificadores y URLs de licencias a formato estándar legible (ej: cc-by)."""
@@ -374,13 +379,99 @@ class DSpaceService:
                     
         return {"error": f"No se encontró ningún registro con el UUID {identifier} en todo el repositorio."}
 
-    async def count_missing_metadata_optimized(self, size: int = 100, max_concurrent: int = 5, save_to_db: bool = False, db = None, use_cache: bool = True):
+    async def get_fresh_author_metadata(self, identifier: str):
+        """Consulta institucional por UUID, sin usar caché ni datos propuestos."""
+        uid = normalize_person_id(identifier)
+        if not uid:
+            return None
+        await self._ensure_authenticated()
+        try:
+            raw = await self.client.get_item(self.token, uid)
+            if not isinstance(raw, dict) or normalize_person_id(raw.get("uuid") or raw.get("id")) != uid:
+                return None
+            metadata = raw.get("metadata")
+            return metadata if isinstance(metadata, dict) else None
+        except httpx.HTTPStatusError as exc:
+            # En instalaciones que restringen /core/items, usar Discover (sin caché).
+            if exc.response.status_code not in (403, 404):
+                raise
+        result = await self.get_metadata(uid, use_cache=False)
+        if not isinstance(result, dict) or normalize_person_id(result.get("uuid")) != uid:
+            return None
+        metadata = result.get("all_metadata")
+        return metadata if isinstance(metadata, dict) else None
+
+    async def get_person_orcid_index(self):
+        """Resuelve UUID Person de DSpace-CRIS a ORCID institucional exacto."""
+        await self._ensure_authenticated()
+        profiles = {}
+
+        async def read_page(page):
+            response = await self.client.get_items(self.token, query_params={
+                "page": page, "size": 100, "f.entityType": "Person,equals",
+            })
+            search = response["_embedded"]["searchResult"]
+            info = search["page"]
+            objects = search["_embedded"].get("objects", [])
+            if not isinstance(objects, list):
+                raise ValueError("Listado Person inválido")
+            return info, objects
+
+        def collect(objects):
+            for obj in objects:
+                raw = obj["_embedded"]["indexableObject"]
+                uid = normalize_person_id(raw.get("uuid") or raw.get("id"))
+                metadata = raw.get("metadata")
+                if not uid or uid in profiles or not isinstance(metadata, dict):
+                    raise ValueError("Listado Person incompleto")
+                profiles[uid] = extract_person_orcid(metadata)
+
+        info, objects = await read_page(0)
+        pages, expected = info.get("totalPages"), info.get("totalElements")
+        if type(pages) is not int or type(expected) is not int or pages < 0 or expected < 0:
+            raise ValueError("Paginación Person inválida")
+        collect(objects)
+        for start in range(1, pages, 5):
+            batch = await asyncio.gather(*(read_page(page) for page in range(start, min(start+5, pages))))
+            for page_info, page_objects in batch:
+                if page_info.get("totalElements") != expected:
+                    raise ValueError("Listado Person modificado durante el escaneo")
+                collect(page_objects)
+        if len(profiles) != expected:
+            raise ValueError("Listado Person incompleto")
+        return build_person_orcid_map(profiles)
+
+    async def count_missing_metadata_optimized(self, size: int = 100, max_concurrent: int = 5, save_to_db: bool = False, db = None, use_cache: bool = True, actor_id=None):
         """
         Recorre el repositorio en paralelo para máxima velocidad.
         Cuenta ítems sin abstract y sin DOI dentro de valid_resource_types.
         Opcionalmente guarda el histórico de métricas y la cola de enriquecimiento en base de datos.
         Aprovecha la caché local en disco para acelerar consultas recurrentes.
         """
+        # Solo un escaneo completo sin caché puede actualizar el índice de autorización.
+        refresh_authors = bool(save_to_db and db is not None and not use_cache)
+        author_verified_at = datetime.utcnow()
+        observed_authors = {}
+        author_scan_failed = False
+
+        def collect_author_identities(page_items):
+            nonlocal author_scan_failed
+            if not refresh_authors:
+                return
+            if not isinstance(page_items, list):
+                author_scan_failed = True
+                return
+            for item in page_items:
+                uid = normalize_person_id(item.get("uuid")) if isinstance(item, dict) else None
+                if not uid or uid in observed_authors:
+                    author_scan_failed = True
+                    continue
+                metadata = item.get("all_metadata")
+                if not isinstance(metadata, dict):
+                    author_scan_failed = True
+                    continue
+                observed_authors[uid] = extract_author_identities(metadata)
+
         print("Iniciando escaneo optimizado de metadatos faltantes...")
         
         # 1. Petición inicial
@@ -565,6 +656,8 @@ class DSpaceService:
                 valid_resource_types_pag, candidatos_pag
             )
 
+        collect_author_identities(resultado_inicial.get("items"))
+
         # Procesamos la página 0
         (
             rev, miss_title, no_abstract_pag, miss_abs, miss_abs_org_art, miss_doi, miss_subjects, miss_funding,
@@ -597,12 +690,16 @@ class DSpaceService:
             semaphore = asyncio.Semaphore(max_concurrent)
 
             async def fetch_and_process_page(page_num):
+                nonlocal author_scan_failed
                 async with semaphore:
                     try:
                         print(f"Consultando página {page_num}/{total_pages - 1}...")
                         resultado = await self.get_all_items(page=page_num, size=size, use_cache=use_cache)
+                        collect_author_identities(resultado.get("items"))
                         return procesar_items(resultado.get("items", []))
                     except Exception as e:
+                        if refresh_authors:
+                            author_scan_failed = True
                         print(f"Error procesando página {page_num}: {e}")
                         return 0, 0, 0, 0, 0, 0, 0, 0, 0, [], set(), 0, [], 0, [], 0, [], 0, []
 
@@ -664,12 +761,32 @@ class DSpaceService:
         }
 
         if save_to_db and db is not None:
-            guardado_info = self.save_audit_and_queue(resultado, total_candidatos_enriquecimiento, db)
+            if refresh_authors:
+                if (author_scan_failed or type(total_elements) is not int
+                        or total_elements != len(observed_authors)):
+                    raise RuntimeError("Escaneo DSpace incompleto: no se actualizará el índice de autoría.")
+                # Si Person no es accesible, no reutilizar vínculos ORCID antiguos.
+                # Las autoridades ORCID expresas en publicaciones siguen siendo utilizables.
+                try:
+                    person_orcids = await self.get_person_orcid_index()
+                    person_index_available = True
+                except Exception:
+                    person_orcids = {}
+                    person_index_available = False
+                guardado_info = self.save_audit_and_queue(
+                    resultado, total_candidatos_enriquecimiento, db,
+                    author_snapshot=observed_authors, author_verified_at=author_verified_at,
+                    person_orcids=person_orcids, actor_id=actor_id,
+                )
+                guardado_info["indice_personas_disponible"] = person_index_available
+            else:
+                guardado_info = self.save_audit_and_queue(resultado, total_candidatos_enriquecimiento, db, actor_id=actor_id)
             resultado["db_guardado"] = guardado_info
 
         return resultado
 
-    def save_audit_and_queue(self, resultado_metricas: dict, candidatos: list, db):
+    def save_audit_and_queue(self, resultado_metricas: dict, candidatos: list, db, *,
+                             author_snapshot=None, author_verified_at=None, person_orcids=None, actor_id=None):
         """
         Persiste el snapshot histórico de métricas y registra los ítems candidatos
         a enriquecer en DSpaceItem + EnrichmentProposal + FieldProposal (esquema v4).
@@ -763,6 +880,17 @@ class DSpaceService:
                 if c.get("licencia"):
                     upsert_field_proposal(db, active_prop, "dc.rights.uri", original_dspace_value=c.get("licencia"), source="DSpace")
 
+        author_count = None
+        if author_snapshot is not None and author_verified_at is not None:
+            from services.publication_access import replace_author_index
+            # Los candidatos nuevos ya tienen ID; considerar también ítems existentes completos.
+            db.flush()
+            author_count = replace_author_index(db, author_snapshot, author_verified_at, person_orcids)
+
+        if actor_id:
+            from services.audit_outbox import enqueue_audit
+            enqueue_audit(db, user_id=actor_id, action="Monitoreo de registros",
+                          new_value={"total_candidatos": len(candidatos), "nuevos_en_cola": nuevos_en_cola})
         db.commit()
 
         return {
@@ -770,4 +898,5 @@ class DSpaceService:
             "total_candidatos_detectados": len(candidatos),
             "nuevos_en_cola": nuevos_en_cola,
             "ya_existentes_en_cola": ya_existentes,
+            "identidades_autoria_actualizadas": author_count,
         }

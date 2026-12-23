@@ -4,7 +4,13 @@ from typing import Optional
 from datetime import datetime
 
 from services.dspace_service import DSpaceService
+from services.publication_access import scope_publications, filter_by_author_orcid, linked_person_for_academic
+from services.publication_identity import (
+    normalize_orcid, matches_academic_authorship, extract_author_identities, extract_person_orcid,
+)
 from common.database import get_db
+from services.audit_outbox import enqueue_audit
+from common.input_security import workbook_path, validate_workbook
 from common.rbac import require_admin, require_curator_or_admin, require_any_authenticated
 from models import (
     DSpaceItem, EnrichmentProposal, Status, ProposalStatus,
@@ -27,8 +33,8 @@ def get_dspace_service():
 
 @router.get("/items", dependencies=[Depends(require_curator_or_admin)])
 async def get_items(
-    page: int = Query(0, description="Número de página (índice base 0)"),
-    size: int = Query(20, description="Cantidad de registros de metadatos por página"),
+    page: int = Query(0, ge=0, le=100000, description="Número de página (índice base 0)"),
+    size: int = Query(20, ge=1, le=100, description="Cantidad de registros de metadatos por página"),
     use_cache: bool = Query(True, description="Usar caché local en disco para no saturar la API y consumir datos más rápido"),
     dspace_service: DSpaceService = Depends(get_dspace_service)
 ):
@@ -76,7 +82,7 @@ async def count_missing(
             detail="Solo el rol Administrador puede ejecutar detección masiva con persistencia (save_to_db=true).",
         )
     try:
-        return await dspace_service.count_missing_metadata_optimized(save_to_db=save_to_db, db=db, use_cache=use_cache)
+        return await dspace_service.count_missing_metadata_optimized(save_to_db=save_to_db, db=db, use_cache=use_cache, actor_id=claims["sub"])
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error contando items: {str(e)}")
 
@@ -162,16 +168,7 @@ def get_enrichment_queue(
     """
     from sqlalchemy import or_
     query = db.query(EnrichmentProposal).join(DSpaceItem).join(Status)
-    if claims.get("normalized_role") == "Academico":
-        user_orcid = str(claims.get("orcid") or "").strip()
-        if not user_orcid:
-            return {"total": 0, "page": page, "size": size, "items": []}
-        query = query.filter(
-            EnrichmentProposal.field_proposals.any(
-                (FieldProposal.field_name == "metadatos_recuperados") &
-                (FieldProposal.proposed_value.ilike(f"%{user_orcid}%"))
-            )
-        )
+    query = scope_publications(query, claims)
     if estado:
         estados_list = [e.strip().upper() for e in estado.split(",") if e.strip()] if "," in estado else [estado.strip().upper()]
         v4_states = []
@@ -239,21 +236,11 @@ def get_enrichment_queue_stats(
     """
     from sqlalchemy import func
     if claims.get("normalized_role") == "Academico":
-        user_orcid = str(claims.get("orcid") or "").strip()
-        if not user_orcid:
-            return {"total_en_cola": 0, "por_estado": {}, "limited_view": True}
-        q = (
+        q = scope_publications(
             db.query(Status.name, func.count(EnrichmentProposal.id))
-            .join(EnrichmentProposal, EnrichmentProposal.id_status == Status.id)
-            .filter(
-                EnrichmentProposal.field_proposals.any(
-                    (FieldProposal.field_name == "metadatos_recuperados") &
-                    (FieldProposal.proposed_value.ilike(f"%{user_orcid}%"))
-                )
-            )
-            .group_by(Status.name)
-            .all()
-        )
+            .join(EnrichmentProposal, EnrichmentProposal.id_status == Status.id),
+            claims,
+        ).group_by(Status.name).all()
         por_estado = {}
         total = 0
         for st_name, count in q:
@@ -298,26 +285,18 @@ def get_dashboard_stats(
     from datetime import datetime, timedelta
 
     if claims.get("normalized_role") == "Academico":
-        user_orcid = str(claims.get("orcid") or "").strip()
+        user_orcid = normalize_orcid(claims.get("orcid"))
         por_estado = {}
         total_propias = 0
-        if user_orcid:
-            q_acad = (
-                db.query(Status.name, func.count(EnrichmentProposal.id))
-                .join(EnrichmentProposal, EnrichmentProposal.id_status == Status.id)
-                .filter(
-                    EnrichmentProposal.field_proposals.any(
-                        (FieldProposal.field_name == "metadatos_recuperados") &
-                        (FieldProposal.proposed_value.ilike(f"%{user_orcid}%"))
-                    )
-                )
-                .group_by(Status.name)
-                .all()
-            )
-            for st_name, count in q_acad:
-                ui_name = V4_TO_UI_ESTADO.get(st_name, st_name)
-                por_estado[ui_name] = por_estado.get(ui_name, 0) + count
-                total_propias += count
+        q_acad = scope_publications(
+            db.query(Status.name, func.count(EnrichmentProposal.id))
+            .join(EnrichmentProposal, EnrichmentProposal.id_status == Status.id),
+            claims,
+        ).group_by(Status.name).all()
+        for st_name, count in q_acad:
+            ui_name = V4_TO_UI_ESTADO.get(st_name, st_name)
+            por_estado[ui_name] = por_estado.get(ui_name, 0) + count
+            total_propias += count
         return {
             "limited_view": True,
             "orcid": user_orcid or None,
@@ -640,14 +619,7 @@ def get_dashboard_stats(
 
         bar_data = [{"day": d, "value": conteos_por_dia[d]} for d in dias_nombres]
 
-        # 9. Actividad reciente de auditoría obtenida desde MS3
-        recent_activity = []
-        try:
-            from clients.ms_clients import MS3Client
-            ms3_client = MS3Client()
-            recent_activity = ms3_client.get_recent_activity_sync(limit=10)
-        except Exception as e_log:
-            print(f"[DashboardStats] Advertencia consultando actividad reciente de auditoría en MS3: {e_log}")
+        recent_activity = []  # Auditoría global solo mediante MS3, con rol Admin.
 
         result = {
             "total_monitoreados": total_monitoreados,
@@ -847,25 +819,8 @@ def get_reports_analytics(
         "period_label": period_label
     }
 
-@router.get("/validation-records")
-def get_validation_records(
-    orcid: Optional[str] = Query(None, description="ORCID del investigador para filtrar publicaciones"),
-    db: Session = Depends(get_db),
-    claims: dict = Depends(require_any_authenticated),
-):
-    """
-    Retorna los registros que requieren validación manual debido a que están en
-    COINCIDENCIA_DUDOSA o su match_score en candidate_match es menor al 80% (0.8).
-    Si el usuario es Académico, fuerza el filtrado estricto por su ORCID del token JWT.
-    """
+def _validation_candidate_scores(db):
     from sqlalchemy import text
-    from sqlalchemy.orm import joinedload, selectinload
-
-    if claims.get("normalized_role") == "Academico":
-        orcid = str(claims.get("orcid") or "").strip()
-        if not orcid:
-            return []
-
     scores_by_uuid = {}
     try:
         low_candidates_raw = db.execute(text(
@@ -893,7 +848,50 @@ def get_validation_records(
             db.rollback()
             print(f"[ValidationRecords] Advertencia fallback candidate_match (id_item_enrichment): {e_cm2}")
 
-    items = (
+    return scores_by_uuid
+
+
+def _validation_score(prop, d, scores):
+    uid = d.get("dspace_uuid") or str(prop.id)
+    score = scores.get(str(prop.id)) or scores.get(uid)
+    rec = d.get("metadatos_recuperados")
+    if score is None and isinstance(rec, dict):
+        try:
+            ms = float(rec.get("max_score", 0.0) or 0.0)
+            if ms > 0.0:
+                score = ms
+        except (ValueError, TypeError):
+            pass
+    return score
+
+
+def _is_pending_validation(prop, score):
+    return bool(prop.is_active and prop.status and (
+        prop.status.name == ProposalStatus.COINCIDENCIA_DUDOSA
+        or (prop.status.name in (ProposalStatus.EN_RECUPERACION, ProposalStatus.EN_CLASIFICACION)
+            and score is not None and 0.0 < score < 0.8)
+    ))
+
+
+@router.get("/validation-records")
+def get_validation_records(
+    orcid: Optional[str] = Query(None, description="ORCID del investigador para filtrar publicaciones"),
+    db: Session = Depends(get_db),
+    claims: dict = Depends(require_any_authenticated),
+):
+    """
+    Retorna los registros que requieren validación manual debido a que están en
+    COINCIDENCIA_DUDOSA o su match_score en candidate_match es menor al 80% (0.8).
+    Si el usuario es Académico, fuerza el filtrado estricto por su ORCID del token JWT.
+    """
+    from sqlalchemy.orm import joinedload, selectinload
+    is_academic = claims.get("normalized_role") == "Academico"
+    if is_academic and not normalize_orcid(claims.get("orcid")):
+        return []
+
+    scores_by_uuid = _validation_candidate_scores(db)
+
+    query = (
         db.query(EnrichmentProposal)
         .options(
             joinedload(EnrichmentProposal.dspace_item),
@@ -908,44 +906,23 @@ def get_validation_records(
             ProposalStatus.EXPORTADA, ProposalStatus.CERRADA,
             ProposalStatus.DETECTADA, ProposalStatus.RECHAZADA, ProposalStatus.INVALIDADA
         ]))
-        .all()
     )
+
+    query = scope_publications(query, claims)
+    if not is_academic and orcid:
+        query = filter_by_author_orcid(query, orcid)
+    items = query.all()
 
     validation_items = []
     for prop in items:
         d = proposal_to_queue_dict(prop)
-        uid = d.get("dspace_uuid") or str(prop.id)
-        score = scores_by_uuid.get(str(prop.id)) or scores_by_uuid.get(uid)
-
         rec = d.get("metadatos_recuperados") if isinstance(d.get("metadatos_recuperados"), dict) else {}
-        if score is None and rec.get("max_score") is not None:
-            ms = float(rec.get("max_score", 0.0) or 0.0)
-            if ms > 0.0:
-                score = ms
-
-        is_doubtful_status = bool(prop.status and prop.status.name == ProposalStatus.COINCIDENCIA_DUDOSA)
-        is_pending = is_doubtful_status or (score is not None and 0.0 < score < 0.8)
-
-        if is_pending:
-            item_orcid = rec.get("orcid") or rec.get("author_orcid")
-            if not item_orcid and isinstance(rec.get("authors"), list):
-                for a in rec.get("authors"):
-                    if isinstance(a, dict) and a.get("orcid"):
-                        item_orcid = a.get("orcid")
-                        break
-
-            if orcid:
-                target_orcid = orcid.strip().lower()
-                matches_orcid = False
-                if item_orcid and target_orcid in str(item_orcid).lower():
-                    matches_orcid = True
-                elif target_orcid in str(rec).lower():
-                    matches_orcid = True
-                elif target_orcid in str(d.get("titulo") or "").lower() or target_orcid in str(d.get("doi") or "").lower():
-                    matches_orcid = True
-
-                if not matches_orcid:
-                    continue
+        score = _validation_score(prop, d, scores_by_uuid)
+        if _is_pending_validation(prop, score):
+            # Mostrar el ORCID de sesión al académico; nunca usar el recuperado para autorizar.
+            item_orcid = normalize_orcid(claims.get("orcid")) if is_academic else (
+                normalize_orcid(rec.get("orcid")) or normalize_orcid(rec.get("author_orcid"))
+            )
 
             confianza_pct = int(round((score or 0.5) * 100))
             campos = []
@@ -995,52 +972,78 @@ def get_validation_records(
     return validation_items
 
 @router.post("/validation-records/{item_id}/validate")
-def validate_record(
+async def validate_record(
     item_id: str,
-    user_id: Optional[str] = Query(None, description="ID del usuario que realiza la validación"),
+    user_id: Optional[str] = Query(None, description="Identificador legado (no autoriza la operación)"),
     db: Session = Depends(get_db),
     claims: dict = Depends(require_any_authenticated),
+    dspace_service: DSpaceService = Depends(get_dspace_service),
 ):
-    """
-    Aprueba manualmente la validación de un registro, marcándolo como ENRIQUECIDO (En_revision).
-    Si el rol es Académico, verifica que la publicación corresponda a su ORCID.
-    """
-    item = find_proposal_by_identifier(db, item_id)
-    if not item:
-        raise HTTPException(status_code=404, detail=f"No se encontró el registro con ID {item_id}")
-
-    if claims.get("normalized_role") == "Academico":
-        user_orcid = str(claims.get("orcid") or "").strip().lower()
+    """Valida una publicación propia solo con autoría institucional comprobada."""
+    is_academic = claims.get("normalized_role") == "Academico"
+    if is_academic:
+        # Resolver tanto ID de propuesta como UUID de DSpace dentro del ámbito autorizado.
+        import uuid
+        query = scope_publications(db.query(EnrichmentProposal), claims)
+        try:
+            proposal_id = uuid.UUID(item_id)
+        except (ValueError, TypeError, AttributeError):
+            proposal_id = None
+        item = query.filter(EnrichmentProposal.id == proposal_id).first() if proposal_id else None
+        if item is None:
+            item = query.join(DSpaceItem).filter(DSpaceItem.uuid_dspace == item_id).first()
+        if item is None:
+            # Misma respuesta para inexistente y fuera de ámbito.
+            raise HTTPException(status_code=403, detail="No dispone de acceso a esta publicación")
+        if not item.dspace_item:
+            raise HTTPException(status_code=403, detail="No dispone de acceso a esta publicación")
+        # Verificación actual en DSpace antes de cualquier cambio de estado.
+        proposal_id = item.id
+        dspace_uuid = item.dspace_item.uuid_dspace
+        linked_person = linked_person_for_academic(db, item.id_dspace_item, claims)
+        try:
+            metadata = await dspace_service.get_fresh_author_metadata(dspace_uuid)
+            matches = matches_academic_authorship(claims, metadata)
+            if not matches and linked_person and ("person", linked_person) in extract_author_identities(metadata):
+                person_metadata = await dspace_service.get_fresh_author_metadata(linked_person)
+                matches = extract_person_orcid(person_metadata) == normalize_orcid(claims.get("orcid"))
+        except Exception:
+            raise HTTPException(status_code=503, detail="No se pudo comprobar la autoría institucional")
+        if not matches:
+            raise HTTPException(status_code=403, detail="No dispone de acceso a esta publicación")
+        # Recuperar puntajes antes de adquirir el bloqueo de fila (el fallback puede hacer rollback).
+        scores = _validation_candidate_scores(db) if item.status and item.status.name != ProposalStatus.COINCIDENCIA_DUDOSA else {}
+        db.expire_all()
+        item = scope_publications(db.query(EnrichmentProposal), claims).filter(
+            EnrichmentProposal.id == proposal_id
+        ).with_for_update().first()
+        if item is None or not item.dspace_item or item.dspace_item.uuid_dspace != dspace_uuid:
+            raise HTTPException(status_code=403, detail="No dispone de acceso a esta publicación")
         d_check = proposal_to_queue_dict(item)
-        rec_check = d_check.get("metadatos_recuperados") if isinstance(d_check.get("metadatos_recuperados"), dict) else {}
-        if not user_orcid or user_orcid not in str(rec_check).lower():
-            raise HTTPException(
-                status_code=403,
-                detail="Acceso denegado: un Académico solo puede validar publicaciones asociadas a su propio ORCID.",
-            )
-    user_id = user_id or claims.get("sub")
+        if not _is_pending_validation(item, _validation_score(item, d_check, scores)):
+            raise HTTPException(status_code=409, detail="La publicación no está pendiente de validación")
+    else:
+        item = find_proposal_by_identifier(db, item_id)
+        if not item:
+            raise HTTPException(status_code=404, detail=f"No se encontró el registro con ID {item_id}")
+
+    # El actor de esta validación nunca puede ser suplantado mediante la query.
+    user_id = claims["sub"]
 
     set_proposal_status(db, item, ProposalStatus.EN_REVISION, "Validacion_manual")
     item.updated_at = datetime.utcnow()
-    db.commit()
-    db.refresh(item)
+    db.flush()
     _DASHBOARD_STATS_CACHE["data"] = None
     d = proposal_to_queue_dict(item)
 
-    try:
-        try:
-            from clients.ms_clients import MS3Client
-        except ImportError:
-            from ms4_orchestrator.clients.ms_clients import MS3Client
-        ms3_client = MS3Client()
-        ms3_client.record_audit_sync(
-            user_id=user_id,
-            item_id=str(item.id),
-            action="Validar",
-            new_value={"titulo": d.get("titulo"), "estado": "ENRIQUECIDO", "doi": d.get("doi"), "uuid": d.get("dspace_uuid")}
-        )
-    except Exception as e_aud:
-        print(f"[DSpaceRouter MS4] Advertencia registrando auditoría de validación en MS3: {e_aud}")
+    enqueue_audit(db,
+        user_id=user_id,
+        item_id=str(item.id),
+        action="Validar",
+        new_value={"titulo": d.get("titulo"), "estado": "ENRIQUECIDO", "doi": d.get("doi"), "uuid": d.get("dspace_uuid")}
+    )
+    db.commit()
+
 
     return {
         "status": "VALIDATED",
@@ -1053,7 +1056,8 @@ def validate_record(
 def approve_queue_item(
     item_id: str,
     user_id: Optional[str] = Query(None, description="ID del curador que aprueba"),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    claims: dict = Depends(require_curator_or_admin),
 ):
     """
     Aprueba una publicación enriquecida en la cola (v4: Aprobada / SINCRONIZADO_DSPACE).
@@ -1062,30 +1066,24 @@ def approve_queue_item(
     if not item:
         raise HTTPException(status_code=404, detail=f"No se encontró el registro #{item_id}")
 
+    user_id = claims["sub"]
     set_proposal_status(db, item, ProposalStatus.APROBADA, "Aprobacion_curador")
     for fp in item.field_proposals:
         if fp.field_status == "Pendiente":
             fp.field_status = "Aprobado"
     item.updated_at = datetime.utcnow()
-    db.commit()
-    db.refresh(item)
+    db.flush()
     _DASHBOARD_STATS_CACHE["data"] = None
     d = proposal_to_queue_dict(item)
 
-    try:
-        try:
-            from clients.ms_clients import MS3Client
-        except ImportError:
-            from ms4_orchestrator.clients.ms_clients import MS3Client
-        ms3_client = MS3Client()
-        ms3_client.record_audit_sync(
-            user_id=user_id,
-            item_id=str(item.id),
-            action="Aprobar",
-            new_value={"titulo": d.get("titulo"), "estado": "APROBADA", "doi": d.get("doi")}
-        )
-    except Exception as e_aud:
-        print(f"[DSpaceRouter MS4] Advertencia registrando auditoría de aprobación en MS3: {e_aud}")
+    enqueue_audit(db,
+        user_id=user_id,
+        item_id=str(item.id),
+        action="Aprobar",
+        new_value={"titulo": d.get("titulo"), "estado": "APROBADA", "doi": d.get("doi")}
+    )
+    db.commit()
+
 
     return {"status": "APPROVED", "id": str(item.id), "estado": "SINCRONIZADO_DSPACE"}
 
@@ -1180,7 +1178,8 @@ def preview_approved_queue_csv(db: Session = Depends(get_db)):
 @router.post("/enrichment-queue/export-csv", dependencies=[Depends(require_curator_or_admin)])
 def export_approved_queue_csv(
     payload: Optional[dict] = None,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    claims: dict = Depends(require_curator_or_admin),
 ):
     """
     Exporta a formato CSV todas las publicaciones aprobadas (estado SINCRONIZADO_DSPACE),
@@ -1221,35 +1220,27 @@ def export_approved_queue_csv(
             sync_type="Export_CSV",
             http_status_code=200,
         ))
-    if approved_props:
-        db.commit()
 
-    user_id = (payload or {}).get("user_id")
-    user_name = (payload or {}).get("user_name") or "Curador VRIIC"
-    user_email = (payload or {}).get("user_email") or ""
+    user_id = claims["sub"]
+    user_name = claims.get("name") or "Usuario institucional"
+    user_email = claims.get("email") or ""
 
     # Registro obligatorio de auditoría en MS3
-    try:
-        try:
-            from clients.ms_clients import MS3Client
-        except ImportError:
-            from services.ms4_orchestrator.clients.ms_clients import MS3Client
-        ms3_client = MS3Client()
-        ms3_client.record_audit_sync(
-            user_id=user_id,
-            item_id=None,
-            action="Exportar",
-            new_value={
-                "archivo": filename,
-                "total_exportados": total_exported,
-                "usuario": user_name,
-                "email": user_email,
-                "columnas": columns,
-                "resumen": f"Exportación CSV de {total_exported} publicación(es) aprobada(s) realizada por {user_name}."
-            }
-        )
-    except Exception as e_aud:
-        print(f"[DSpaceRouter MS4] Advertencia registrando auditoría de exportación CSV en MS3: {e_aud}")
+    enqueue_audit(db,
+        user_id=user_id,
+        item_id=None,
+        action="Exportar",
+        new_value={
+            "archivo": filename,
+            "total_exportados": total_exported,
+            "usuario": user_name,
+            "email": user_email,
+            "columnas": columns,
+            "resumen": f"Exportación CSV de {total_exported} publicación(es) aprobada(s) realizada por {user_name}."
+        }
+    )
+    db.commit()
+
 
     return {
         "status": "success",
@@ -1264,7 +1255,8 @@ def export_approved_queue_csv(
 def reject_queue_item(
     item_id: str,
     payload: Optional[dict] = None,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    claims: dict = Depends(require_curator_or_admin),
 ):
     """
     Rechaza una publicación enriquecida o coincidencia dudosa, limpiando los metadatos
@@ -1278,7 +1270,7 @@ def reject_queue_item(
         raise HTTPException(status_code=404, detail=f"No se encontró el registro #{item_id}")
 
     reason = (payload or {}).get("reason") or "Rechazado en validación/aprobación por coincidencia incorrecta"
-    user_id = (payload or {}).get("user_id")
+    user_id = claims["sub"]
     d = proposal_to_queue_dict(item)
     dspace_item = item.dspace_item
     dspace_uuid = d.get("dspace_uuid")
@@ -1344,37 +1336,18 @@ def reject_queue_item(
     db.add(Job(id_proposal=item.id, stage="Verificacion", status="Fallido", last_error=reason))
     item.updated_at = datetime.utcnow()
 
-    if dspace_uuid:
-        try:
-            uid_uuid = uuid_lib.UUID(str(dspace_uuid))
-            pid_uuid = item.id if isinstance(item.id, uuid_lib.UUID) else uuid_lib.UUID(str(item.id))
-            stmt_del = text("DELETE FROM ms1_retrieval.candidate_match WHERE id_proposal IN (:uid, :pid)").bindparams(
-                bindparam("uid", type_=Uuid),
-                bindparam("pid", type_=Uuid),
-            )
-            with db.begin_nested():
-                db.execute(stmt_del, {"uid": uid_uuid, "pid": pid_uuid})
-        except Exception as e_cm:
-            print(f"[DSpaceRouter MS4] Advertencia limpiando candidate_match al rechazar: {e_cm}")
+    # Exclusions above prevent reuse; retain original candidate provenance in MS1.
+    db.flush()
 
+    enqueue_audit(db,
+        user_id=user_id,
+        item_id=str(item.id),
+        action="Rechazar",
+        new_value={"titulo": d.get("titulo"), "estado": "RECHAZADO", "doi": dspace_item.doi if dspace_item else None},
+        rejection_reason=reason
+    )
     db.commit()
-    db.refresh(item)
 
-    try:
-        try:
-            from clients.ms_clients import MS3Client
-        except ImportError:
-            from ms4_orchestrator.clients.ms_clients import MS3Client
-        ms3_client = MS3Client()
-        ms3_client.record_audit_sync(
-            user_id=user_id,
-            item_id=str(item.id),
-            action="Rechazar",
-            new_value={"titulo": d.get("titulo"), "estado": "RECHAZADO", "doi": dspace_item.doi if dspace_item else None},
-            rejection_reason=reason
-        )
-    except Exception as e_aud:
-        print(f"[DSpaceRouter MS4] Advertencia registrando auditoría de rechazo en MS3: {e_aud}")
 
     return {"status": "REJECTED", "id": str(item.id), "estado": "RECHAZADO", "reason": reason}
 
@@ -1383,28 +1356,23 @@ def reject_queue_item(
 def open_queue_item_for_review(
     item_id: str,
     payload: Optional[dict] = None,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    claims: dict = Depends(require_curator_or_admin),
 ):
     """Registra el evento 'Abrir' en AuditLog cuando un curador abre una propuesta para revisión."""
     item = find_proposal_by_identifier(db, item_id)
     if not item:
         raise HTTPException(status_code=404, detail="Ítem no encontrado en cola")
 
-    user_id = (payload or {}).get("user_id")
-    try:
-        try:
-            from clients.ms_clients import MS3Client
-        except ImportError:
-            from ms4_orchestrator.clients.ms_clients import MS3Client
-        ms3_client = MS3Client()
-        ms3_client.record_audit_sync(
-            user_id=user_id,
-            item_id=str(item.id),
-            action="Abrir",
-            new_value={"titulo": item.dspace_item.title if item.dspace_item else None},
-        )
-    except Exception as e_aud:
-        print(f"[DSpaceRouter MS4] Advertencia registrando evento Abrir en MS3: {e_aud}")
+    user_id = claims["sub"]
+    enqueue_audit(db,
+        user_id=user_id,
+        item_id=str(item.id),
+        action="Abrir",
+        new_value={"titulo": item.dspace_item.title if item.dspace_item else None},
+    )
+    db.commit()
+
 
     return {"status": "OPENED", "id": str(item.id)}
 
@@ -1413,7 +1381,8 @@ def open_queue_item_for_review(
 def requeue_item(
     item_id: str,
     payload: Optional[dict] = None,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    claims: dict = Depends(require_curator_or_admin),
 ):
     """
     Devuelve manualmente un registro RECHAZADO o con ERROR al estado PENDIENTE (Detectada)
@@ -1449,25 +1418,18 @@ def requeue_item(
         item.updated_at = datetime.utcnow()
         target_prop = item
 
-    db.commit()
-    db.refresh(target_prop)
+    db.flush()
     d = proposal_to_queue_dict(target_prop)
 
-    user_id = (payload or {}).get("user_id")
-    try:
-        try:
-            from clients.ms_clients import MS3Client
-        except ImportError:
-            from ms4_orchestrator.clients.ms_clients import MS3Client
-        ms3_client = MS3Client()
-        ms3_client.record_audit_sync(
-            user_id=user_id,
-            item_id=str(target_prop.id),
-            action="Abrir",
-            new_value={"titulo": d.get("titulo"), "estado": "PENDIENTE", "doi": d.get("doi")}
-        )
-    except Exception as e_aud:
-        print(f"[DSpaceRouter MS4] Advertencia registrando auditoría de re-encolado en MS3: {e_aud}")
+    user_id = claims["sub"]
+    enqueue_audit(db,
+        user_id=user_id,
+        item_id=str(target_prop.id),
+        action="Reencolar",
+        new_value={"titulo": d.get("titulo"), "estado": "PENDIENTE", "doi": d.get("doi")}
+    )
+    db.commit()
+
 
     return {"status": "REQUEUED", "id": str(target_prop.id), "estado": "PENDIENTE"}
 
@@ -1475,7 +1437,8 @@ def requeue_item(
 def edit_queue_item(
     item_id: str,
     payload: dict,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    claims: dict = Depends(require_curator_or_admin),
 ):
     """
     Edita los metadatos recuperados de un ítem enriquecido antes de aprobarlo.
@@ -1561,30 +1524,23 @@ def edit_queue_item(
     if approve_after:
         set_proposal_status(db, item, ProposalStatus.APROBADA, "Edicion_y_aprobacion")
     item.updated_at = datetime.utcnow()
-    db.commit()
-    db.refresh(item)
+    db.flush()
 
-    user_id = payload.get("user_id")
-    try:
-        try:
-            from clients.ms_clients import MS3Client
-        except ImportError:
-            from ms4_orchestrator.clients.ms_clients import MS3Client
-        ms3_client = MS3Client()
-        ms3_client.record_audit_sync(
-            user_id=user_id,
-            item_id=str(item.id),
-            action="Editar",
-            previous_value=prev_values,
-            new_value={
-                **edited_fields,
-                "titulo": d_new.get("titulo"),
-                "estado": "APROBADA" if approve_after else d_new.get("estado"),
-                "resumen": f"Edición curatorial de metadatos recuperados para '{d_new.get('titulo')}'."
-            }
-        )
-    except Exception as e_aud:
-        print(f"[DSpaceRouter MS4] Advertencia registrando auditoría de edición en MS3: {e_aud}")
+    user_id = claims["sub"]
+    enqueue_audit(db,
+        user_id=user_id,
+        item_id=str(item.id),
+        action="Editar",
+        previous_value=prev_values,
+        new_value={
+            **edited_fields,
+            "titulo": d_new.get("titulo"),
+            "estado": "APROBADA" if approve_after else d_new.get("estado"),
+            "resumen": f"Edición curatorial de metadatos recuperados para '{d_new.get('titulo')}'."
+        }
+    )
+    db.commit()
+
 
     return {"status": "EDITED_AND_APPROVED" if approve_after else "EDITED", "id": str(item.id), "estado": "SINCRONIZADO_DSPACE" if approve_after else d_new.get("estado")}
 
@@ -1592,7 +1548,8 @@ def edit_queue_item(
 async def enrich_item(
     item_id: str,
     classify_with_ai: bool = Query(True, description="Ejecutar clasificación temática OCDE y ODS con IA (Ollama)"),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    claims: dict = Depends(require_curator_or_admin),
 ):
     """
     Enriquece un ítem individual de la cola por su ID.
@@ -1608,7 +1565,7 @@ async def enrich_item(
 
     from services.enrichment_service import EnrichmentService
     service = EnrichmentService()
-    resultado = await service.enrich_item_by_id(item_id, db, classify_with_ai=classify_with_ai)
+    resultado = await service.enrich_item_by_id(item_id, db, classify_with_ai=classify_with_ai, actor_id=claims["sub"])
     if not resultado:
         raise HTTPException(status_code=404, detail=f"No se encontró el registro con ID {item_id} en la cola de enriquecimiento.")
     return resultado
@@ -1617,14 +1574,15 @@ async def enrich_item(
 async def enrich_item_by_uuid(
     dspace_uuid: str,
     classify_with_ai: bool = Query(True, description="Ejecutar clasificación temática OCDE y ODS con IA (Ollama)"),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    claims: dict = Depends(require_curator_or_admin),
 ):
     """
     Enriquece un ítem individual de la cola por su UUID de DSpace.
     """
     from services.enrichment_service import EnrichmentService
     service = EnrichmentService()
-    resultado = await service.enrich_item_by_uuid(dspace_uuid, db, classify_with_ai=classify_with_ai)
+    resultado = await service.enrich_item_by_uuid(dspace_uuid, db, classify_with_ai=classify_with_ai, actor_id=claims["sub"])
     if not resultado:
         raise HTTPException(status_code=404, detail=f"No se encontró el registro con UUID {dspace_uuid} en la cola de enriquecimiento.")
     return resultado
@@ -1669,7 +1627,7 @@ async def generate_vriic_sample(
         return await service.generate_vriic_sample(
             db=db,
             sample_size=sample_size,
-            output_filename=output_filename,
+            output_filename=str(workbook_path(output_filename)),
             force_reclassify=force_reclassify
         )
     except Exception as e:
@@ -1699,8 +1657,8 @@ def download_vriic_sample(
     """
     import os
     from fastapi.responses import FileResponse
-    file_path = os.path.abspath(filename)
-    if not os.path.exists(file_path):
+    file_path = workbook_path(filename)
+    if not file_path.is_file():
         raise HTTPException(status_code=404, detail=f"El archivo '{filename}' no existe aún. Ejecuta primero POST /dspace/generate-vriic-sample.")
     return FileResponse(
         path=file_path,
@@ -1726,7 +1684,7 @@ async def classify_excel_file(
 
     content_type = (request.headers.get("content-type") or "").lower()
     excel_bytes = b""
-    safe_name = os.path.basename(input_filename) or "muestra_clasificaciones_vriic.xlsx"
+    safe_name = workbook_path(input_filename).name
     out_filename = safe_name if overwrite else f"clasificado_{safe_name}"
     output_disk_path: Optional[str] = None
 
@@ -1737,41 +1695,26 @@ async def classify_excel_file(
             raise HTTPException(status_code=400, detail="Debe adjuntar el archivo Excel en el campo 'file'.")
         excel_bytes = await upload.read()
         if getattr(upload, "filename", None):
-            base_up = os.path.basename(str(upload.filename))
+            base_up = workbook_path(str(upload.filename)).name
             out_filename = base_up if overwrite else f"clasificado_{base_up}"
     else:
         body_bytes = await request.body()
         if body_bytes:
             excel_bytes = body_bytes
         else:
-            repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-            candidate_dirs = [
-                os.getenv("PROJECT_ROOT_DIR", ""),
-                "/app/project_root",
-                os.getcwd(),
-                repo_root,
-            ]
-            found_path = None
-            for base_dir in candidate_dirs:
-                if not base_dir:
-                    continue
-                candidate = os.path.join(base_dir, safe_name)
-                if os.path.isfile(candidate):
-                    found_path = candidate
-                    break
-            if not found_path:
-                raise HTTPException(
-                    status_code=404,
-                    detail=f"No se encontró '{safe_name}' en la raíz del proyecto.",
-                )
+            found_path = workbook_path(safe_name)
+            if not found_path.is_file():
+                raise HTTPException(404, "Archivo Excel no encontrado")
+            if found_path.stat().st_size > 16 * 1024 * 1024:
+                raise HTTPException(413, "Archivo demasiado grande")
             with open(found_path, "rb") as f_in:
                 excel_bytes = f_in.read()
-            target_dir = os.path.dirname(found_path)
-            output_disk_path = found_path if overwrite else os.path.join(target_dir, out_filename)
+            output_disk_path = str(found_path if overwrite else workbook_path(out_filename))
 
     if not excel_bytes:
         raise HTTPException(status_code=400, detail="El archivo Excel recibido está vacío.")
 
+    validate_workbook(excel_bytes)
     service = EnrichmentService()
     try:
         out_bytes = await service.classify_excel_template(excel_bytes, output_path=output_disk_path)
@@ -1802,9 +1745,10 @@ def get_campaign_status():
 async def start_campaign(
     classify_with_ai: bool = Query(True, description="Clasificar áreas OCDE y ODS con IA (Ollama)"),
     auto_harvest: bool = Query(False, description="Escanear DSpace-CRIS previamente solo si la cola está vacía"),
-    batch_size: int = Query(10, description="Tamaño de lote para procesamiento"),
+    batch_size: int = Query(10, ge=1, le=50, description="Tamaño de lote para procesamiento"),
     curator_name: Optional[str] = Query(None, description="Nombre del curador si la ejecución es manual desde la UI"),
-    curator_id: Optional[str] = Query(None, description="ID del curador responsable")
+    curator_id: Optional[str] = Query(None, description="Identificador legado"),
+    claims: dict = Depends(require_admin)
 ):
     """
     Inicia la campaña de enriquecimiento en segundo plano.
@@ -1815,9 +1759,7 @@ async def start_campaign(
     except ImportError:
         from campaign_service import campaign_manager
     
-    curator_user = None
-    if curator_name or curator_id:
-        curator_user = {"name": curator_name or "Curador VRIIC", "id": curator_id}
+    curator_user = {"name": claims.get("name"), "id": claims["sub"]}
 
     return campaign_manager.start_campaign(
         classify_with_ai=classify_with_ai,

@@ -74,13 +74,13 @@ class RetrievalRequest(BaseModel):
     proposal_id: Optional[uuid.UUID] = Field(default=None, description="UUID de EnrichmentProposal en MS4")
     item_id: Optional[uuid.UUID] = Field(default=None, description="Alias legacy de proposal_id")
     doi: Optional[str] = Field(default=None, description="DOI registrado si existe")
-    title: Optional[str] = Field(default=None, description="Título del documento")
-    alternative_titles: List[str] = Field(default_factory=list, description="Títulos alternativos (ej. dc.title.alternative)")
+    title: Optional[str] = Field(default=None, max_length=1000, description="Título del documento")
+    alternative_titles: List[str] = Field(default_factory=list, max_length=20, description="Títulos alternativos (ej. dc.title.alternative)")
     author: Optional[str] = Field(default=None, description="Primer autor")
     year: Optional[int] = Field(default=None, description="Año de publicación")
-    excluded_dois: List[str] = Field(default_factory=list, description="DOIs rechazados previamente")
-    excluded_titles: List[str] = Field(default_factory=list, description="Títulos candidatos rechazados previamente")
-    excluded_sources: List[str] = Field(default_factory=list, description="Fuentes rechazadas previamente")
+    excluded_dois: List[str] = Field(default_factory=list, max_length=200, description="DOIs rechazados previamente")
+    excluded_titles: List[str] = Field(default_factory=list, max_length=200, description="Títulos candidatos rechazados previamente")
+    excluded_sources: List[str] = Field(default_factory=list, max_length=20, description="Fuentes rechazadas previamente")
 
     @property
     def resolved_proposal_id(self) -> uuid.UUID:
@@ -93,11 +93,11 @@ class RetrievalRequest(BaseModel):
 class CandidateMetadataDTO(BaseModel):
     title: str
     authors: List[str] = []
-    doi: Optional[str] = None
+    doi: Optional[str] = Field(default=None, max_length=512)
     year: Optional[int] = None
     source: str
     url: Optional[str] = None
-    abstract: Optional[str] = None
+    abstract: Optional[str] = Field(default=None, max_length=50000)
     keywords: Optional[List[str]] = None
     author_keywords: Optional[List[str]] = None
     automated_concepts: Optional[List[str]] = None
