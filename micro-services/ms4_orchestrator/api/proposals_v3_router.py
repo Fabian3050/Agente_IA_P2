@@ -88,38 +88,19 @@ async def detect_missing_batch(payload: DetectMissingBatchRequest, db: Session =
     """
     results = []
     for it in payload.items:
-        uid = it.uuid_dspace or it.item_id or ""
+        uid = it.uuid_dspace or it.item_id
+        if not uid:
+            results.append({"status": "SKIPPED", "message": "Identificador ausente"})
+            continue
         item, msg = orchestrator.handle_detection(
-            db=db,
-            uuid_dspace=uid,
-            doi=it.doi,
-            title=it.title,
-            last_modified_dspace=it.last_modified_dspace,
-            force_reprocess=True
+            db=db, uuid_dspace=uid, doi=it.doi, title=it.title,
+            last_modified_dspace=it.last_modified_dspace, force_reprocess=False,
+            start_recovery=False,
         )
-
         if item:
-            try:
-                await orchestrator.run_pipeline_for_item(db, item)
-            except Exception as e_pipe:
-                pass
-
-        # Si el ítem corresponde a un ID numérico o UUID en dspace_enrichment_queue, ejecutar enriquecimiento
-        try:
-            from services.enrichment_service import EnrichmentService
-            service = EnrichmentService()
-            if uid.isdigit():
-                await service.enrich_item_by_id(int(uid), db, classify_with_ai=True)
-            elif uid:
-                await service.enrich_item_by_uuid(uid, db, classify_with_ai=True)
-        except Exception:
-            pass
-
-        results.append({
-            "item_id": str(item.id) if item else uid,
-            "status": item.status.name if item and item.status else "EN_PROCESO",
-            "message": msg
-        })
+            await orchestrator.run_pipeline_for_item(db, item)
+        results.append({"item_id": str(item.id) if item else uid,
+                        "status": item.status.name if item else "SKIPPED", "message": msg})
 
     return {
         "status": "success",

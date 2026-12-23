@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional, Tuple, Callable
 from collections import defaultdict
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from models import (
@@ -23,7 +24,7 @@ from services.proposal_adapter import (
     parse_dspace_live_result,
     reconcile_proposal_with_dspace,
     upsert_item_categories,
-    get_proposal_categories_by_scheme,
+    get_proposal_categories_by_scheme, get_or_create_status, require_state, lock_proposal, InvalidStateTransitionError, upsert_field_proposal,
 )
 
 logger = logging.getLogger(__name__)
@@ -41,17 +42,7 @@ class MS4Orchestrator:
         self.ms3 = MS3Client()
 
     def get_status_by_name(self, db: Session, name: str) -> Status:
-        st = db.query(Status).filter(Status.name == name).first()
-        if not st:
-            st = Status(
-                name=name,
-                is_terminal=name in ProposalStatus.TERMINAL_STATES,
-                description=f"Estado {name}",
-            )
-            db.add(st)
-            db.commit()
-            db.refresh(st)
-        return st
+        return get_or_create_status(db, name)
 
     def _transition_status(
         self,
@@ -74,98 +65,59 @@ class MS4Orchestrator:
     # 1. IDEMPOTENCIA TEMPRANA Y DETECCIÓN
     # -------------------------------------------------------------------------
     def handle_detection(
-        self,
-        db: Session,
-        uuid_dspace: str,
-        doi: Optional[str] = None,
-        title: Optional[str] = None,
-        last_modified_dspace: Optional[datetime] = None,
-        force_reprocess: bool = False,
-        original_fields: Optional[Dict[str, Optional[str]]] = None,
+        self, db: Session, uuid_dspace: str, doi=None, title=None,
+        last_modified_dspace=None, force_reprocess=False, original_fields=None,
+        *, start_recovery=True, commit=True, trigger_event="Deteccion_inicial",
     ) -> Tuple[Optional[EnrichmentProposal], str]:
-        dspace_item = db.query(DSpaceItem).filter(DSpaceItem.uuid_dspace == uuid_dspace).first()
-
-        if dspace_item:
-            if doi and not dspace_item.doi:
-                dspace_item.doi = doi
-            if title and not dspace_item.title:
-                dspace_item.title = title
-
-            active_prop = (
-                db.query(EnrichmentProposal)
-                .filter(
-                    EnrichmentProposal.id_dspace_item == dspace_item.id,
-                    EnrichmentProposal.is_active == True,  # noqa: E712
-                )
-                .first()
-            )
-            if active_prop:
-                st_name = active_prop.status.name if active_prop.status else ""
-                if st_name in ProposalStatus.ACTIVE_STATES:
-                    return None, f"OMITIDO_IDEMPOTENCIA: Ítem {uuid_dspace} en estado activo '{st_name}'"
-
-            latest_prop = (
-                db.query(EnrichmentProposal)
-                .filter(EnrichmentProposal.id_dspace_item == dspace_item.id)
-                .order_by(EnrichmentProposal.proposal_number.desc())
-                .first()
-            )
-            if latest_prop and latest_prop.status:
-                st_name = latest_prop.status.name
-                if st_name == ProposalStatus.INVALIDADA:
-                    if not (last_modified_dspace and dspace_item.last_modified_dspace != last_modified_dspace):
-                        return None, "OMITIDO: Invalidada sin cambios"
-                    dspace_item.last_modified_dspace = last_modified_dspace
-                elif st_name == ProposalStatus.RECHAZADA and not force_reprocess:
-                    return None, "OMITIDO: Rechazada por curador"
-        else:
-            dspace_item = DSpaceItem(
-                uuid_dspace=uuid_dspace,
-                doi=doi,
-                title=title,
-                last_modified_dspace=last_modified_dspace,
-            )
-            db.add(dspace_item)
-            db.flush()
-
-        db.query(EnrichmentProposal).filter(
-            EnrichmentProposal.id_dspace_item == dspace_item.id,
-            EnrichmentProposal.is_active == True,  # noqa: E712
-        ).update({"is_active": False}, synchronize_session=False)
-
-        max_num = (
-            db.query(func.max(EnrichmentProposal.proposal_number))
-            .filter(EnrichmentProposal.id_dspace_item == dspace_item.id)
-            .scalar()
-        ) or 0
-
-        st_det = self.get_status_by_name(db, ProposalStatus.DETECTADA)
-        new_prop = EnrichmentProposal(
-            id_dspace_item=dspace_item.id,
-            id_status=st_det.id,
-            proposal_number=max_num + 1,
-            is_active=True,
-        )
+        """Única puerta de creación de versiones. El escaneo nunca fuerza un rechazo."""
+        uuid_dspace = str(uuid_dspace or "").strip()
+        if not uuid_dspace:
+            raise InvalidStateTransitionError("Se requiere el identificador de DSpace.")
+        item = db.query(DSpaceItem).filter_by(uuid_dspace=uuid_dspace).with_for_update().first()
+        if item is None:
+            try:
+                with db.begin_nested():
+                    item = DSpaceItem(uuid_dspace=uuid_dspace, doi=doi, title=title,
+                                      last_modified_dspace=last_modified_dspace)
+                    db.add(item)
+                    db.flush()
+            except IntegrityError:
+                item = db.query(DSpaceItem).filter_by(uuid_dspace=uuid_dspace).with_for_update().one()
+        active = db.query(EnrichmentProposal).filter_by(id_dspace_item=item.id, is_active=True).first()
+        if active:
+            return None, f"OMITIDO_IDEMPOTENCIA: Ítem {uuid_dspace} en estado activo '{active.status.name}'"
+        latest = (db.query(EnrichmentProposal).filter_by(id_dspace_item=item.id)
+                  .order_by(EnrichmentProposal.proposal_number.desc()).first())
+        if latest:
+            previous = latest.status.name
+            if previous == ProposalStatus.RECHAZADA and not force_reprocess:
+                return None, "OMITIDO: Rechazada por curador"
+            if previous in (ProposalStatus.INVALIDADA, ProposalStatus.CERRADA) and not force_reprocess:
+                if not last_modified_dspace or item.last_modified_dspace == last_modified_dspace:
+                    return None, "OMITIDO: Propuesta terminal sin cambios"
+            if previous not in ProposalStatus.TERMINAL_STATES:
+                return None, "OMITIDO: Propuesta no terminal existente"
+        if title:
+            item.title = title
+        if doi:
+            item.doi = doi
+        if last_modified_dspace:
+            item.last_modified_dspace = last_modified_dspace
+        st = self.get_status_by_name(db, ProposalStatus.DETECTADA)
+        new_prop = EnrichmentProposal(id_dspace_item=item.id, id_status=st.id,
+                                      proposal_number=(latest.proposal_number + 1 if latest else 1), is_active=True)
         db.add(new_prop)
         db.flush()
-
-        db.add(ProposalStatusHistory(
-            id_proposal=new_prop.id,
-            from_status_id=None,
-            to_status_id=st_det.id,
-            trigger_event="Deteccion_inicial",
-        ))
-        if original_fields:
-            for f_name, orig_val in original_fields.items():
-                db.add(FieldProposal(
-                    id_proposal=new_prop.id,
-                    field_name=f_name,
-                    original_dspace_value=orig_val,
-                ))
-        self._transition_status(db, new_prop, ProposalStatus.EN_RECUPERACION, "Inicio_recuperacion")
-        db.commit()
-        db.refresh(new_prop)
-        return new_prop, "CREADA_Y_EN_RECUPERACION"
+        db.add(ProposalStatusHistory(id_proposal=new_prop.id, from_status_id=None,
+                                    to_status_id=st.id, trigger_event=trigger_event))
+        for name, val in (original_fields or {}).items():
+            upsert_field_proposal(db, new_prop, name, original_dspace_value=val)
+        if start_recovery:
+            self._transition_status(db, new_prop, ProposalStatus.EN_RECUPERACION, "Inicio_recuperacion")
+        if commit:
+            db.commit()
+            db.refresh(new_prop)
+        return new_prop, "CREADA_Y_EN_RECUPERACION" if start_recovery else "CREADA_DETECTADA"
 
     handle_detected_item = handle_detection
 
@@ -209,6 +161,13 @@ class MS4Orchestrator:
                     try:
                         meta = _json.loads(fp.final_value or fp.proposed_value)
                         if isinstance(meta, dict):
+                            for key, dest, seen in (("excluded_dois", excluded_dois, seen_dois),
+                                                    ("excluded_titles", excluded_titles, seen_titles),
+                                                    ("excluded_sources", excluded_sources, seen_sources)):
+                                for value in meta.get(key) or []:
+                                    if str(value).lower() not in seen:
+                                        seen.add(str(value).lower())
+                                        dest.append(str(value))
                             m_doi = str(meta.get("doi") or "").strip()
                             if m_doi and m_doi.lower() not in seen_dois:
                                 seen_dois.add(m_doi.lower())

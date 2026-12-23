@@ -798,87 +798,34 @@ class DSpaceService:
         # 1. Guardar Snapshot histórico
         snapshot = save_metrics_snapshot(resultado_metricas)
 
-        # 2. Poblar DSpaceItem + EnrichmentProposal evitando duplicados activos
-        st_detectada = get_or_create_status(db, ProposalStatus.DETECTADA)
-        candidate_uuids = [c["dspace_uuid"] for c in candidatos if c.get("dspace_uuid")]
-        existing_items = {}
-        for i in range(0, len(candidate_uuids), 1000):
-            batch = candidate_uuids[i:i+1000]
-            rows = db.query(DSpaceItem).filter(DSpaceItem.uuid_dspace.in_(batch)).all()
-            for r in rows:
-                existing_items[r.uuid_dspace] = r
-
-        nuevos_en_cola = 0
-        ya_existentes = 0
+        # 2. Aplicar exactamente las mismas reglas que la detección individual.
+        from services.orchestrator_service import MS4Orchestrator
+        orchestrator = MS4Orchestrator()
+        nuevos_en_cola = ya_existentes = 0
         seen_uuids = set()
-
         for c in candidatos:
             uid_ds = c.get("dspace_uuid")
             if not uid_ds or uid_ds in seen_uuids:
                 continue
             seen_uuids.add(uid_ds)
-
-            dspace_item = existing_items.get(uid_ds)
-            if not dspace_item:
-                dspace_item = DSpaceItem(
-                    uuid_dspace=uid_ds,
-                    doi=c.get("doi"),
-                    title=c.get("titulo"),
-                )
-                db.add(dspace_item)
-                db.flush()
-                existing_items[uid_ds] = dspace_item
-            else:
-                if c.get("doi") and not dspace_item.doi:
-                    dspace_item.doi = c.get("doi")
-                if c.get("titulo") and not dspace_item.title:
-                    dspace_item.title = c.get("titulo")
-
-            active_prop = (
-                db.query(EnrichmentProposal)
-                .filter(
-                    EnrichmentProposal.id_dspace_item == dspace_item.id,
-                    EnrichmentProposal.is_active == True,  # noqa: E712
-                )
-                .first()
+            prop, _ = orchestrator.handle_detection(
+                db, uid_ds, doi=c.get("doi"), title=c.get("titulo"),
+                last_modified_dspace=c.get("last_modified_dspace"),
+                original_fields=c.get("original_fields"), start_recovery=False,
+                commit=False, trigger_event="Escaneo_DSpace",
             )
-
-            if not active_prop:
-                max_num = (
-                    db.query(func.max(EnrichmentProposal.proposal_number))
-                    .filter(EnrichmentProposal.id_dspace_item == dspace_item.id)
-                    .scalar()
-                ) or 0
-                active_prop = EnrichmentProposal(
-                    id_dspace_item=dspace_item.id,
-                    id_status=st_detectada.id,
-                    proposal_number=max_num + 1,
-                    is_active=True,
-                )
-                db.add(active_prop)
-                db.flush()
-                db.add(ProposalStatusHistory(
-                    id_proposal=active_prop.id,
-                    from_status_id=None,
-                    to_status_id=st_detectada.id,
-                    trigger_event="Escaneo_DSpace",
-                ))
-                nuevos_en_cola += 1
-            else:
+            if not prop:
                 ya_existentes += 1
-
-            # Registrar o actualizar metadatos base en FieldProposal si sigue en Detectada
-            if active_prop.id_status == st_detectada.id:
-                if c.get("tipo_recurso"):
-                    upsert_field_proposal(db, active_prop, "tipo_recurso", original_dspace_value=c.get("tipo_recurso"), proposed_value=c.get("tipo_recurso"), source="DSpace")
-                if c.get("tipo_falencia"):
-                    upsert_field_proposal(db, active_prop, "tipo_falencia", original_dspace_value=c.get("tipo_falencia"), proposed_value=c.get("tipo_falencia"), source="DSpace")
-                if c.get("resumen_original"):
-                    upsert_field_proposal(db, active_prop, "dc.description.abstract", original_dspace_value=c.get("resumen_original"), source="DSpace")
-                if c.get("derechos_acceso"):
-                    upsert_field_proposal(db, active_prop, "dc.rights.accessRights", original_dspace_value=c.get("derechos_acceso"), source="DSpace")
-                if c.get("licencia"):
-                    upsert_field_proposal(db, active_prop, "dc.rights.uri", original_dspace_value=c.get("licencia"), source="DSpace")
+                continue
+            nuevos_en_cola += 1
+            for name in ("tipo_recurso", "tipo_falencia"):
+                if c.get(name):
+                    upsert_field_proposal(db, prop, name, original_dspace_value=c[name],
+                                          proposed_value=c[name], source="DSpace")
+            for name, key in (("dc.description.abstract", "resumen_original"),
+                              ("dc.rights.accessRights", "derechos_acceso"), ("dc.rights.uri", "licencia")):
+                if c.get(key):
+                    upsert_field_proposal(db, prop, name, original_dspace_value=c[key], source="DSpace")
 
         author_count = None
         if author_snapshot is not None and author_verified_at is not None:

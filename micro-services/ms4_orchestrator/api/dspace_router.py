@@ -19,7 +19,8 @@ from models import (
 from services.proposal_adapter import (
     V4_TO_UI_ESTADO, UI_TO_V4_ESTADOS, set_proposal_status, set_proposal_ui_estado,
     upsert_field_proposal, find_proposal_by_identifier, proposal_to_queue_dict,
-    load_metrics_history, transition_proposal, expire_stale_exported_proposals, CSV_EXPIRATION_DAYS
+    load_metrics_history, transition_proposal, expire_stale_exported_proposals, CSV_EXPIRATION_DAYS,
+    lock_proposal, require_state, InvalidStateTransitionError
 )
 
 router = APIRouter(
@@ -1388,34 +1389,29 @@ def requeue_item(
     Devuelve manualmente un registro RECHAZADO o con ERROR al estado PENDIENTE (Detectada)
     creando una nueva propuesta activa en v4 si la anterior es terminal.
     """
-    from sqlalchemy import func
+    from services.orchestrator_service import MS4Orchestrator
     item = find_proposal_by_identifier(db, item_id)
     if not item:
-        raise HTTPException(status_code=404, detail=f"No se encontró el registro #{item_id}")
-
-    if item.status and item.status.name in ProposalStatus.TERMINAL_STATES and item.dspace_item:
-        st_det = db.query(Status).filter(Status.name == ProposalStatus.DETECTADA).first()
-        max_num = (
-            db.query(func.max(EnrichmentProposal.proposal_number))
-            .filter(EnrichmentProposal.id_dspace_item == item.id_dspace_item)
-            .scalar()
-        ) or 0
-        new_prop = EnrichmentProposal(
-            id_dspace_item=item.id_dspace_item,
-            id_status=st_det.id,
-            proposal_number=max_num + 1,
-            is_active=True,
-        )
-        db.add(new_prop)
-        db.flush()
-        # Conservar exclusiones y falencias previas
+        raise HTTPException(404, "Registro no encontrado")
+    item = lock_proposal(db, item)
+    if item.status.name in (ProposalStatus.RECHAZADA, ProposalStatus.INVALIDADA):
+        originals = {fp.field_name: fp.original_dspace_value for fp in item.field_proposals
+                     if fp.original_dspace_value is not None}
+        target_prop, _ = MS4Orchestrator().handle_detection(
+            db, item.dspace_item.uuid_dspace, title=item.dspace_item.title,
+            doi=item.dspace_item.doi, force_reprocess=True, original_fields=originals,
+            start_recovery=False, commit=False, trigger_event="Reencolado_nueva_propuesta")
+        if target_prop is None:
+            raise InvalidStateTransitionError("Ya existe una propuesta activa.")
         for fp in item.field_proposals:
-            if fp.field_name in ("tipo_recurso", "tipo_falencia", "metadatos_recuperados"):
-                upsert_field_proposal(db, new_prop, fp.field_name, proposed_value=fp.proposed_value, original_dspace_value=fp.original_dspace_value, source=fp.source)
-        target_prop = new_prop
+            if fp.field_name in ("tipo_recurso", "tipo_falencia"):
+                upsert_field_proposal(db, target_prop, fp.field_name,
+                                      proposed_value=fp.proposed_value, source=fp.source)
     else:
+        require_state(item, ProposalStatus.EN_REVISION, ProposalStatus.DETECTADA)
+        if item.status.name == ProposalStatus.EN_REVISION and not any(j.status == "Fallido" for j in item.jobs):
+            raise InvalidStateTransitionError("Solo se reencolan propuestas rechazadas, invalidadas o con error.")
         set_proposal_status(db, item, ProposalStatus.DETECTADA, "Reencolado_manual")
-        item.updated_at = datetime.utcnow()
         target_prop = item
 
     db.flush()
