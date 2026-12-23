@@ -59,7 +59,7 @@ def main():
                 # No broad privileges on other schemas, credentials or audit rows.
                 assert not has_privilege(conn, 'ms3_auth."user"', "SELECT")
                 assert not has_privilege(conn, "ms3_auth.audit_log", "SELECT")
-                conn.exec_driver_sql("SELECT count(*) FROM ms3_auth.audit_log WHERE action ILIKE '%valid%'").scalar_one()
+                conn.execute(text("SELECT count(*) FROM ms3_auth.audit_log WHERE action ILIKE :pattern"), {"pattern": "%valid%"}).scalar_one()
                 for schema in ("ms1_retrieval", "ms2_classification", "ms3_auth"):
                     assert not conn.execute(text(
                         "SELECT has_schema_privilege(current_user, CAST(:schema AS text), 'CREATE')"
