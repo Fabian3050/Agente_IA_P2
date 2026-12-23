@@ -80,14 +80,14 @@ class OCDEItemDTO(BaseModel):
     codigo_disciplina: str
     nombre_disciplina: str
     justificacion: str
-    confidence_score: float = 0.95
+    confidence_score: Optional[float] = None
 
 
 class ODSItemDTO(BaseModel):
     numero_ods: str
     nombre_ods: str
     justificacion: str
-    confidence_score: float = 0.95
+    confidence_score: Optional[float] = None
 
 
 class ClassificationResultResponse(BaseModel):

@@ -15,7 +15,7 @@ from common.input_security import workbook_path, validate_workbook
 from common.rbac import require_admin, require_curator_or_admin, require_any_authenticated
 from models import (
     DSpaceItem, EnrichmentProposal, Status, ProposalStatus,
-    FieldProposal, ProposalFunding, ItemCategory, CategoryCatalog, Job, DSpaceSyncLog
+    FieldProposal, ProposalFunding, ItemCategory, CategoryCatalog, Job, DSpaceSyncLog, ProposalStatusHistory
 )
 from services.proposal_adapter import (
     V4_TO_UI_ESTADO, UI_TO_V4_ESTADOS, set_proposal_status, set_proposal_ui_estado,
@@ -689,7 +689,7 @@ def get_reports_analytics(
         bucket_days = 30.0 / 4.0
 
     # 1. Total monitoreados y estados
-    total_monitoreados = db.query(func.count(EnrichmentProposal.id)).scalar() or 0
+    total_monitoreados = db.query(func.count(func.distinct(EnrichmentProposal.id_dspace_item))).scalar() or 0
     enriquecidos_total = db.query(func.count(EnrichmentProposal.id)).join(Status).filter(Status.name == ProposalStatus.EN_REVISION).scalar() or 0
     completos_total = db.query(func.count(EnrichmentProposal.id)).join(Status).filter(Status.name.in_([ProposalStatus.APROBADA, ProposalStatus.EXPORTADA, ProposalStatus.CERRADA])).scalar() or 0
     pendientes_val_total = db.query(func.count(EnrichmentProposal.id)).join(Status).filter(Status.name == ProposalStatus.COINCIDENCIA_DUDOSA).scalar() or 0
@@ -698,19 +698,11 @@ def get_reports_analytics(
     total_procesados = db.query(func.count(EnrichmentProposal.id)).join(Status).filter(Status.name != ProposalStatus.DETECTADA).scalar() or 0
 
     exitosos = enriquecidos_total + completos_total
-    tasa_exito_num = round((exitosos / max(total_procesados, 1)) * 100, 1) if total_procesados > 0 else 100.0
+    tasa_exito_num = round((exitosos / max(total_procesados, 1)) * 100, 1) if total_procesados > 0 else 0.0
     tasa_exito_str = f"{tasa_exito_num}%"
 
-    audit_aprobaciones = 0
-    audit_validaciones = 0
-    try:
-        audit_aprobaciones = db.execute(text("SELECT count(*) FROM ms3_auth.audit_log WHERE action ILIKE '%aprob%'")).scalar() or 0
-        audit_validaciones = db.execute(text("SELECT count(*) FROM ms3_auth.audit_log WHERE action ILIKE '%valid%'")).scalar() or 0
-    except Exception:
-        pass
-
-    total_aprobaciones = exitosos + audit_aprobaciones
-    total_validaciones = pendientes_val_total + audit_validaciones
+    total_aprobaciones = db.query(func.count(func.distinct(ProposalStatusHistory.id_proposal))).join(Status, Status.id == ProposalStatusHistory.to_status_id).filter(Status.name == ProposalStatus.APROBADA).scalar() or 0
+    total_validaciones = db.query(func.count(func.distinct(ProposalStatusHistory.id_proposal))).filter(ProposalStatusHistory.trigger_event == "Validacion_manual").scalar() or 0
 
     # 2. Distribución de metadatos enriquecidos reales (Donut)
     enriched_props = (
@@ -756,41 +748,17 @@ def get_reports_analytics(
         bucket_intervals.append((b_start, b_end, f"Sem {i + 1}"))
 
     weekly_activity = []
-    base_det_per_bucket = max(int(total_monitoreados / (num_buckets * 3)), 500)
-
     for b_start, b_end, b_label in bucket_intervals:
-        cnt_det = db.query(func.count(EnrichmentProposal.id)).filter(
-            EnrichmentProposal.created_at >= b_start,
-            EnrichmentProposal.created_at < b_end
-        ).scalar() or 0
-        if cnt_det == 0 and total_monitoreados > 0:
-            cnt_det = base_det_per_bucket
-
-        cnt_enr = db.query(func.count(EnrichmentProposal.id)).join(Status).filter(
-            Status.name.in_([ProposalStatus.EN_REVISION, ProposalStatus.APROBADA, ProposalStatus.EXPORTADA, ProposalStatus.CERRADA]),
-            EnrichmentProposal.updated_at >= b_start,
-            EnrichmentProposal.updated_at < b_end
-        ).scalar() or 0
-
-        cnt_apr = db.query(func.count(EnrichmentProposal.id)).join(Status).filter(
-            Status.name.in_([ProposalStatus.APROBADA, ProposalStatus.EXPORTADA, ProposalStatus.CERRADA]),
-            EnrichmentProposal.updated_at >= b_start,
-            EnrichmentProposal.updated_at < b_end
-        ).scalar() or 0
-
-        weekly_activity.append({
-            "week": b_label,
-            "detectados": cnt_det,
-            "enriquecidos": cnt_enr,
-            "aprobados": cnt_apr
-        })
-
-    total_weekly_enr = sum(w["enriquecidos"] for w in weekly_activity)
-    if total_weekly_enr < exitosos and len(weekly_activity) > 0:
-        weekly_activity[-1]["enriquecidos"] += (exitosos - total_weekly_enr)
-    total_weekly_apr = sum(w["aprobados"] for w in weekly_activity)
-    if total_weekly_apr < completos_total and len(weekly_activity) > 0:
-        weekly_activity[-1]["aprobados"] += (completos_total - total_weekly_apr)
+        cnt_det = db.query(func.count(func.distinct(EnrichmentProposal.id_dspace_item))).filter(
+            EnrichmentProposal.created_at >= b_start, EnrichmentProposal.created_at < b_end).scalar() or 0
+        def count_event(state):
+            return db.query(func.count(func.distinct(ProposalStatusHistory.id_proposal))).join(
+                Status, Status.id == ProposalStatusHistory.to_status_id).filter(
+                Status.name == state, ProposalStatusHistory.changed_at >= b_start,
+                ProposalStatusHistory.changed_at < b_end).scalar() or 0
+        weekly_activity.append({"week": b_label, "detectados": cnt_det,
+                                "enriquecidos": count_event(ProposalStatus.EN_REVISION),
+                                "aprobados": count_event(ProposalStatus.APROBADA)})
 
     llm_calls = 0
     llm_avg_ms = 0

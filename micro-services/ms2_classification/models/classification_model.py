@@ -19,7 +19,7 @@ class OCDEClassificationItem(BaseModel):
     codigo_disciplina: str = Field(description="Código exacto de la disciplina FORD (ej: 1.1.1 o 2.7)")
     nombre_disciplina: str = Field(description="Nombre oficial de la disciplina")
     justificacion: str = Field(description="Justificación metodológica y temática de la asignación")
-    confidence_score: Optional[float] = Field(default=0.9, ge=0.0, le=1.0)
+    confidence_score: Optional[float] = Field(default=None, ge=0.0, le=1.0)
 
 
 class OCDEClassificationResult(BaseModel):
@@ -45,7 +45,7 @@ class ODSClassificationItem(BaseModel):
     numero_ods: str = Field(description="Número del ODS (1 al 17)")
     nombre_ods: str = Field(description="Nombre oficial del Objetivo de Desarrollo Sostenible")
     justificacion: str = Field(description="Justificación del impacto socioeconómico o ambiental reportado")
-    confidence_score: Optional[float] = Field(default=0.9, ge=0.0, le=1.0)
+    confidence_score: Optional[float] = Field(default=None, ge=0.0, le=1.0)
 
 
 class ODSClassificationResult(BaseModel):

@@ -368,3 +368,9 @@ class CurateDecisionRequest(BaseModel):
     rejection_reason: Optional[str] = Field(default=None, max_length=4000)
     dspace_live_last_modified: Optional[datetime] = None
     dspace_live_fields: Optional[Dict[str, Optional[str]]] = None
+class CampaignScheduleRun(Base):
+    """Registro persistente de la campaña calendarizada por año."""
+    __tablename__ = "campaign_schedule_run"
+    __table_args__ = {"schema": "ms4_orchestrator", "extend_existing": True}
+    year = Column(Integer, primary_key=True)
+    completed_at = Column(DateTime, default=datetime.utcnow, nullable=False)

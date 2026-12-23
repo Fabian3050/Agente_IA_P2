@@ -15,7 +15,7 @@ from services.ocde_service import (
     get_ocde_disciplines_formatted,
     get_ocde_discipline_by_code
 )
-from services.ods_service import get_ods_areas_formatted
+from services.ods_service import get_ods_areas_formatted, get_ods_areas
 
 MODEL_VERSION = os.getenv("OLLAMA_MODEL", "llama3.1")
 PROMPT_VERSION = "v3.0-hierarchical"
@@ -40,7 +40,7 @@ class DisciplinaPick(BaseModel):
     codigo_disciplina: str = Field(description="Código exacto de la disciplina en formato X.XX.XX")
     prioridad: int = Field(default=1, ge=1, le=2, description="1 para disciplina principal, 2 para secundaria")
     justificacion: str = Field(default="", description="Justificación de la elección")
-    confidence_score: float = Field(default=0.95, ge=0.0, le=1.0, description="Nivel de confianza entre 0.0 y 1.0")
+    confidence_score: Optional[float] = Field(default=None, ge=0.0, le=1.0, description="Nivel de confianza entre 0.0 y 1.0")
 
 
 class Step2Response(BaseModel):
@@ -109,13 +109,13 @@ EJEMPLO DE SALIDA ESPERADA:
       "codigo_disciplina": "3.02.08",
       "prioridad": 1,
       "justificacion": "El objetivo clínico principal es el diagnóstico en oftalmología.",
-      "confidence_score": 0.92
+      "confidence_score": null
     }},
     {{
       "codigo_disciplina": "1.02.01",
       "prioridad": 2,
       "justificacion": "Utiliza redes neuronales convolucionales como metodología central.",
-      "confidence_score": 0.85
+      "confidence_score": null
     }}
   ]
 }}"""
@@ -139,6 +139,7 @@ class MS2ClassificationWorker:
         repetition_number: int = 1
     ) -> ClassificationResultResponse:
         start_total = time.time()
+        keywords = None  # mismo insumo de la evaluación experimental: título y resumen
 
         ocde_items, ocde_suff, ocde_reason, ocde_ms = await self._classify_ocde(
             item_id=item_id,
@@ -317,7 +318,7 @@ class MS2ClassificationWorker:
                         codigo_disciplina=row_excel["id_disciplina"],
                         nombre_disciplina=row_excel["nombre_disciplina"],
                         justificacion=it.justificacion,
-                        confidence_score=float(it.confidence_score)
+                        confidence_score=it.confidence_score
                     ))
 
             # Ordenar por prioridad asignada
@@ -367,13 +368,12 @@ class MS2ClassificationWorker:
         prompt = f"""Eres un experto en los 17 ODS de la ONU (2015). Clasifica el impacto socioeconómico de este artículo en máximo 2 ODS:
 TÍTULO: {title or 'No disponible'}
 RESUMEN: {abstract or 'No disponible'}
-PALABRAS CLAVE: {keywords or 'No disponible'}
 
 LISTA ODS:
 {areas_text}
 
 REGLAS:
-1. Máximo 2 ODS.
+1. Entre 0 y 2 ODS; si ninguno aplica directamente, devuelve clasificaciones: []. No fuerces un ODS.
 2. Si la información es insuficiente, is_info_sufficient: false.
 3. Responde SOLO un JSON:
 {{
@@ -384,7 +384,7 @@ REGLAS:
       "numero_ods": "3",
       "nombre_ods": "Salud y Bienestar",
       "justificacion": "explicación",
-      "confidence_score": 0.95
+      "confidence_score": null
     }}
   ]
 }}
@@ -392,6 +392,11 @@ REGLAS:
         items = []
         reason = ""
         res_json = {}
+        if not is_suff:
+            reason = "Información insuficiente para evaluar ODS."
+            self._save_log(db, item_id, "ODS", prompt, temperature, repetition_number,
+                           {"is_info_sufficient": False, "clasificaciones": []}, reason, False, 0)
+            return [], False, reason, 0
 
         try:
             res = await generate_text(OllamaRequest(
@@ -411,14 +416,19 @@ REGLAS:
 
             is_suff = res_json.get("is_info_sufficient", is_suff)
             reason = res_json.get("razonamiento", "")
-            for it in res_json.get("clasificaciones", [])[:2]:
-                items.append(ODSItemDTO(
-                    numero_ods=str(it.get("numero_ods", "")),
-                    nombre_ods=str(it.get("nombre_ods", "")),
+            catalog = {entry["codigo"]: entry["area"] for entry in get_ods_areas()}
+            seen = set()
+            for it in res_json.get("clasificaciones", [])[:2] if is_suff else []:
+                code = str(it.get("numero_ods", "")).strip()
+                if code not in catalog or code in seen:
+                    continue
+                seen.add(code)
+                confidence = it.get("confidence_score")
+                items.append(ODSItemDTO(numero_ods=code, nombre_ods=catalog[code],
                     justificacion=str(it.get("justificacion", "")),
-                    confidence_score=float(it.get("confidence_score", 0.95))
-                ))
+                    confidence_score=float(confidence) if isinstance(confidence, (int, float)) and 0 <= confidence <= 1 else None))
         except Exception as e:
+            is_suff = False
             reason = f"Error en inferencia ODS: {e}"
             res_json = {"error": str(e)}
 

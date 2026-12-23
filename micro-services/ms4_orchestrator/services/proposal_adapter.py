@@ -584,7 +584,7 @@ def upsert_item_categories(
             else:
                 code = raw.get("numero_ods") or raw.get("code")
                 name = raw.get("nombre_ods") or raw.get("name") or code
-            conf = raw.get("confidence_score", 0.95)
+            conf = raw.get("confidence_score")
         else:
             text_val = str(raw).strip()
             if not text_val:
@@ -592,7 +592,7 @@ def upsert_item_categories(
             parts = text_val.split(None, 1)
             code = parts[0][:50] if parts else text_val[:50]
             name = text_val[:255]
-            conf = 0.95
+            conf = None
 
         if not code:
             continue
@@ -621,7 +621,7 @@ def upsert_item_categories(
             id_category=cat_uuid,
             origin=origin,
             priority_order=priority,
-            confidence_score=float(conf) if conf is not None else 0.95,
+            confidence_score=float(conf) if conf is not None else None,
             is_approved=False,
         ))
 

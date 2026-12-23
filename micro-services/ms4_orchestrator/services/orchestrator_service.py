@@ -501,6 +501,11 @@ class MS4Orchestrator:
                 db.commit()
                 try:
                     res = await self.ms2.classify(item_id=pid, title=item.title, abstract=abstract, keywords=None)
+                    if any(str(res.get(k) or "").startswith("Error en inferencia") for k in ("ocde_reasoning", "ods_reasoning")):
+                        raise RuntimeError("Error de inferencia")
+                    upsert_field_proposal(db, proposal, "resultado_clasificacion", proposed_value={
+                        "is_info_sufficient": res.get("is_info_sufficient"), "ods_reasoning": res.get("ods_reasoning"),
+                        "ods_aplicables": bool(res.get("ods_categories") or res.get("area_ods"))}, source="MS2")
                     for scheme, key in (("OCDE", "ocde"), ("ODS", "ods")):
                         vals = res.get(key + "_categories") or res.get("area_" + key)
                         original = next((f.original_dspace_value for f in proposal.field_proposals if f.field_name == "area_" + key), None)

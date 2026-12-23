@@ -125,6 +125,11 @@ class DSpaceService:
             if not self.token:
                 raise Exception("No se pudo obtener el token de DSpace. Revisa tus credenciales.")
     
+    @staticmethod
+    def _cache_fresh(path):
+        import time
+        return os.path.isfile(path) and time.time() - os.path.getmtime(path) < int(os.getenv("DSPACE_CACHE_TTL_SECONDS", "3600"))
+
     async def get_all_items(self, page: int = 0, size: int = 20, use_cache: bool = True):
         """
         Obtiene ítems del repositorio con paginación.
@@ -134,7 +139,7 @@ class DSpaceService:
         cache_file = os.path.join(cache_dir, f"page_{page}_size_{size}.json")
         
         # 1. Intentamos leer desde la caché en disco
-        if use_cache and os.path.exists(cache_file):
+        if use_cache and self._cache_fresh(cache_file):
             try:
                 with open(cache_file, "r", encoding="utf-8") as f:
                     return json.load(f)
@@ -276,7 +281,7 @@ class DSpaceService:
         item_cache_file = os.path.join(cache_dir, f"item_{identifier}.json")
         
         # 1. Intentar leer caché puntual del ítem
-        if use_cache and os.path.exists(item_cache_file):
+        if use_cache and self._cache_fresh(item_cache_file):
             try:
                 with open(item_cache_file, "r", encoding="utf-8") as f:
                     return json.load(f)
@@ -667,6 +672,11 @@ class DSpaceService:
                     falencias.append("SIN_LICENCIA")
 
                 original_fields = self.metadata_snapshot(item.get("all_metadata") or {})
+                for context_key in ("dc.title.alternative", "dc.contributor.author", "dc.date.issued"):
+                    raw_values = (item.get("all_metadata") or {}).get(context_key, [])
+                    values = [str(v["value"]) for v in raw_values if v.get("value")]
+                    if values:
+                        original_fields[context_key] = " || ".join(values) if context_key == "dc.title.alternative" else values[0]
                 if not original_fields["area_ocde"]:
                     falencias.append("SIN_OCDE")
                 if not original_fields["area_ods"]:

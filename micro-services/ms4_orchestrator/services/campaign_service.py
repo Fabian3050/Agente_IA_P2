@@ -8,7 +8,7 @@ from sqlalchemy import case
 from sqlalchemy.orm import Session
 
 from common.database import SessionLocal
-from models import EnrichmentProposal, Status, ProposalStatus
+from models import EnrichmentProposal, Status, ProposalStatus, CampaignScheduleRun
 from services.audit_outbox import enqueue_audit, SYSTEM_ACTOR_ID
 from services.dspace_service import DSpaceService
 from services.enrichment_service import EnrichmentService
@@ -192,6 +192,8 @@ class AnnualCampaignManager:
         """Fuerza el reinicio del estado de la campaña en memoria a Inactivo (IDLE)."""
         self.is_running = False
         self.stop_requested = False
+        if self.is_running:
+            return {"ok": False, "message": "Detenga la campaña antes de reiniciar.", "status": self.get_status()}
         self.status = "IDLE"
         self.current_step = "Estado de campaña reiniciado a Inactivo."
         self.current_item_title = None
@@ -232,7 +234,7 @@ class AnnualCampaignManager:
                     self.current_step = "Cola vacía. Escaneando DSpace-CRIS para detectar publicaciones incompletas..."
                     print(f"[CampaignManager] {self.current_step}", flush=True)
                     try:
-                        await dspace_service.count_missing(save_to_db=True, use_cache=True, db=db)
+                        await dspace_service.count_missing_metadata_optimized(save_to_db=True, use_cache=False, db=db, actor_id=SYSTEM_ACTOR_ID)
                     except Exception as e_scan:
                         logger.warning(f"[CampaignManager] Advertencia en escaneo inicial de DSpace: {e_scan}")
                         print(f"[CampaignManager] Advertencia en escaneo inicial: {e_scan}", flush=True)
@@ -285,12 +287,13 @@ class AnnualCampaignManager:
 
                 try:
                     res = await enrichment_service.enrich_item(it, db, classify_with_ai=classify_with_ai)
-                    st = res.get("estado") if isinstance(res, dict) else "ENRIQUECIDO"
+                    st = res.get("estado") if isinstance(res, dict) and not str(res.get("status","")).startswith("ERROR") else "ERROR"
                     if st in ["ENRIQUECIDO", "COMPLETO", "PENDIENTE_VALIDACION", "CLASIFICADO_LLM", "ENRIQUECIDO_FUENTES"]:
                         self.success_count += 1
                     else:
                         self.failed_count += 1
                 except Exception as e_item:
+                    db.rollback()
                     logger.warning(f"[CampaignManager] Error enriqueciendo publicación #{it.id}: {e_item}")
                     print(f"[CampaignManager] Error en publicación #{it.id}: {e_item}", flush=True)
                     self.failed_count += 1
@@ -301,7 +304,8 @@ class AnnualCampaignManager:
             if not self.stop_requested:
                 self.status = "COMPLETED"
                 self.current_step = f"Campaña concluida: {self.processed_items} publicaciones procesadas ({self.success_count} exitosas, {self.failed_count} con alertas)."
-                self.last_run_year = datetime.now().year
+                if is_scheduled:
+                    self.last_run_year = datetime.now().year
                 print(f"[CampaignManager] {self.current_step}", flush=True)
 
             self.completed_at = datetime.utcnow().isoformat()
@@ -334,6 +338,16 @@ class AnnualCampaignManager:
             logger.error(f"[CampaignManager] Error crítico en campaña: {e}")
             print(f"[CampaignManager] Error crítico: {e}", flush=True)
         finally:
+            if is_scheduled and self.status == "COMPLETED" and self.failed_count == 0:
+                try:
+                    year = datetime.now().year
+                    if not db.get(CampaignScheduleRun, year):
+                        db.add(CampaignScheduleRun(year=year))
+                    db.commit()
+                    self.last_run_year = year
+                except Exception:
+                    db.rollback()
+                    logger.warning("No se pudo persistir el calendario")
             self.is_running = False
             self.stop_requested = False
             db.close()
@@ -355,9 +369,17 @@ class AnnualCampaignManager:
                 is_target_time = (
                     now.month == ANNUAL_CAMPAIGN_MONTH and
                     now.day == ANNUAL_CAMPAIGN_DAY and
-                    now.hour == ANNUAL_CAMPAIGN_HOUR
+                    now.hour >= ANNUAL_CAMPAIGN_HOUR
                 )
 
+                if is_target_time and not self.is_running:
+                    db = SessionLocal()
+                    try:
+                        if db.get(CampaignScheduleRun, now.year):
+                            self.last_run_year = now.year
+                            continue
+                    finally:
+                        db.close()
                 if is_target_time and self.last_run_year != now.year and not self.is_running:
                     logger.info("[CampaignScheduler] ¡Fecha anual alcanzada! Iniciando Campaña Anual Programada autónomamente...")
                     self.start_campaign(
