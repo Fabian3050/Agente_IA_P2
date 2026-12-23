@@ -31,12 +31,25 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="MS4: Conexión, Orquestación e Integración DSpace-CRIS",
-    description="Microservicio 4 - Gateway principal, ciclo de vida formal (12 estados), proveniencia atómica y exportación CSV segura.",
+    description="Microservicio 4 - Gateway principal, ciclo de vida formal (10 estados), proveniencia atómica y exportación CSV segura.",
     version="3.0.0", redirect_slashes=False, docs_url=None, redoc_url=None, openapi_url=None
 )
 
 app.add_middleware(InternalServiceAuth, service="ms4")
 configure_http_security(app)
+
+from services.proposal_adapter import InvalidStateTransitionError
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import IntegrityError
+
+@app.exception_handler(InvalidStateTransitionError)
+async def invalid_transition(request, exc):
+    return JSONResponse({"detail": str(exc)}, status_code=409)
+
+@app.exception_handler(IntegrityError)
+async def concurrent_change(request, exc):
+    return JSONResponse({"detail": "Conflicto de integridad o concurrencia; vuelva a consultar el registro."}, status_code=409)
+
 
 orchestrator = MS4Orchestrator()
 

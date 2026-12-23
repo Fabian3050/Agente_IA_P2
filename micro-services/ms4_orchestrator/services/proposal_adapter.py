@@ -20,7 +20,7 @@ V4_TO_UI_ESTADO = {
     ProposalStatus.COINCIDENCIA_DUDOSA: "PENDIENTE_VALIDACION",
     ProposalStatus.EN_REVISION: "ENRIQUECIDO",
     ProposalStatus.APROBADA: "COMPLETO",
-    ProposalStatus.EXPORTADA: "SINCRONIZADO_DSPACE",
+    ProposalStatus.EXPORTADA: "EXPORTADO",
     ProposalStatus.CERRADA: "SINCRONIZADO_DSPACE",
     ProposalStatus.RECHAZADA: "RECHAZADO",
     ProposalStatus.INVALIDADA: "INVALIDADO",
@@ -35,7 +35,7 @@ UI_TO_V4_ESTADOS = {
     "ENRIQUECIDO": [ProposalStatus.EN_REVISION],
     "COMPLETO": [ProposalStatus.APROBADA],
     "APROBADO": [ProposalStatus.APROBADA],
-    "SINCRONIZADO_DSPACE": [ProposalStatus.EXPORTADA, ProposalStatus.CERRADA],
+    "SINCRONIZADO_DSPACE": [ProposalStatus.CERRADA],
     "EXPORTADO": [ProposalStatus.EXPORTADA],
     "RECHAZADO": [ProposalStatus.RECHAZADA],
     "INVALIDADO": [ProposalStatus.INVALIDADA],
@@ -103,6 +103,61 @@ ALLOWED_TRANSITIONS = {
 }
 
 
+# Los eventos de negocio son controlados por el servidor, nunca por el navegador.
+EVENT_TARGETS = {
+    "Inicio_recuperacion": {ProposalStatus.EN_RECUPERACION},
+    "Despacho_RabbitMQ_MS1": {ProposalStatus.EN_RECUPERACION},
+    "Inicio_enriquecimiento": {ProposalStatus.EN_RECUPERACION},
+    "Inicio_clasificacion_MS2": {ProposalStatus.EN_CLASIFICACION},
+    "MS1_consolidado": {ProposalStatus.EN_CLASIFICACION},
+    "MS1_coincidencia_dudosa": {ProposalStatus.COINCIDENCIA_DUDOSA},
+    "Match_dudoso": {ProposalStatus.COINCIDENCIA_DUDOSA},
+    "MS1_DESCARTADA": {ProposalStatus.EN_REVISION},
+    "MS1_SIN_DATOS": {ProposalStatus.EN_REVISION},
+    "MS1_ERROR": {ProposalStatus.EN_REVISION},
+    "MS1_error_max_reintentos": {ProposalStatus.EN_REVISION},
+    "MS2_error_max_reintentos": {ProposalStatus.EN_REVISION},
+    "Max_reintentos": {ProposalStatus.EN_REVISION},
+    "MS2_clasificado": {ProposalStatus.EN_REVISION},
+    "Enriquecido_para_revision": {ProposalStatus.EN_REVISION},
+    "Sin_datos_revision_manual": {ProposalStatus.EN_REVISION},
+    "Validacion_manual": {ProposalStatus.EN_REVISION, ProposalStatus.EN_CLASIFICACION},
+    "Reencolado_por_error_servicio": {ProposalStatus.DETECTADA},
+    "Error_enriquecimiento_reencolado": {ProposalStatus.DETECTADA},
+    "Reencolado_manual": {ProposalStatus.DETECTADA},
+    "Decision_aprobacion": {ProposalStatus.APROBADA},
+    "Aprobacion_curador": {ProposalStatus.APROBADA},
+    "Edicion_y_aprobacion": {ProposalStatus.APROBADA},
+    "Decision_rechazo": {ProposalStatus.RECHAZADA},
+    "Rechazo_curador": {ProposalStatus.RECHAZADA},
+    "Exportacion_CSV": {ProposalStatus.EXPORTADA},
+    "Exportacion_CSV_UI": {ProposalStatus.EXPORTADA},
+    "Reconciliacion_timestamp_DSpace": {ProposalStatus.INVALIDADA},
+    "Reconciliacion_todos_invalidados": {ProposalStatus.INVALIDADA},
+    "Reconciliacion_carga_completa": {ProposalStatus.CERRADA},
+    "Reconciliacion_carga_parcial": {ProposalStatus.APROBADA},
+    "Expiracion_CSV_reapertura_Aprobada": {ProposalStatus.APROBADA},
+    "Verificacion_DSpace_exitosa": {ProposalStatus.CERRADA},
+    "Clasificacion_muestra_VRIIC": {ProposalStatus.EN_REVISION},
+    "Reset_clasificacion": {ProposalStatus.EN_REVISION, ProposalStatus.DETECTADA},
+}
+
+
+def lock_proposal(db: Session, proposal: EnrichmentProposal) -> EnrichmentProposal:
+    """Bloqueo de fila para serializar decisiones sobre la misma propuesta."""
+    db.flush()
+    locked = db.query(EnrichmentProposal).filter_by(id=proposal.id).populate_existing().with_for_update().one()
+    db.expire(locked, ["status", "field_proposals", "fundings", "categories", "jobs"])
+    return locked
+
+
+def require_state(proposal: EnrichmentProposal, *allowed: str) -> None:
+    actual = proposal.status.name if proposal.status else None
+    if not proposal.is_active or actual not in allowed:
+        raise InvalidStateTransitionError("La propuesta no está en un estado que permita esta operación.")
+
+
+
 def get_or_create_status(db: Session, name: str) -> Status:
     st = db.query(Status).filter(Status.name == name).first()
     if not st:
@@ -112,7 +167,7 @@ def get_or_create_status(db: Session, name: str) -> Status:
             description=f"Estado {name}",
         )
         db.add(st)
-        db.commit()
+        db.flush()
         db.refresh(st)
     return st
 
@@ -270,8 +325,12 @@ def transition_proposal(
     Método único de transición de estado para EnrichmentProposal.
     Valida ALLOWED_TRANSITIONS y garantiza proposal.is_active = not target_status.is_terminal.
     """
+    if target_status_name not in ProposalStatus.ALL or target_status_name not in EVENT_TARGETS.get(trigger_event, set()):
+        raise InvalidStateTransitionError("Evento o destino de transición no permitido.")
     old_id = proposal.id_status
     old_status = proposal.status or (db.query(Status).filter(Status.id == old_id).first() if old_id else None)
+    if old_status and old_status.name in ProposalStatus.TERMINAL_STATES:
+        raise InvalidStateTransitionError("Una propuesta terminal no puede modificarse.")
     if old_status and old_status.name != target_status_name:
         allowed = ALLOWED_TRANSITIONS.get(old_status.name, set())
         if target_status_name not in allowed:
@@ -359,7 +418,9 @@ def set_proposal_ui_estado(
     ui_estado: str,
     trigger_event: str = "Actualizacion_UI",
 ) -> Status:
-    v4_list = UI_TO_V4_ESTADOS.get(str(ui_estado).upper(), [ProposalStatus.DETECTADA])
+    v4_list = UI_TO_V4_ESTADOS.get(str(ui_estado).upper())
+    if not v4_list:
+        raise InvalidStateTransitionError("Estado de interfaz desconocido.")
     return set_proposal_status(db, proposal, v4_list[0], trigger_event=trigger_event)
 
 

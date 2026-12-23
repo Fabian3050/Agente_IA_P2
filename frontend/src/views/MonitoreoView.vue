@@ -789,7 +789,7 @@ const getBackendEstadoFilter = (): string | undefined => {
     'Pendiente': ['PENDIENTE'],
     'Pendiente de validación': ['PENDIENTE_VALIDACION', 'VALIDACION', 'COINCIDENCIA_DUDOSA'],
     'En proceso': ['EN_PROCESO'],
-    'Completado': ['ENRIQUECIDO', 'SINCRONIZADO_DSPACE', 'COMPLETO'],
+    'Completado': ['ENRIQUECIDO', 'EXPORTADO', 'SINCRONIZADO_DSPACE', 'COMPLETO'],
     'Rechazado': ['RECHAZADO']
   }
   const backendStates: string[] = []
@@ -824,7 +824,7 @@ const loadRealQueue = async () => {
     pendientesCount.value = porEstado['PENDIENTE'] || 0
     pendientesValidacionCount.value = (porEstado['PENDIENTE_VALIDACION'] || 0) + (porEstado['VALIDACION'] || 0) + (porEstado['COINCIDENCIA_DUDOSA'] || 0)
     enProcesoCount.value = porEstado['EN_PROCESO'] || 0
-    completadosCount.value = (porEstado['ENRIQUECIDO'] || 0) + (porEstado['SINCRONIZADO_DSPACE'] || 0) + (porEstado['COMPLETO'] || 0)
+    completadosCount.value = (porEstado['ENRIQUECIDO'] || 0) + (porEstado['SINCRONIZADO_DSPACE'] || 0) + (porEstado['EXPORTADO'] || 0) + (porEstado['COMPLETO'] || 0)
     rechazadosCount.value = porEstado['RECHAZADO'] || 0
 
     totalFilteredRecords.value = queueRes?.total || 0
@@ -860,7 +860,7 @@ const loadRealQueue = async () => {
 
         const compData = calculateRecordCompletitud(item, recMeta, kws, fundingArr)
 
-        const isEnriched = item.estado === 'ENRIQUECIDO' || item.estado === 'SINCRONIZADO_DSPACE' || item.estado === 'COMPLETO'
+        const isEnriched = item.estado === 'ENRIQUECIDO' || item.estado === 'EXPORTADO' || item.estado === 'SINCRONIZADO_DSPACE' || item.estado === 'COMPLETO'
         const isPendingValidation = item.estado === 'PENDIENTE_VALIDACION' || item.estado === 'VALIDACION' || item.estado === 'COINCIDENCIA_DUDOSA'
         const isRejected = item.estado === 'RECHAZADO'
         const isEnProceso = item.estado === 'EN_PROCESO'

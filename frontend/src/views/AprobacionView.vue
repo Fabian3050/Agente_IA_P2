@@ -839,7 +839,7 @@ const loadRealData = async () => {
   loading.value = true
   try {
     const [queueRes, proposals, auditLogs] = await Promise.all([
-      proposalService.getQueue({ estado: 'ENRIQUECIDO,SINCRONIZADO_DSPACE,COMPLETO', size: 1000 }),
+      proposalService.getQueue({ estado: 'ENRIQUECIDO,EXPORTADO,SINCRONIZADO_DSPACE,COMPLETO', size: 1000 }),
       proposalService.listProposals(),
       auditService.getAuditLogs()
     ])
@@ -924,6 +924,7 @@ const loadRealData = async () => {
         const estadoV4 = String(it.estado_v4 || '')
         const isBackendApproved =
           estadoUI === 'COMPLETO' ||
+          estadoUI === 'EXPORTADO' ||
           estadoUI === 'SINCRONIZADO_DSPACE' ||
           estadoV4 === 'Aprobada' ||
           estadoV4 === 'Exportada' ||
