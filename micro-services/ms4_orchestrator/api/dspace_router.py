@@ -150,7 +150,14 @@ def calculate_record_completitud(i):
     had_keywords = bool(tf) and "SIN_PALABRAS_CLAVE" not in tf
     had_funding = bool(tf) and "SIN_FINANCIAMIENTO" not in tf
     had_access = (bool(access_val) and "SIN_DERECHOS_ACCESO" not in tf) or (bool(tf) and "SIN_DERECHOS_ACCESO" not in tf)
-    count_pre = sum([had_funding, had_abstract, had_keywords, False, False, had_access])
+    if "original_fields" in d:
+        from services.proposal_adapter import _normalize_field_value
+        keys = ("dc.description.sponsorship", "dc.description.abstract", "dc.subject", "area_ocde", "area_ods", "dc.rights.accessRights")
+        count_pre = sum(bool(_normalize_field_value(d["original_fields"].get(key))) for key in keys)
+        count_post = max(count_pre, count_post)
+        completitud = round(count_post / 6 * 100)
+    else:
+        count_pre = sum([had_funding, had_abstract, had_keywords, False, False, had_access])
     completitud_pre = min(completitud, round((count_pre / 6.0) * 100))
 
     return completitud, completitud_pre

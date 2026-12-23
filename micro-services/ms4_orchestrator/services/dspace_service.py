@@ -292,6 +292,8 @@ class DSpaceService:
         if use_cache and os.path.exists(cache_dir):
             try:
                 for page_file in glob.glob(os.path.join(cache_dir, "page_*.json")):
+                    if not self._cache_fresh(page_file):
+                        continue
                     with open(page_file, "r", encoding="utf-8") as pf:
                         p_data = json.load(pf)
                         for itm in p_data.get("items", []):
@@ -409,7 +411,10 @@ class DSpaceService:
 
     @staticmethod
     def metadata_snapshot(metadata):
-        from services.proposal_adapter import DSPACE_RECONCILABLE_FIELDS, OCDE_DSPACE_FIELD, ODS_DSPACE_FIELD
+        OCDE_DSPACE_FIELD = os.getenv("DSPACE_OCDE_FIELD", "area_ocde")
+        ODS_DSPACE_FIELD = os.getenv("DSPACE_ODS_FIELD", "area_ods")
+        DSPACE_RECONCILABLE_FIELDS = {"dc.identifier.doi", "area_ocde", "area_ods", "dc.description.abstract", "dc.subject",
+            "dc.description.sponsorship", "dc.rights.accessRights", "dc.rights.uri", "oaire.version", "cris.concept"}
         aliases = {
             "area_ocde": [OCDE_DSPACE_FIELD], "area_ods": [ODS_DSPACE_FIELD],
             "dc.description.sponsorship": ["dc.description.sponsorship", "oairecerif.funding", "oairecerif.funder", "oaire.fundingStream", "dc.contributor.funder", "crisfund.funding", "project.funding"],

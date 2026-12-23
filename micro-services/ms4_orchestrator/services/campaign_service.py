@@ -190,8 +190,6 @@ class AnnualCampaignManager:
 
     def reset_state(self) -> Dict[str, Any]:
         """Fuerza el reinicio del estado de la campaña en memoria a Inactivo (IDLE)."""
-        self.is_running = False
-        self.stop_requested = False
         if self.is_running:
             return {"ok": False, "message": "Detenga la campaña antes de reiniciar.", "status": self.get_status()}
         self.status = "IDLE"

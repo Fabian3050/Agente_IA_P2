@@ -66,6 +66,13 @@ class ProcessedQueueMessage(Base):
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
 
+class QueueResponse(Base):
+    __tablename__ = "queue_response"
+    __table_args__ = {"schema": "ms1_retrieval", "extend_existing": True}
+    job_id = Column(Uuid, primary_key=True)
+    payload = Column(JSON, nullable=False)
+
+
 # =============================================================================
 # ESQUEMAS PYDANTIC (DTOs)
 # =============================================================================

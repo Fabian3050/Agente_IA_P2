@@ -272,7 +272,10 @@ def reconcile_proposal_with_dspace(
         live_raw = live_fields.get(fp.field_name)
         live_norm = _normalize_field_value(live_raw)
         orig_norm = _normalize_field_value(fp.original_dspace_value)
-        final_norm = _normalize_field_value(fp.final_value if fp.final_value is not None else fp.proposed_value)
+        final_raw = fp.final_value if fp.final_value is not None else fp.proposed_value
+        if fp.field_name == "dc.subject" and isinstance(final_raw, str) and ", " in final_raw and "||" not in final_raw and not final_raw.startswith("["):
+            final_raw = final_raw.split(", ")
+        final_norm = _normalize_field_value(final_raw)
 
         # Caso A: Confirmación de carga desde Exportada
         if current_status == ProposalStatus.EXPORTADA and fp.field_status in ("Aprobado", "Editado") and final_norm and live_norm == final_norm:
@@ -690,7 +693,7 @@ def proposal_to_queue_dict(proposal: EnrichmentProposal) -> Dict[str, Any]:
 
     kw = val("dc.subject")
     if isinstance(kw, str):
-        kw = [k.strip() for k in kw.split(",") if k.strip()]
+        kw = [k.strip() for k in (kw.split("||") if "||" in kw else kw.split(",")) if k.strip()]
 
     fund_list = [f.funding_agency for f in (proposal.fundings or []) if f.funding_agency]
     cats_by_scheme = get_proposal_categories_by_scheme(object_session(proposal), proposal)
@@ -710,7 +713,9 @@ def proposal_to_queue_dict(proposal: EnrichmentProposal) -> Dict[str, Any]:
         "estado_v4": proposal.status.name if proposal.status else None,
         "fuente_enriquecimiento": ", ".join(sources) if sources else meta_rec.get("best_source"),
         "abstract_enriquecido": abs_fp.final_value or abs_fp.proposed_value if abs_fp else None,
+        "batch_filename": next((log.batch_filename for log in sorted(proposal.sync_logs, key=lambda l: l.synced_at, reverse=True) if log.sync_type == "Export_CSV"), None),
         "resumen_original": orig("dc.description.abstract"),
+        "original_fields": {k: orig(k) for k in DSPACE_RECONCILABLE_FIELDS},
         "palabras_clave": kw,
         "fuente_financiamiento": fund_list or None,
         "derechos_acceso": val("dc.rights.accessRights") or orig("dc.rights.accessRights"),

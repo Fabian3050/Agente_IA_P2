@@ -378,13 +378,14 @@ class MS4Orchestrator:
         if consolidated.get("doi") and proposal.dspace_item and not proposal.dspace_item.doi:
             self._upsert_field_proposal(db, proposal.id, "dc.identifier.doi", consolidated["doi"], "MS1", "doi_candidato")
 
+        from services.dspace_service import normalize_license
         orig_map = original_fields or {}
         fields_to_save = [
             ("dc.description.abstract", consolidated.get("abstract"), consolidated.get("abstract_source") or "MS1", "prioridad_abstract"),
             ("dc.subject", consolidated.get("author_keywords"), "Fuentes combinadas", "palabras_clave_autor"),
             ("cris.concept", consolidated.get("automated_concepts"), "OpenAlex", "conceptos_algoritmicos"),
             ("dc.rights.accessRights", consolidated.get("oa_status"), "Unpaywall", "open_access_estandar"),
-            ("dc.rights.uri", consolidated.get("license"), "Unpaywall", "licencia_estandar"),
+            ("dc.rights.uri", normalize_license(consolidated.get("license")), "Unpaywall", "licencia_estandar"),
             ("oaire.version", consolidated.get("version_type"), "OpenAlex/Unpaywall", "version_manuscrito"),
         ]
         for f_name, val, src, rule in fields_to_save:
@@ -710,6 +711,7 @@ class MS4Orchestrator:
                 rejection_reason=rejection_reason,
             )
             db.commit()
+            await self.process_outbox_events(db)
             return {"result": "RECHAZADA"}
 
         edited_fp_names = set()
@@ -801,6 +803,7 @@ class MS4Orchestrator:
             new_value=new_data,
         )
         db.commit()
+        await self.process_outbox_events(db)
         return {"result": "APROBADA"}
 
     apply_curator_decision = apply_curation
@@ -815,7 +818,7 @@ class MS4Orchestrator:
                   "dc.description.sponsorship": list(dict.fromkeys(f.funding_agency for f in prop.fundings if f.is_approved and f.funding_agency))}
         for name, vals in values.items():
             existing = next((f for f in prop.field_proposals if f.field_name == name), None)
-            if vals and (existing is None or existing.field_status == "Pendiente"):
+            if vals and (existing is None or (existing.field_status in ("Pendiente", "Aprobado") and not _normalize_field_value(existing.final_value or existing.proposed_value))):
                 upsert_field_proposal(db, prop, name, proposed_value=" || ".join(vals), field_status="Aprobado")
 
     def csv_row(self, prop):
@@ -830,7 +833,15 @@ class MS4Orchestrator:
             if not _normalize_field_value(val):
                 continue
             if fp.field_name in {"dc.subject", "cris.concept", "area_ocde", "area_ods", "dc.description.sponsorship"}:
-                val = _normalize_field_value(val)
+                if fp.field_name == "dc.subject" and isinstance(val, str) and ", " in val and "||" not in val and not val.startswith("["):
+                    val = " || ".join(x.strip() for x in val.split(", ") if x.strip())
+                elif isinstance(val, str) and "||" in val:
+                    val = " || ".join(x.strip() for x in val.split("||") if x.strip())
+                elif isinstance(val, str) and val.startswith("["):
+                    try:
+                        val = " || ".join(str(x).strip() for x in _json.loads(val) if str(x).strip())
+                    except (ValueError, TypeError):
+                        pass
             key = {"area_ocde": OCDE_DSPACE_FIELD, "area_ods": ODS_DSPACE_FIELD}.get(fp.field_name, fp.field_name)
             row[key] = str(val).strip()
         return row
@@ -841,7 +852,7 @@ class MS4Orchestrator:
             self.materialize_export_fields(db, prop)
             row = self.csv_row(prop)
             if len(row) > 1:
-                batches[tuple(["id"] + sorted(k for k in row if k != "id"))].append((prop, row))
+                batches[tuple(sorted(row))].append((prop, row))
         result = []
         for cols, entries in batches.items():
             filename = f"batch_{datetime.utcnow():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:10]}.csv"

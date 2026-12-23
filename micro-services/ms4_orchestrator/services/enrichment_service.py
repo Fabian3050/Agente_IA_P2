@@ -36,7 +36,7 @@ class EnrichmentService:
         result = await orch.run_pipeline_for_item(db, item, classify_with_ai, actor_id)
         db.refresh(item)
         view = proposal_to_queue_dict(item)
-        return {**view, **result}
+        return {**view, **result, "tiene_abstract": bool(view.get("abstract_enriquecido") or view.get("resumen_original"))}
 
     async def enrich_item_by_id(self, item_id: Any, db: Session, classify_with_ai: bool = True, actor_id=None) -> Optional[Dict[str, Any]]:
         item = find_proposal_by_identifier(db, item_id)

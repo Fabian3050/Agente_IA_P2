@@ -75,7 +75,7 @@ def consume_messages(
                     ch.basic_ack(delivery_tag=method.delivery_tag)
                 except Exception as ex:
                     logger.error(f"[RabbitMQ] Error procesando mensaje de '{queue_name}': {ex}")
-                    ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
+                    ch.basic_nack(delivery_tag=method.delivery_tag, requeue=not method.redelivered)
 
             channel.basic_consume(queue=queue_name, on_message_callback=on_message)
             logger.info(f"[RabbitMQ] Consumidor activo escuchando en '{queue_name}'...")

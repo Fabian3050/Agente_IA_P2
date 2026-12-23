@@ -25,7 +25,7 @@ from common.db_permissions import grant_ms4_table_access
 from common.database import get_db, Base, engine, SessionLocal, init_schemas
 from common.messaging import publish_event, start_background_consumer
 from common.rbac import require_admin, require_curator_or_admin
-from models import RetrievalRequest, RetrievalResponse, ExternalAPISource, CandidateMatch, ProcessedQueueMessage
+from models import RetrievalRequest, RetrievalResponse, ExternalAPISource, CandidateMatch, ProcessedQueueMessage, QueueResponse
 from services.retrieval_service import MS1RetrievalWorker
 from api.metadata_router import router as metadata_router
 from api.unpaywall_router import router as unpaywall_router
@@ -69,8 +69,10 @@ def process_rabbitmq_request(payload: dict):
     try:
         if job_uuid is not None:
             existing_msg = db.query(ProcessedQueueMessage).filter(ProcessedQueueMessage.job_id == job_uuid).first()
-            if existing_msg and existing_msg.status in ("En_Progreso", "Completado"):
-                logger.info(f"[MS1] Mensaje duplicado omitido por idempotencia (job_id={job_uuid}).")
+            cached = db.get(QueueResponse, job_uuid)
+            if cached:
+                if not publish_event(reply_queue, cached.payload):
+                    raise RuntimeError("No se confirmó la publicación de la respuesta")
                 return
             if not existing_msg:
                 db.add(ProcessedQueueMessage(job_id=job_uuid, proposal_id=item_id, status="En_Progreso"))
@@ -94,39 +96,21 @@ def process_rabbitmq_request(payload: dict):
         )
         loop.close()
 
+        response = {"job_id": str(job_uuid) if job_uuid else None, "proposal_id": str(item_id),
+                    "item_id": str(item_id), "outcome": res.get("outcome"), "max_score": res.get("max_score"),
+                    "best_source": res.get("best_source"), "consolidated": res.get("consolidated"),
+                    "query_statuses": res.get("query_statuses"), "query_attempts": res.get("query_attempts")}
         if job_uuid is not None:
-            msg_row = db.query(ProcessedQueueMessage).filter(ProcessedQueueMessage.job_id == job_uuid).first()
-            if msg_row:
-                msg_row.status = "Completado"
-                db.commit()
-
-        publish_event(reply_queue, {
-            "job_id": str(job_uuid) if job_uuid else None,
-            "proposal_id": str(item_id),
-            "item_id": str(item_id),
-            "outcome": res.get("outcome"),
-            "max_score": res.get("max_score"),
-            "best_source": res.get("best_source"),
-            "consolidated": res.get("consolidated"),
-            "query_statuses": res.get("query_statuses")
-        })
-    except Exception as e:
-        if job_uuid is not None:
-            try:
-                msg_row = db.query(ProcessedQueueMessage).filter(ProcessedQueueMessage.job_id == job_uuid).first()
-                if msg_row:
-                    msg_row.status = "Fallido"
-                    db.commit()
-            except Exception:
-                db.rollback()
-        logger.error(f"[MS1] Error procesando RabbitMQ request para ítem {item_id}: {e}")
-        publish_event(reply_queue, {
-            "job_id": str(job_uuid) if job_uuid else None,
-            "proposal_id": str(item_id),
-            "item_id": str(item_id),
-            "outcome": "ERROR",
-            "error": str(e)
-        })
+            msg_row = db.get(ProcessedQueueMessage, job_uuid)
+            msg_row.status = "Completado"
+            db.add(QueueResponse(job_id=job_uuid, payload=response))
+            db.commit()
+        if not publish_event(reply_queue, response):
+            raise RuntimeError("No se confirmó la publicación de la respuesta")
+    except Exception:
+        db.rollback()
+        logger.error("[MS1] No se pudo completar el mensaje; se reintentará.")
+        raise
     finally:
         db.close()
 
@@ -200,9 +184,9 @@ def list_sources(db: Session = Depends(get_db)):
         if total > 0:
             availability = round((success / total) * 100, 1)
         else:
-            availability = 99.8 if src.is_active else 0.0
+            availability = None
 
-        last_query_str = "Reciente"
+        last_query_str = "Sin consultas"
         if stats and stats.last_dt:
             last_query_str = stats.last_dt.strftime("%Y-%m-%d %H:%M")
 
@@ -211,9 +195,9 @@ def list_sources(db: Session = Depends(get_db)):
             "name": src.name,
             "base_url": src.base_url,
             "is_active": src.is_active,
-            "status": "Conectado" if src.is_active else "Inactivo",
-            "latency": f"{TYPICAL_LATENCIES.get(src.name, 120)}ms",
-            "latency_ms": TYPICAL_LATENCIES.get(src.name, 120),
+            "status": "Habilitado" if src.is_active else "Inactivo",
+            "latency": "Sin medición",
+            "latency_ms": None,
             "queries_total": total,
             "success_total": success,
             "availability_pct": availability,
@@ -254,7 +238,7 @@ def update_source_status(
         "id": str(src.id),
         "name": src.name,
         "is_active": src.is_active,
-        "status": "Conectado" if src.is_active else "Inactivo"
+        "status": "Habilitado" if src.is_active else "Inactivo"
     }
 
 
