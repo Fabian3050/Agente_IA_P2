@@ -567,6 +567,15 @@ class MS4Orchestrator:
         dspace_live_last_modified: Optional[datetime] = None,
         dspace_live_fields: Optional[Dict[str, Optional[str]]] = None,
     ) -> Dict[str, Any]:
+        item = lock_proposal(db, item)
+        if decision == "Rechazar":
+            require_state(item, ProposalStatus.COINCIDENCIA_DUDOSA, ProposalStatus.EN_REVISION, ProposalStatus.APROBADA)
+        elif decision in ("Aprobar", "Editar", "Guardar"):
+            require_state(item, ProposalStatus.EN_REVISION)
+        else:
+            raise InvalidStateTransitionError("Decisión de curaduría desconocida.")
+        if edited_fields and set(edited_fields) - {"dc.identifier.doi", "dc.description.abstract", "dc.subject", "dc.rights.accessRights", "dc.rights.uri", "dc.description.sponsorship"}:
+            raise InvalidStateTransitionError("Campo no editable por curaduría.")
         dspace_item = item.dspace_item
         if dspace_live_last_modified and dspace_item and dspace_item.last_modified_dspace:
             if dspace_live_last_modified != dspace_item.last_modified_dspace:
@@ -637,7 +646,6 @@ class MS4Orchestrator:
                 rejection_reason=rejection_reason,
             )
             db.commit()
-            await self.process_outbox_events(db)
             return {"result": "RECHAZADA"}
 
         edited_fp_names = set()
@@ -662,7 +670,7 @@ class MS4Orchestrator:
                     continue
 
                 edited_fp_names.add(f_name)
-                val_str = ", ".join(str(x) for x in new_val) if isinstance(new_val, list) else new_val
+                val_str = " || ".join(str(x) for x in new_val) if isinstance(new_val, list) else (str(new_val).strip() if new_val is not None else "")
                 fp = (
                     db.query(FieldProposal)
                     .filter(FieldProposal.id_proposal == item.id, FieldProposal.field_name == f_name)
@@ -685,6 +693,16 @@ class MS4Orchestrator:
 
         db.flush()
         db.refresh(item)
+
+        if decision == "Guardar":
+            for fp in item.field_proposals:
+                if fp.field_name in edited_fp_names:
+                    self._enqueue_audit_outbox(db, user_id, item.id, "Editar",
+                        {"field": fp.field_name, "value": prev_by_field.get(fp.field_name)},
+                        {"field": fp.field_name, "value": fp.final_value}, field_proposal_id=fp.id)
+            self._enqueue_audit_outbox(db, user_id, item.id, "Editar", prev_data, self._get_field_map(item))
+            db.commit()
+            return {"result": "EDITADA"}
 
         for pf in (item.fundings or []):
             pf.is_approved = True
@@ -719,7 +737,6 @@ class MS4Orchestrator:
             new_value=new_data,
         )
         db.commit()
-        await self.process_outbox_events(db)
         return {"result": "APROBADA"}
 
     apply_curator_decision = apply_curation

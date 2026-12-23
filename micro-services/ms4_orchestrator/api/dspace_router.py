@@ -4,6 +4,7 @@ from typing import Optional
 from datetime import datetime
 
 from services.dspace_service import DSpaceService
+from services.orchestrator_service import MS4Orchestrator
 from services.publication_access import scope_publications, filter_by_author_orcid, linked_person_for_academic
 from services.publication_identity import (
     normalize_orcid, matches_academic_authorship, extract_author_identities, extract_person_orcid,
@@ -867,11 +868,7 @@ def _validation_score(prop, d, scores):
 
 
 def _is_pending_validation(prop, score):
-    return bool(prop.is_active and prop.status and (
-        prop.status.name == ProposalStatus.COINCIDENCIA_DUDOSA
-        or (prop.status.name in (ProposalStatus.EN_RECUPERACION, ProposalStatus.EN_CLASIFICACION)
-            and score is not None and 0.0 < score < 0.8)
-    ))
+    return bool(prop.is_active and prop.status and prop.status.name == ProposalStatus.COINCIDENCIA_DUDOSA)
 
 
 @router.get("/validation-records")
@@ -1028,6 +1025,8 @@ async def validate_record(
         if not item:
             raise HTTPException(status_code=404, detail=f"No se encontró el registro con ID {item_id}")
 
+    item = lock_proposal(db, item)
+    require_state(item, ProposalStatus.COINCIDENCIA_DUDOSA)
     # El actor de esta validación nunca puede ser suplantado mediante la query.
     user_id = claims["sub"]
 
@@ -1054,7 +1053,7 @@ async def validate_record(
     }
 
 @router.post("/enrichment-queue/{item_id}/approve", dependencies=[Depends(require_curator_or_admin)])
-def approve_queue_item(
+async def approve_queue_item(
     item_id: str,
     user_id: Optional[str] = Query(None, description="ID del curador que aprueba"),
     db: Session = Depends(get_db),
@@ -1067,26 +1066,9 @@ def approve_queue_item(
     if not item:
         raise HTTPException(status_code=404, detail=f"No se encontró el registro #{item_id}")
 
-    user_id = claims["sub"]
-    set_proposal_status(db, item, ProposalStatus.APROBADA, "Aprobacion_curador")
-    for fp in item.field_proposals:
-        if fp.field_status == "Pendiente":
-            fp.field_status = "Aprobado"
-    item.updated_at = datetime.utcnow()
-    db.flush()
+    await MS4Orchestrator().apply_curation(db, item, claims["sub"], "Aprobar")
     _DASHBOARD_STATS_CACHE["data"] = None
-    d = proposal_to_queue_dict(item)
-
-    enqueue_audit(db,
-        user_id=user_id,
-        item_id=str(item.id),
-        action="Aprobar",
-        new_value={"titulo": d.get("titulo"), "estado": "APROBADA", "doi": d.get("doi")}
-    )
-    db.commit()
-
-
-    return {"status": "APPROVED", "id": str(item.id), "estado": "SINCRONIZADO_DSPACE"}
+    return {"status": "APPROVED", "id": str(item.id), "estado": "COMPLETO"}
 
 
 def _build_approved_csv_rows(db: Session):
@@ -1253,7 +1235,7 @@ def export_approved_queue_csv(
 
 
 @router.post("/enrichment-queue/{item_id}/reject", dependencies=[Depends(require_curator_or_admin)])
-def reject_queue_item(
+async def reject_queue_item(
     item_id: str,
     payload: Optional[dict] = None,
     db: Session = Depends(get_db),
@@ -1270,86 +1252,9 @@ def reject_queue_item(
     if not item:
         raise HTTPException(status_code=404, detail=f"No se encontró el registro #{item_id}")
 
-    reason = (payload or {}).get("reason") or "Rechazado en validación/aprobación por coincidencia incorrecta"
-    user_id = claims["sub"]
-    d = proposal_to_queue_dict(item)
-    dspace_item = item.dspace_item
-    dspace_uuid = d.get("dspace_uuid")
-
-    prev_meta = d.get("metadatos_recuperados") if isinstance(d.get("metadatos_recuperados"), dict) else {}
-    excluded_dois = set(prev_meta.get("excluded_dois") or [])
-    excluded_titles = set(prev_meta.get("excluded_titles") or [])
-    excluded_sources = set(prev_meta.get("excluded_sources") or [])
-
-    if dspace_uuid:
-        try:
-            uid_uuid = uuid_lib.UUID(str(dspace_uuid))
-            pid_uuid = item.id if isinstance(item.id, uuid_lib.UUID) else uuid_lib.UUID(str(item.id))
-            stmt_cm = text("""
-                SELECT cm.candidate_doi, cm.raw_metadata_json, eas.name
-                FROM ms1_retrieval.candidate_match cm
-                LEFT JOIN ms1_retrieval.external_api_source eas ON cm.id_external_source = eas.id
-                WHERE cm.id_proposal IN (:uid, :pid) AND cm.query_result = 'exitosa'
-            """).bindparams(bindparam("uid", type_=Uuid), bindparam("pid", type_=Uuid))
-            with db.begin_nested():
-                cm_rows = db.execute(stmt_cm, {"uid": uid_uuid, "pid": pid_uuid}).fetchall()
-            for r_doi, r_json, r_src in cm_rows:
-                if r_doi:
-                    excluded_dois.add(str(r_doi).strip())
-                if isinstance(r_json, dict) and r_json.get("title"):
-                    excluded_titles.add(str(r_json["title"]).strip())
-        except Exception as e_cm_read:
-            print(f"[DSpaceRouter MS4] Advertencia leyendo candidate_match al rechazar: {e_cm_read}")
-
-    if prev_meta.get("doi") and ("SIN_DOI" in str(d.get("tipo_falencia") or "").upper() or not d.get("doi")):
-        excluded_dois.add(str(prev_meta["doi"]).strip())
-
-    if dspace_item and dspace_item.doi and "SIN_DOI" in str(d.get("tipo_falencia") or "").upper():
-        excluded_dois.add(str(dspace_item.doi).strip())
-        dspace_item.doi = None
-
-    if not excluded_dois and not excluded_titles:
-        if prev_meta.get("best_source"):
-            excluded_sources.add(str(prev_meta["best_source"]).strip())
-        elif d.get("fuente_enriquecimiento"):
-            for src_name in str(d["fuente_enriquecimiento"]).split(","):
-                if src_name.strip():
-                    excluded_sources.add(src_name.strip())
-
-    set_proposal_status(db, item, ProposalStatus.RECHAZADA, "Rechazo_curador")
-    # Limpiar FieldProposals enriquecidos conservando metadatos base y exclusiones
-    db.query(FieldProposal).filter(
-        FieldProposal.id_proposal == item.id,
-        FieldProposal.field_name.notin_(["tipo_recurso", "tipo_falencia"])
-    ).delete(synchronize_session=False)
-    db.query(ProposalFunding).filter(ProposalFunding.id_proposal == item.id).delete(synchronize_session=False)
-    db.query(ItemCategory).filter(ItemCategory.id_proposal == item.id).delete(synchronize_session=False)
-    db.expire(item, ["field_proposals", "fundings", "categories"])
-
-    excl_payload = {
-        "excluded_dois": sorted(excluded_dois),
-        "excluded_titles": sorted(excluded_titles),
-        "excluded_sources": sorted(excluded_sources),
-    } if (excluded_dois or excluded_titles or excluded_sources) else None
-    if excl_payload:
-        upsert_field_proposal(db, item, "metadatos_recuperados", proposed_value=excl_payload, source="Sistema")
-
-    db.add(Job(id_proposal=item.id, stage="Verificacion", status="Fallido", last_error=reason))
-    item.updated_at = datetime.utcnow()
-
-    # Exclusions above prevent reuse; retain original candidate provenance in MS1.
-    db.flush()
-
-    enqueue_audit(db,
-        user_id=user_id,
-        item_id=str(item.id),
-        action="Rechazar",
-        new_value={"titulo": d.get("titulo"), "estado": "RECHAZADO", "doi": dspace_item.doi if dspace_item else None},
-        rejection_reason=reason
-    )
-    db.commit()
-
-
+    reason = (payload or {}).get("reason") or "Rechazo de revisión humana"
+    await MS4Orchestrator().apply_curation(db, item, claims["sub"], "Rechazar", rejection_reason=reason)
+    _DASHBOARD_STATS_CACHE["data"] = None
     return {"status": "REJECTED", "id": str(item.id), "estado": "RECHAZADO", "reason": reason}
 
 
@@ -1430,7 +1335,7 @@ def requeue_item(
     return {"status": "REQUEUED", "id": str(target_prop.id), "estado": "PENDIENTE"}
 
 @router.patch("/enrichment-queue/{item_id}", dependencies=[Depends(require_curator_or_admin)])
-def edit_queue_item(
+async def edit_queue_item(
     item_id: str,
     payload: dict,
     db: Session = Depends(get_db),
@@ -1444,101 +1349,19 @@ def edit_queue_item(
     if not item:
         raise HTTPException(status_code=404, detail=f"No se encontró el registro #{item_id}")
 
-    d_prev = proposal_to_queue_dict(item)
-    prev_values = {
-        "doi": d_prev.get("doi"),
-        "abstract_enriquecido": d_prev.get("abstract_enriquecido"),
-        "palabras_clave": d_prev.get("palabras_clave"),
-        "derechos_acceso": d_prev.get("derechos_acceso"),
-        "licencia": d_prev.get("licencia"),
-        "fuente_financiamiento": d_prev.get("fuente_financiamiento"),
-    }
-
-    def _parse_list_input(val) -> Optional[list]:
-        if val is None:
-            return None
-        if isinstance(val, list):
-            return [str(v).strip() for v in val if str(v).strip()]
-        if isinstance(val, str):
-            return [p.strip() for p in val.split(",") if p.strip()]
-        return [str(val)]
-
-    edited_fields = {}
-
-    if "doi" in payload and item.dspace_item:
-        item.dspace_item.doi = str(payload["doi"]).strip() or None
-        edited_fields["doi"] = item.dspace_item.doi
-
-    if "abstract_enriquecido" in payload:
-        val = str(payload["abstract_enriquecido"]).strip() or None
-        upsert_field_proposal(db, item, "dc.description.abstract", final_value=val, field_status="Editado", is_edited=True)
-        edited_fields["abstract_enriquecido"] = val
-    elif "valor" in payload and payload["valor"]:
-        val = str(payload["valor"]).strip()
-        upsert_field_proposal(db, item, "dc.description.abstract", final_value=val, field_status="Editado", is_edited=True)
-        edited_fields["abstract_enriquecido"] = val
-
-    if "palabras_clave" in payload:
-        kw_val = _parse_list_input(payload["palabras_clave"])
-        upsert_field_proposal(db, item, "dc.subject", final_value=kw_val, field_status="Editado", is_edited=True)
-        edited_fields["palabras_clave"] = kw_val
-
-    if "derechos_acceso" in payload:
-        da_val = str(payload["derechos_acceso"]).strip() or None
-        upsert_field_proposal(db, item, "dc.rights.accessRights", final_value=da_val, field_status="Editado", is_edited=True)
-        edited_fields["derechos_acceso"] = da_val
-
-    if "licencia" in payload:
-        lic_val = str(payload["licencia"]).strip() or None
-        upsert_field_proposal(db, item, "dc.rights.uri", final_value=lic_val, field_status="Editado", is_edited=True)
-        edited_fields["licencia"] = lic_val
-
-    if "fuente_financiamiento" in payload:
-        ff_val = _parse_list_input(payload["fuente_financiamiento"])
-        db.query(ProposalFunding).filter(ProposalFunding.id_proposal == item.id).delete(synchronize_session=False)
-        for ag in (ff_val or []):
-            db.add(ProposalFunding(
-                id_proposal=item.id,
-                funding_agency=ag[:255],
-                source="Curador",
-                is_approved=True,
-                is_edited_by_curator=True,
-            ))
-        edited_fields["fuente_financiamiento"] = ff_val
-
-    d_new = proposal_to_queue_dict(item)
-    rec = dict(d_new.get("metadatos_recuperados")) if isinstance(d_new.get("metadatos_recuperados"), dict) else {}
-    rec["doi"] = d_new.get("doi")
-    rec["abstract"] = d_new.get("abstract_enriquecido")
-    rec["keywords"] = d_new.get("palabras_clave")
-    rec["access_rights"] = d_new.get("derechos_acceso")
-    rec["license"] = d_new.get("licencia")
-    rec["funding"] = d_new.get("fuente_financiamiento")
-    upsert_field_proposal(db, item, "metadatos_recuperados", proposed_value=rec)
-
+    mapping = {"doi": "dc.identifier.doi", "abstract_enriquecido": "dc.description.abstract",
+               "valor": "dc.description.abstract", "palabras_clave": "dc.subject",
+               "derechos_acceso": "dc.rights.accessRights", "licencia": "dc.rights.uri",
+               "fuente_financiamiento": "dc.description.sponsorship"}
+    fields = {mapping[k]: v for k, v in payload.items() if k in mapping}
+    if "area_ocde" in payload or "area_ods" in payload:
+        raise HTTPException(status_code=422, detail="Las clasificaciones no son editables mediante este endpoint.")
     approve_after = payload.get("approve", True)
-    if approve_after:
-        set_proposal_status(db, item, ProposalStatus.APROBADA, "Edicion_y_aprobacion")
-    item.updated_at = datetime.utcnow()
-    db.flush()
+    await MS4Orchestrator().apply_curation(db, item, claims["sub"], "Editar" if approve_after else "Guardar", edited_fields=fields)
+    _DASHBOARD_STATS_CACHE["data"] = None
+    return {"status": "EDITED_AND_APPROVED" if approve_after else "EDITED", "id": str(item.id),
+            "estado": "COMPLETO" if approve_after else "ENRIQUECIDO"}
 
-    user_id = claims["sub"]
-    enqueue_audit(db,
-        user_id=user_id,
-        item_id=str(item.id),
-        action="Editar",
-        previous_value=prev_values,
-        new_value={
-            **edited_fields,
-            "titulo": d_new.get("titulo"),
-            "estado": "APROBADA" if approve_after else d_new.get("estado"),
-            "resumen": f"Edición curatorial de metadatos recuperados para '{d_new.get('titulo')}'."
-        }
-    )
-    db.commit()
-
-
-    return {"status": "EDITED_AND_APPROVED" if approve_after else "EDITED", "id": str(item.id), "estado": "SINCRONIZADO_DSPACE" if approve_after else d_new.get("estado")}
 
 @router.post("/enrich/{item_id}", dependencies=[Depends(require_curator_or_admin)])
 async def enrich_item(
