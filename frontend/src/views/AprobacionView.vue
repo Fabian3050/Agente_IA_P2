@@ -628,13 +628,14 @@
         </div>
 
         <!-- Formulario -->
-        <form @submit.prevent="saveEditedMetadata" class="flex-1 overflow-y-auto min-h-0 p-5 sm:p-6 space-y-4">
+        <form @submit.prevent="saveEditedMetadata(true)" class="flex-1 overflow-y-auto min-h-0 p-5 sm:p-6 space-y-4">
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label class="text-xs font-semibold text-slate-700 block mb-1">DOI de la Publicación</label>
               <input
                 type="text"
                 v-model="editForm.doi"
+                :disabled="!canEditField('dc.identifier.doi')"
                 placeholder="Ej: 10.1016/j.example.2024.01.001"
                 class="w-full px-3 py-2 text-xs font-mono border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#00aea7]/20 focus:border-[#00aea7]"
               />
@@ -645,6 +646,7 @@
                 type="text"
                 list="oa-status-options"
                 v-model="editForm.derechos_acceso"
+                :disabled="!canEditField('dc.rights.accessRights')"
                 placeholder="Ej: Gold, Green, Hybrid, Bronze, Closed"
                 class="w-full px-3 py-2 text-xs border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#00aea7]/20 focus:border-[#00aea7]"
               />
@@ -662,6 +664,7 @@
             <label class="text-xs font-semibold text-slate-700 block mb-1">Resumen / Abstract Recuperado (dc.description.abstract)</label>
             <textarea
               v-model="editForm.abstract_enriquecido"
+                :disabled="!canEditField('dc.description.abstract')"
               rows="4"
               placeholder="Ingrese o corrija el resumen recuperado..."
               class="w-full px-3 py-2 text-xs border border-gray-200 rounded-lg leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#00aea7]/20 focus:border-[#00aea7]"
@@ -675,6 +678,7 @@
             </label>
             <textarea
               v-model="editForm.palabras_clave"
+                :disabled="!canEditField('dc.subject')"
               rows="2"
               placeholder="Ej: Inteligencia Artificial, Repositorios Institucionales, Ciencia Abierta"
               class="w-full px-3 py-2 text-xs border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#00aea7]/20 focus:border-[#00aea7]"
@@ -687,6 +691,7 @@
               <input
                 type="text"
                 v-model="editForm.licencia"
+                :disabled="!canEditField('dc.rights.uri')"
                 placeholder="Ej: CC-BY o URL de licencia"
                 class="w-full px-3 py-2 text-xs font-mono border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#00aea7]/20 focus:border-[#00aea7]"
               />
@@ -699,57 +704,34 @@
               <input
                 type="text"
                 v-model="editForm.fuente_financiamiento"
+                :disabled="!canEditField('dc.description.sponsorship')"
                 placeholder="Ej: ANID, FONDECYT"
                 class="w-full px-3 py-2 text-xs border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#00aea7]/20 focus:border-[#00aea7]"
               />
             </div>
           </div>
 
-          <!-- Clasificaciones del Modelo IA (Bloqueadas / Solo Lectura) -->
-          <div class="p-4 rounded-xl bg-slate-100/80 border border-slate-200 space-y-3">
-            <div class="flex items-center justify-between flex-wrap gap-2">
-              <div class="flex items-center gap-2">
-                <Lock :size="14" class="text-slate-600" />
-                <span class="text-xs font-bold text-slate-700">Clasificaciones Temáticas(Solo Lectura)</span>
-              </div>
-              <span class="px-2 py-0.5 text-[10px] font-semibold rounded bg-slate-200 text-slate-600">
-                Bloqueado para edición
-              </span>
-            </div>
-
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-3 cursor-not-allowed select-none">
-              <!-- Área OCDE Bloqueada -->
-              <div class="p-3 rounded-lg bg-purple-50/50 border border-purple-200/70 opacity-85 space-y-1.5">
-                <span class="text-[10px] font-bold text-purple-900 uppercase flex items-center gap-1">
-                  <Lock :size="10" /> Clasificación OCDE (IA)
-                </span>
-                <div v-if="toArray(editingRow.areaOcde).length > 0" class="flex flex-wrap gap-1.5">
-                  <span
-                    v-for="(ocde, idx) in toArray(editingRow.areaOcde)"
-                    :key="idx"
-                    class="px-2 py-0.5 bg-white/80 text-purple-800 border border-purple-200 rounded text-[11px] font-medium"
-                  >
-                    {{ ocde }}
-                  </span>
-                </div>
-                <p v-else class="text-[11px] text-slate-400 italic">Sin clasificación OCDE asignada.</p>
-              </div>
-
-              <!-- Área ODS Bloqueada -->
-              <div class="p-3 rounded-lg bg-emerald-50/50 border border-emerald-200/70 opacity-85 space-y-1.5">
-                <span class="text-[10px] font-bold text-emerald-900 uppercase flex items-center gap-1">
-                  <Lock :size="10" /> Objetivos ODS (IA)
-                </span>
-                <div v-if="toArray(editingRow.areaOds).length > 0" class="flex flex-wrap gap-1.5">
-                  <span
-                    v-for="(ods, idx) in toArray(editingRow.areaOds)"
-                    :key="idx"
-                    class="px-2 py-0.5 bg-white/80 text-emerald-800 border border-emerald-200 rounded text-[11px] font-medium"
-                  >
-                    {{ ods }}
-                  </span>
-                </div>
-                <p v-else class="text-[11px] text-slate-400 italic">Sin clasificación ODS asignada.</p>
+          <!-- Clasificaciones controladas -->
+          <div class="p-4 rounded-xl border border-slate-200 space-y-3">
+            <h4 class="text-xs font-bold text-slate-700">Clasificaciones temáticas</h4>
+            <p class="text-[11px] text-slate-500">Seleccione hasta dos códigos por clasificación, en orden de prioridad. Deje vacío si no corresponde.</p>
+            <p v-if="catalogLoading" class="text-xs text-slate-500">Cargando catálogo...</p>
+            <p v-if="catalogError" role="alert" class="text-xs text-red-600">{{ catalogError }} <button type="button" class="underline" @click="loadCatalog">Reintentar</button></p>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div v-for="scheme in ['OCDE', 'ODS'] as const" :key="scheme" class="space-y-2 p-3 rounded-lg border border-slate-200">
+                <p class="text-xs font-semibold text-slate-700">{{ scheme }}</p>
+                <template v-if="canEditField(scheme === 'OCDE' ? 'area_ocde' : 'area_ods')">
+                  <label v-for="idx in [0, 1]" :key="idx" class="block text-[11px] text-slate-600">
+                    Prioridad {{ idx + 1 }}
+                    <select v-model="categorySelection[scheme][idx]" :disabled="catalogLoading || !!catalogError"
+                      class="w-full mt-1 px-2 py-2 text-xs border border-gray-200 rounded-lg disabled:bg-slate-100">
+                      <option value="">Sin asignar</option>
+                      <option v-if="categorySelection[scheme][idx] && !categoryCatalog[scheme].some(c => c.code === categorySelection[scheme][idx])" :value="categorySelection[scheme][idx]">{{ categorySelection[scheme][idx] }} (valor anterior)</option>
+                      <option v-for="cat in categoryCatalog[scheme]" :key="cat.code" :value="cat.code">{{ cat.code }} — {{ cat.name }}</option>
+                    </select>
+                  </label>
+                </template>
+                <p v-else class="text-xs text-slate-500">Campo existente en DSpace o no editable. {{ toArray(scheme === 'OCDE' ? editingRow.areaOcde : editingRow.areaOds).join(' / ') }}</p>
               </div>
             </div>
           </div>
@@ -763,6 +745,8 @@
             >
               Cancelar
             </button>
+            <button type="button" :disabled="savingEdit" @click="saveEditedMetadata(false)"
+              class="px-4 py-2 text-xs font-semibold text-[#007e79] bg-white border border-[#00aea7] rounded-xl disabled:opacity-50">Guardar sin aprobar</button>
             <button
               type="submit"
               :disabled="savingEdit"
@@ -780,7 +764,7 @@
 
 <script setup lang="ts">
 import { ref, computed, watch, onMounted } from 'vue'
-import { Bot, RefreshCw, Download, X, ExternalLink, Search, Lock, Edit3, Check } from 'lucide-vue-next'
+import { Bot, RefreshCw, Download, X, ExternalLink, Search, Edit3, Check } from 'lucide-vue-next'
 import Card from '../components/common/Card.vue'
 import SectionHeader from '../components/common/SectionHeader.vue'
 import Pagination from '../components/common/Pagination.vue'
@@ -792,6 +776,21 @@ const decisions = ref<Record<string, string>>({})
 const comparingRow = ref<any | null>(null)
 const editingRow = ref<any | null>(null)
 const savingEdit = ref(false)
+type ClassificationScheme = 'OCDE' | 'ODS'
+const categoryCatalog = ref<Record<ClassificationScheme, Array<{code: string; name: string}>>>({ OCDE: [], ODS: [] })
+const categorySelection = ref<Record<ClassificationScheme, string[]>>({ OCDE: ['', ''], ODS: ['', ''] })
+const initialCategories = ref<Record<ClassificationScheme, string[]>>({ OCDE: [], ODS: [] })
+const catalogLoading = ref(false)
+const catalogError = ref('')
+const loadCatalog = async () => {
+  catalogLoading.value = true
+  catalogError.value = ''
+  try { categoryCatalog.value = await proposalService.getCurationCatalog() }
+  catch { catalogError.value = 'No fue posible cargar el catálogo. Puede guardar otros campos sin cambiar las clasificaciones.' }
+  finally { catalogLoading.value = false }
+}
+const canEditField = (field: string) => (editingRow.value?.editableFields || []).includes(field)
+const initialEditForm = ref<Record<string, string>>({})
 const editForm = ref({
   doi: '',
   abstract_enriquecido: '',
@@ -931,6 +930,8 @@ const loadRealData = async () => {
           palabrasClave: it.palabras_clave,
           areaOcde: it.area_ocde,
           areaOds: it.area_ods,
+          categoryCodes: it.category_codes || { OCDE: [], ODS: [] },
+          editableFields: it.editable_fields || [],
           financiamiento: it.fuente_financiamiento,
           derechosAcceso: it.derechos_acceso,
           licencia: it.licencia || recMeta.license || '',
@@ -959,7 +960,7 @@ const loadRealData = async () => {
         if (isBackendApproved) {
           const updDate = it.updated_at ? new Date(it.updated_at) : new Date()
           const auditKind = resolvedAuditMap.get(String(it.id))
-          const finalState = auditKind === 'editado' ? 'editado' : 'aprobado'
+          const finalState = it.is_edited_by_curator || auditKind === 'editado' ? 'editado' : 'aprobado'
           resolvedQueueHistory.push({
             registro: `#${String(it.id || '').substring(0, 8)}`,
             campo: campoLabel,
@@ -1140,62 +1141,48 @@ const openEditModal = (row: any) => {
     licencia: row.licencia || '',
     fuente_financiamiento: toArray(row.financiamiento).join(', ')
   }
+  initialEditForm.value = { ...editForm.value }
+  const ocde = toArray(row.categoryCodes?.OCDE)
+  const ods = toArray(row.categoryCodes?.ODS)
+  initialCategories.value = { OCDE: [...ocde], ODS: [...ods] }
+  categorySelection.value = { OCDE: [ocde[0] || '', ocde[1] || ''], ODS: [ods[0] || '', ods[1] || ''] }
+  void loadCatalog()
   const recordKey = String(row.id || row.uuid || '')
   if (recordKey) {
     proposalService.openQueueItem(recordKey).catch(() => {})
   }
 }
 
-const saveEditedMetadata = async () => {
+const saveEditedMetadata = async (approve: boolean) => {
   if (!editingRow.value) return
   const row = editingRow.value
   savingEdit.value = true
-  const recordKey = String(row.id || row.uuid || '')
 
   try {
-    const storedUser = authService.getStoredUser()
-    await proposalService.editQueueItem(row.id, {
-      doi: editForm.value.doi,
-      abstract_enriquecido: editForm.value.abstract_enriquecido,
-      palabras_clave: editForm.value.palabras_clave,
-      derechos_acceso: editForm.value.derechos_acceso,
-      licencia: editForm.value.licencia,
-      fuente_financiamiento: editForm.value.fuente_financiamiento,
-      approve: true,
-      user_id: storedUser?.id
-    })
-
-    // Actualizar objeto local
-    row.doi = editForm.value.doi
-    row.abstractEnriquecido = editForm.value.abstract_enriquecido
-    row.palabrasClave = toArray(editForm.value.palabras_clave.split(',').map(s => s.trim()).filter(Boolean))
-    row.derechosAcceso = editForm.value.derechos_acceso
-    row.licencia = editForm.value.licencia
-    row.financiamiento = toArray(editForm.value.fuente_financiamiento.split(',').map(s => s.trim()).filter(Boolean))
-    row.valor = editForm.value.abstract_enriquecido || (row.palabrasClave.length ? `Keywords: ${row.palabrasClave.join(', ')}` : row.valor)
-
-    decisions.value[recordKey] = 'editado'
-    countEditados.value++
-    countPendientes.value = Math.max(0, countPendientes.value - 1)
-    editingRow.value = null
-
-    setTimeout(() => {
-      const currentIdx = pendingList.value.findIndex(p => p.id === row.id)
-      if (currentIdx !== -1) {
-        const [edited] = pendingList.value.splice(currentIdx, 1)
-        delete decisions.value[recordKey]
-        history.value.unshift({
-          registro: edited.registro,
-          campo: edited.campo,
-          valor: edited.valor,
-          fuente: edited.fuente,
-          responsable: storedUser?.fullName || 'Curador VRIIC',
-          rol: storedUser?.role || 'Curador',
-          estado: 'editado',
-          fecha: 'Justo ahora'
-        })
+    const changes: Record<string, string | string[] | boolean> = { approve }
+    const fieldMap = {
+      doi: 'dc.identifier.doi', abstract_enriquecido: 'dc.description.abstract', palabras_clave: 'dc.subject',
+      derechos_acceso: 'dc.rights.accessRights', licencia: 'dc.rights.uri', fuente_financiamiento: 'dc.description.sponsorship'
+    } as const
+    for (const key of Object.keys(fieldMap) as Array<keyof typeof fieldMap>) {
+      if (canEditField(fieldMap[key]) && editForm.value[key] !== initialEditForm.value[key]) changes[key] = editForm.value[key]
+    }
+    for (const scheme of ['OCDE', 'ODS'] as const) {
+      const field = scheme === 'OCDE' ? 'area_ocde' : 'area_ods'
+      if (!canEditField(field)) continue
+      const selected = categorySelection.value[scheme].filter(Boolean)
+      if (JSON.stringify(selected) === JSON.stringify(initialCategories.value[scheme])) continue
+      if (catalogLoading.value || catalogError.value || new Set(selected).size !== selected.length || (categorySelection.value[scheme][1] && !categorySelection.value[scheme][0]) || selected.some(code => !categoryCatalog.value[scheme].some(c => c.code === code))) {
+        throw new Error(`Seleccione códigos válidos y distintos de ${scheme}, en orden de prioridad.`)
       }
-    }, 300)
+      changes[field] = selected
+    }
+    if (!approve && Object.keys(changes).length === 1) throw new Error("No hay cambios para guardar.")
+    await proposalService.editQueueItem(row.id, changes)
+    // Refresh from the authoritative proposal and state, including reconciled fields.
+    editingRow.value = null
+    await loadRealData()
+
   } catch (err: any) {
     alert(`Error al guardar los cambios del registro #${row.id}: ${err?.response?.data?.detail || err.message || err}`)
   } finally {

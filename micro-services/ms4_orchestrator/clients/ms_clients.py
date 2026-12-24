@@ -47,6 +47,20 @@ class MS1Client:
 
 
 class MS2Client:
+    async def get_categories(self, scheme: str) -> List[Dict[str, str]]:
+        async with httpx.AsyncClient(follow_redirects=False, trust_env=False, timeout=10.0) as client:
+            resp = await client.get(f"{MS2_URL.rstrip('/')}/categories", params={"scheme": scheme},
+                                    headers=service_headers("ms2"))
+            resp.raise_for_status()
+            rows = resp.json()
+            if not isinstance(rows, list) or not rows or any(
+                not isinstance(r, dict) or r.get("scheme") != scheme or
+                not isinstance(r.get("code"), str) or not isinstance(r.get("name"), str)
+                for r in rows
+            ):
+                raise ValueError("Catálogo de clasificación no disponible")
+            return rows
+
     async def classify(
         self,
         item_id: uuid.UUID,

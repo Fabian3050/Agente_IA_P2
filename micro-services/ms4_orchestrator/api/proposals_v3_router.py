@@ -51,7 +51,7 @@ class DetectMissingBatchRequest(BaseModel):
 class CurationDecisionRequest(BaseModel):
     user_id: Optional[uuid.UUID] = None  # legacy; never used for authorization
     decision: str = Field(description="'Aprobar', 'Rechazar' o 'Editar'")
-    edited_fields: Optional[Dict[str, str]] = Field(default=None, description="Diccionario {campo: nuevo_valor}")
+    edited_fields: Optional[Dict[str, str | list[str]]] = Field(default=None, description="Diccionario {campo: nuevo_valor}")
     rejection_reason: Optional[str] = Field(default=None, description="Motivo en caso de rechazo")
     dspace_live_last_modified: Optional[datetime] = Field(default=None, description="Timestamp actual de DSpace para verificar concurrencia")
 

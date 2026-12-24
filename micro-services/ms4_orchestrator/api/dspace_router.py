@@ -999,6 +999,23 @@ def requeue_item(
 
     return {"status": "REQUEUED", "id": str(target_prop.id), "estado": "PENDIENTE"}
 
+@router.get("/notifications")
+def notifications(limit: int = Query(20, ge=1, le=50), db: Session = Depends(get_db),
+                  claims: dict = Depends(require_any_authenticated)):
+    from services.operational_notifications import list_operational_notifications
+    return list_operational_notifications(db, claims, limit)
+
+
+@router.get("/curation-catalog", dependencies=[Depends(require_curator_or_admin)])
+async def curation_catalog():
+    """Authenticated proxy; MS2 remains internal and its credentials never reach the browser."""
+    client = MS4Orchestrator().ms2
+    try:
+        return {scheme: await client.get_categories(scheme) for scheme in ("OCDE", "ODS")}
+    except Exception:
+        raise HTTPException(503, "No se pudo consultar el catálogo de clasificación.")
+
+
 @router.patch("/enrichment-queue/{item_id}", dependencies=[Depends(require_curator_or_admin)])
 async def edit_queue_item(
     item_id: str,
@@ -1008,7 +1025,7 @@ async def edit_queue_item(
 ):
     """
     Edita los metadatos recuperados de un ítem enriquecido antes de aprobarlo.
-    Las clasificaciones del modelo de IA (area_ocde, area_ods) están bloqueadas y no pueden modificarse.
+    Las clasificaciones se editan mediante códigos del catálogo controlado de MS2.
     """
     item = find_proposal_by_identifier(db, item_id)
     if not item:
@@ -1017,11 +1034,11 @@ async def edit_queue_item(
     mapping = {"doi": "dc.identifier.doi", "abstract_enriquecido": "dc.description.abstract",
                "valor": "dc.description.abstract", "palabras_clave": "dc.subject",
                "derechos_acceso": "dc.rights.accessRights", "licencia": "dc.rights.uri",
-               "fuente_financiamiento": "dc.description.sponsorship"}
+               "fuente_financiamiento": "dc.description.sponsorship", "area_ocde": "area_ocde", "area_ods": "area_ods"}
     fields = {mapping[k]: v for k, v in payload.items() if k in mapping}
-    if "area_ocde" in payload or "area_ods" in payload:
-        raise HTTPException(status_code=422, detail="Las clasificaciones no son editables mediante este endpoint.")
     approve_after = payload.get("approve", True)
+    if not isinstance(approve_after, bool):
+        raise HTTPException(422, "approve debe ser booleano.")
     decision = "Editar" if approve_after else "Guardar"
     result = await MS4Orchestrator().apply_curation(db, item, claims["sub"], decision, edited_fields=fields,
         **await live_curation_snapshot(db, item, decision))

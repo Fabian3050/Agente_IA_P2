@@ -8,7 +8,7 @@
     <div class="flex items-center gap-3 relative">
       <!-- Notification Bell -->
       <button
-        @click="showNotifications = !showNotifications"
+        @click="toggleNotifications"
         class="relative p-2 rounded-lg hover:bg-gray-50 transition-colors cursor-pointer"
         title="Ver notificaciones y alertas del sistema"
       >
@@ -25,13 +25,15 @@
           <span class="text-xs font-semibold text-[#1a2332]">Notificaciones del sistema</span>
           <span class="text-[10px] text-[#00aea7] font-medium cursor-pointer" @click="showNotifications = false">Cerrar</span>
         </div>
-        <div v-if="notifications.length === 0" class="py-4 text-center text-xs text-gray-400">
-          No hay notificaciones ni eventos pendientes.
+        <div v-if="notificationError" role="alert" class="py-4 text-center text-xs text-gray-400">
+          No se pudieron actualizar los avisos. <button class="underline" @click="refreshNotifications">Reintentar</button>
         </div>
-        <div v-else class="space-y-3">
+        <div v-else-if="notificationsLoading && notifications.length === 0" class="py-4 text-center text-xs text-gray-400">Consultando avisos...</div>
+        <div v-else-if="notifications.length === 0" class="py-4 text-center text-xs text-gray-400">No hay avisos de los últimos 7 días.</div>
+        <div v-else class="space-y-3 max-h-96 overflow-y-auto">
           <div
-            v-for="(n, idx) in notifications"
-            :key="idx"
+            v-for="n in notifications"
+            :key="n.id"
             class="flex items-start gap-2 text-xs"
           >
             <span
@@ -76,9 +78,9 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { Bell, LogOut } from 'lucide-vue-next'
-import { auditService } from '../../services/auditService'
+import { proposalService } from '../../services/proposalService'
 import type { Page, User } from '../../types'
 
 const props = defineProps<{
@@ -100,20 +102,39 @@ const userInitials = computed(() => {
   return name.slice(0, 2).toUpperCase()
 })
 
-const notifications = ref<{ text: string; time: string; color: string }[]>([])
-
-onMounted(async () => {
+const notifications = ref<{ id: string; text: string; time: string; color: string }[]>([])
+const notificationsLoading = ref(false)
+const notificationError = ref(false)
+let generation = 0
+let timer: ReturnType<typeof setInterval> | undefined
+const refreshNotifications = async () => {
+  if (!props.user || notificationsLoading.value) return
+  const request = ++generation
+  notificationsLoading.value = true
   try {
-    const logs = await auditService.getAuditLogs(5)
-    notifications.value = (logs || []).slice(0, 5).map(l => ({
-      text: `${l.action}${l.item_id ? ` · Ítem ${l.item_id}` : ''}${l.user_name ? ` (${l.user_name})` : ''}`,
-      time: l.timestamp ? new Date(l.timestamp).toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' }) : 'Reciente',
-      color: l.action.includes('REJECT') ? '#d32f2f' : l.action.includes('APPROV') ? '#00aea7' : '#1565C0'
-    }))
+    const rows = await proposalService.getNotifications()
+    if (request !== generation) return
+    notifications.value = rows.map(row => ({ id: row.id, text: row.message,
+      time: new Date(row.timestamp).toLocaleString('es-CL', { dateStyle: 'short', timeStyle: 'short' }),
+      color: row.level === 'error' ? '#d32f2f' : row.level === 'warning' ? '#F57C00' : row.level === 'success' ? '#00aea7' : '#1565C0' }))
+    notificationError.value = false
   } catch {
-    notifications.value = []
-  }
+    if (request === generation) { notifications.value = []; notificationError.value = true }
+  } finally { if (request === generation) notificationsLoading.value = false }
+}
+const toggleNotifications = () => {
+  showNotifications.value = !showNotifications.value
+  if (showNotifications.value) void refreshNotifications()
+}
+watch(() => [props.user?.id, props.user?.role], () => {
+  generation++
+  notifications.value = []
+  notificationError.value = false
+  notificationsLoading.value = false
+  void refreshNotifications()
 })
+onMounted(() => { void refreshNotifications(); timer = setInterval(refreshNotifications, 30000) })
+onBeforeUnmount(() => { generation++; if (timer) clearInterval(timer) })
 
 const meta: Record<Page, { title: string; desc: string }> = {
   dashboard: { title: 'Dashboard', desc: 'Estadísticas generales del sistema de enriquecimiento de metadatos.' },

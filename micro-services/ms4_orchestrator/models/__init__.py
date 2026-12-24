@@ -364,7 +364,7 @@ class DetectItemRequest(BaseModel):
 class CurateDecisionRequest(BaseModel):
     user_id: Optional[uuid.UUID] = None
     decision: str = Field(description="'Aprobar', 'Rechazar' o 'Editar'")
-    edited_fields: Optional[Dict[str, str]] = None
+    edited_fields: Optional[Dict[str, str | list[str]]] = None
     rejection_reason: Optional[str] = Field(default=None, max_length=4000)
     dspace_live_last_modified: Optional[datetime] = None
     dspace_live_fields: Optional[Dict[str, Optional[str]]] = None

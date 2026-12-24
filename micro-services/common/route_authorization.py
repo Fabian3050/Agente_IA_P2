@@ -97,6 +97,7 @@ PATCH /auth/users/{user_id}/status
 GET /dspace/enrichment-queue
 GET /dspace/enrichment-queue/stats
 GET /dspace/dashboard-stats
+GET /dspace/notifications
 GET /dspace/validation-records
 POST /dspace/validation-records/{item_id}/validate
 """),
@@ -119,6 +120,7 @@ POST /dspace/enrichment-queue/{item_id}/reject
 POST /dspace/enrichment-queue/{item_id}/open
 POST /dspace/enrichment-queue/{item_id}/requeue
 PATCH /dspace/enrichment-queue/{item_id}
+GET /dspace/curation-catalog
 GET /dspace/enrichment-queue/export-csv/preview
 POST /dspace/enrichment-queue/export-csv
 POST /dspace/enrich/{item_id}

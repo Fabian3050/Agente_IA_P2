@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from models import (
     DSpaceItem, EnrichmentProposal, ProposalStatusHistory,
     Status, ProposalStatus, FieldProposal, ProposalFunding,
-    ItemCategory, Job, DSpaceSyncLog, OutboxEvent
+    ItemCategory, CategoryCatalog, Job, DSpaceSyncLog, OutboxEvent
 )
 from clients.ms_clients import MS1Client, MS2Client, MS3Client
 from common.messaging import publish_event
@@ -711,19 +711,21 @@ class MS4Orchestrator:
         item: EnrichmentProposal,
         user_id: uuid.UUID,
         decision: str,
-        edited_fields: Optional[Dict[str, str]] = None,
+        edited_fields: Optional[Dict[str, Any]] = None,
         rejection_reason: Optional[str] = None,
         dspace_live_last_modified: Optional[datetime] = None,
         dspace_live_fields: Optional[Dict[str, Optional[str]]] = None,
     ) -> Dict[str, Any]:
         item = lock_proposal(db, item)
+        if decision == "Rechazar" and edited_fields:
+            raise InvalidStateTransitionError("El rechazo no admite ediciones.")
         if decision == "Rechazar":
             require_state(item, ProposalStatus.COINCIDENCIA_DUDOSA, ProposalStatus.EN_REVISION, ProposalStatus.APROBADA)
         elif decision in ("Aprobar", "Editar", "Guardar"):
             require_state(item, ProposalStatus.EN_REVISION)
         else:
             raise InvalidStateTransitionError("Decisión de curaduría desconocida.")
-        if edited_fields and set(edited_fields) - {"dc.identifier.doi", "dc.description.abstract", "dc.subject", "dc.rights.accessRights", "dc.rights.uri", "dc.description.sponsorship"}:
+        if edited_fields and set(edited_fields) - {"dc.identifier.doi", "dc.description.abstract", "dc.subject", "dc.rights.accessRights", "dc.rights.uri", "dc.description.sponsorship", "area_ocde", "area_ods"}:
             raise InvalidStateTransitionError("Campo no editable por curaduría.")
         dspace_item = item.dspace_item
         # All HTTP approval/edit paths supply fresh DSpace fields; internal unit tests may
@@ -733,11 +735,48 @@ class MS4Orchestrator:
                 if _normalize_field_value(dspace_live_fields.get(name)):
                     raise InvalidStateTransitionError("No se puede editar un campo ya presente en DSpace.")
 
+        # Validate every requested edit before any mutation, including related rows.
+        from fastapi import HTTPException
+        current_fields = {fp.field_name: fp for fp in item.field_proposals}
+        validated_categories = {}
+        for name, value in (edited_fields or {}).items():
+            fp = current_fields.get(name)
+            if fp and (fp.field_status in ("Invalidado", "Cargado", "Rechazado") or _normalize_field_value(fp.original_dspace_value)):
+                raise InvalidStateTransitionError("Campo no editable: ya existe, fue invalidado o cargado.")
+            if name in ("area_ocde", "area_ods"):
+                # Only codes from the same catalogs the LLM uses. Empty list means abstention.
+                codes = value if isinstance(value, list) else [x.strip() for x in value.split("||") if x.strip()] if isinstance(value, str) else None
+                if codes is None or len(codes) > 2 or any(not isinstance(c, str) or not c.strip() for c in codes) or len(set(codes)) != len(codes):
+                    raise HTTPException(422, "Seleccione hasta dos códigos diferentes por clasificación.")
+                scheme = "OCDE" if name == "area_ocde" else "ODS"
+                if codes:
+                    try:
+                        catalog = {r["code"]: r["name"] for r in await self.ms2.get_categories(scheme)}
+                    except Exception:
+                        raise HTTPException(503, "Catálogo de clasificación no disponible; vuelva a intentar.")
+                    if any(code not in catalog for code in codes):
+                        raise HTTPException(422, "Código de clasificación fuera del catálogo oficial del sistema.")
+                    validated_categories[name] = [(code, catalog[code]) for code in codes]
+                else:
+                    validated_categories[name] = []
+            elif not isinstance(value, (str, list)) or (isinstance(value, list) and any(not isinstance(v, str) for v in value)):
+                raise HTTPException(422, "Formato de metadato no válido.")
+            elif name not in ("dc.subject", "dc.description.sponsorship") and not isinstance(value, str):
+                raise HTTPException(422, "El campo requiere un valor de texto.")
+        previous_categories = get_proposal_categories_by_scheme(db, item)
+        previous_funding = " || ".join(f.funding_agency for f in item.fundings if f.funding_agency)
         prev_data = self._get_field_map(item)
         prev_by_field = {
             fp.field_name: (fp.final_value if fp.final_value is not None else fp.proposed_value)
             for fp in (item.field_proposals or [])
         }
+
+        for name, scheme in (("area_ocde", "OCDE"), ("area_ods", "ODS")):
+            if not _normalize_field_value(prev_by_field.get(name)) and previous_categories[scheme]:
+                prev_by_field[name] = " || ".join(previous_categories[scheme])
+        if not _normalize_field_value(prev_by_field.get("dc.description.sponsorship")) and previous_funding:
+            prev_by_field["dc.description.sponsorship"] = previous_funding
+        prev_data.update({name: value for name, value in prev_by_field.items() if value is not None})
 
         if decision == "Rechazar":
             self._transition_status(db, item, ProposalStatus.RECHAZADA, "Decision_rechazo")
@@ -773,47 +812,52 @@ class MS4Orchestrator:
         edited_fp_names = set()
         if edited_fields:
             for f_name, new_val in edited_fields.items():
-                if f_name in ("dc.description.sponsorship", "fuente_financiamiento"):
-                    db.query(ProposalFunding).filter(ProposalFunding.id_proposal == item.id).delete(synchronize_session=False)
-                    agencies = new_val if isinstance(new_val, list) else [x.strip() for x in str(new_val or "").replace("||", ",").split(",") if x.strip()]
-                    for ag in agencies:
-                        db.add(ProposalFunding(
-                            id_proposal=item.id,
-                            funding_agency=str(ag)[:255],
-                            source="Curador",
-                            is_approved=True,
-                            is_edited_by_curator=True,
-                        ))
-                    continue
-                if f_name in ("area_ocde", "area_ods"):
-                    scheme = "OCDE" if f_name == "area_ocde" else "ODS"
-                    vals = new_val if isinstance(new_val, list) else [x.strip() for x in str(new_val or "").replace("||", ",").split(",") if x.strip()]
-                    upsert_item_categories(db, item.id, scheme, vals, origin="Curador")
-                    continue
-
                 edited_fp_names.add(f_name)
-                val_str = " || ".join(str(x) for x in new_val) if isinstance(new_val, list) else (str(new_val).strip() if new_val is not None else "")
-                fp = (
-                    db.query(FieldProposal)
-                    .filter(FieldProposal.id_proposal == item.id, FieldProposal.field_name == f_name)
-                    .first()
-                )
+                fp = current_fields.get(f_name)
+                if f_name == "dc.description.sponsorship":
+                    agencies = new_val if isinstance(new_val, list) else [x.strip() for x in new_val.replace("||", ",").split(",") if x.strip()]
+                    agencies = list(dict.fromkeys(a.strip() for a in agencies if a.strip()))
+                    if any(len(a) > 255 for a in agencies):
+                        raise HTTPException(422, "Nombre de financiador demasiado extenso.")
+                    previous = {f.funding_agency: f for f in item.fundings}
+                    for old in list(item.fundings):
+                        if old.funding_agency not in agencies:
+                            db.delete(old)
+                    for ag in agencies:
+                        if ag not in previous:
+                            db.add(ProposalFunding(id_proposal=item.id, funding_agency=ag,
+                                source="Curador", is_approved=False, is_edited_by_curator=True))
+                    val_str = " || ".join(agencies)
+                    db.flush()
+                    db.expire(item, ["fundings"])
+                elif f_name in validated_categories:
+                    scheme = "OCDE" if f_name == "area_ocde" else "ODS"
+                    rows = validated_categories[f_name]
+                    for assignment in list(item.categories):
+                        cat = db.get(CategoryCatalog, assignment.id_category)
+                        if cat and cat.scheme == scheme:
+                            db.delete(assignment)
+                    db.flush()
+                    db.expire(item, ["categories"])
+                    # No confidence attributed to a human selection; canonical labels are server-owned.
+                    upsert_item_categories(db, item.id, scheme,
+                        [{"code": code, "name": name} for code, name in rows], origin="Curador")
+                    val_str = " || ".join(f"{code} {name}" for code, name in rows)
+                    db.flush()
+                    db.expire(item, ["categories"])
+                else:
+                    val_str = " || ".join(x.strip() for x in new_val if x.strip()) if isinstance(new_val, list) else new_val.strip()
                 if fp:
-                    if fp.field_status in ("Invalidado", "Cargado", "Rechazado") or _normalize_field_value(fp.original_dspace_value):
-                        raise InvalidStateTransitionError("Campo no editable: ya existe, fue invalidado o cargado.")
+                    if fp.proposed_value is None and prev_by_field.get(f_name) is not None:
+                        fp.proposed_value = prev_by_field[f_name]
                     fp.final_value = val_str
                     fp.is_edited_by_curator = True
                     fp.field_status = "Editado"
                 else:
-                    db.add(FieldProposal(
-                        id_proposal=item.id,
-                        field_name=f_name,
-                        proposed_value=val_str,
-                        final_value=val_str,
-                        source="Curador",
-                        field_status="Editado",
-                        is_edited_by_curator=True,
-                    ))
+                    db.add(FieldProposal(id_proposal=item.id, field_name=f_name,
+                        proposed_value=prev_by_field.get(f_name), final_value=val_str,
+                        source="LLM" if f_name in validated_categories and prev_by_field.get(f_name) else "Curador",
+                        field_status="Editado", is_edited_by_curator=True))
 
         db.flush()
         db.refresh(item)
@@ -826,6 +870,7 @@ class MS4Orchestrator:
                         {"field": fp.field_name, "value": fp.final_value}, field_proposal_id=fp.id)
             self._enqueue_audit_outbox(db, user_id, item.id, "Editar", prev_data, self._get_field_map(item))
             db.commit()
+            await self.process_outbox_events(db)
             return {"result": "EDITADA"}
 
         for pf in (item.fundings or []):

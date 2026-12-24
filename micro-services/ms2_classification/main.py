@@ -81,12 +81,16 @@ async def get_model_info():
 
 
 @app.get("/categories")
-def list_categories(
-    scheme: str = Query("OCDE", description="'OCDE' o 'ODS'"),
-    db: Session = Depends(get_db)
-):
-    """Consulta el catálogo oficial parametrizado de categorías."""
-    return db.query(Category).filter(Category.scheme == scheme).all()
+def list_categories(scheme: str = Query("OCDE", pattern="^(OCDE|ODS)$")):
+    """Complete controlled catalog, including categories never selected by the LLM."""
+    from services.ocde_service import get_ocde_areas
+    from services.ods_service import get_ods_areas
+    if scheme == "OCDE":
+        rows = {r["id_disciplina"]: r["nombre_disciplina"] for r in get_ocde_areas()
+                if r["id_disciplina"] and r["nombre_disciplina"]}
+    else:
+        rows = {r["codigo"]: r["area"] for r in get_ods_areas() if r["codigo"]}
+    return [{"code": code, "name": name, "scheme": scheme} for code, name in rows.items()]
 
 
 @app.post("/classify", response_model=ClassificationResultResponse)

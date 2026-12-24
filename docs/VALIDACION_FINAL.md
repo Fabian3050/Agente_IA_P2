@@ -43,7 +43,7 @@ Base: «Levantamiento de requerimientos actualizado», versión propuesta del 17
 | RF-18 | E | scope_publications, autoría ORCID/Person y comprobación vigente previa a validación; comprobar cuentas y autorías DSpace reales. |
 | RF-19 | I | /approve /reject /curate, rol curador; pruebas RBAC y conflicto. |
 | RF-20 | I | Mismas rutas para Admin; backend controla permisos. |
-| RF-21 | P | PATCH/curate permite modificar DOI, resumen, palabras clave, derechos, licencia, financiación faltantes; OCDE/ODS no son editables por diseño actual. Ratificar alcance o agregar edición controlada de clasificaciones. |
+| RF-21 | I | PATCH/curate incluye edición de OCDE/ODS mediante códigos del catálogo de MS2, hasta 2 por esquema, guardado sin aprobar, procedencia y auditoría por campo, protección de originales y cambios externos. Prueba de aceptación UI pendiente. |
 | RF-22 | I | 10 estados formales y Job Fallido, transición por origen/evento; FIN-02 y matriz de prueba. |
 | RF-23 | I | CandidateMatch.query_result, Job.last_error y Coincidencia_dudosa; UI validación. |
 | RF-24 | I | requeue nueva versión para terminales y presupuesto nuevo de reintentos para fallidos; FIN-01. |
@@ -59,7 +59,7 @@ Base: «Levantamiento de requerimientos actualizado», versión propuesta del 17
 | RF-34 | I | campaign/status y estados de cola, progreso y persistencia de ejecución. |
 | RF-35 | I | Actividad reciente en Dashboard Admin vía MS3 y vista de auditoría; panel oculto para Curador/Académico y backend aplica RBAC. |
 | RF-36 | I | ValidacionView, AprobacionView y contadores por rol de propuestas pendientes; notificaciones en interfaz, no push/correo. |
-| RF-37 | P | Error de jobs/estado campaña y mensajes UI; falta prueba integral de presentación por rol de cada evento relevante. |
+| RF-37 | I | /dspace/notifications y campana con actualización periódica; errores de jobs/fuentes, transiciones y campañas, autoría vigente para Académicos, sin exponer auditoría ni excepciones. Prueba de aceptación UI pendiente. |
 | RF-38 | I | Campaña manual como única acción global visible, /campaign/start. |
 | RF-39 | I | /enrich/{id}, /enrich-by-uuid/{uuid}; ejecución individual. |
 | RF-40 | I | Campaña y enrich-next con límites; lista por ID y procesamiento secuencial. |

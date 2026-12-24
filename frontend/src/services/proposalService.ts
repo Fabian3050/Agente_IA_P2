@@ -112,6 +112,16 @@ export const proposalService = {
     return res.data
   },
 
+  async getCurationCatalog(): Promise<Record<'OCDE' | 'ODS', Array<{code: string; name: string}>>> {
+    const res = await ms4Client.get('/dspace/curation-catalog', { timeout: 25000 })
+    return res.data
+  },
+
+  async getNotifications(): Promise<Array<{ id: string; timestamp: string; level: string; message: string }>> {
+    const res = await ms4Client.get('/dspace/notifications', { params: { limit: 20 }, timeout: 15000 })
+    return res.data
+  },
+
   async editQueueItem(id: number | string, data: any): Promise<any> {
     const res = await ms4Client.patch(`/dspace/enrichment-queue/${id}`, data)
     return res.data

@@ -664,6 +664,17 @@ def upsert_item_categories(
         ))
 
 
+def get_proposal_category_codes(db: Session, proposal: EnrichmentProposal) -> Dict[str, List[str]]:
+    """Ordered current selections, not inferred by parsing display labels."""
+    out = {"OCDE": [], "ODS": []}
+    rows = (db.query(ItemCategory, CategoryCatalog).join(CategoryCatalog, ItemCategory.id_category == CategoryCatalog.id)
+            .filter(ItemCategory.id_proposal == proposal.id).order_by(ItemCategory.priority_order).all())
+    for assignment, cat in rows:
+        if cat.scheme in out and cat.code not in out[cat.scheme]:
+            out[cat.scheme].append(cat.code)
+    return out
+
+
 def get_proposal_categories_by_scheme(
     db: Optional[Session],
     proposal: EnrichmentProposal,
@@ -777,10 +788,15 @@ def proposal_to_queue_dict(proposal: EnrichmentProposal) -> Dict[str, Any]:
         "estado": v4_to_ui_estado(proposal),
         "estado_v4": proposal.status.name if proposal.status else None,
         "fuente_enriquecimiento": ", ".join(sources) if sources else meta_rec.get("best_source"),
-        "abstract_enriquecido": abs_fp.final_value or abs_fp.proposed_value if abs_fp else None,
+        "abstract_enriquecido": val("dc.description.abstract"),
+        "is_edited_by_curator": any(fp.is_edited_by_curator for fp in proposal.field_proposals),
         "batch_filename": next((log.batch_filename for log in sorted(proposal.sync_logs, key=lambda l: l.synced_at, reverse=True) if log.sync_type == "Export_CSV"), None),
         "resumen_original": orig("dc.description.abstract"),
         "original_fields": {k: orig(k) for k in DSPACE_RECONCILABLE_FIELDS},
+        "editable_fields": [k for k in ("dc.identifier.doi", *TARGET_FIELDS, "dc.rights.uri")
+                            if not _normalize_field_value(orig(k)) and
+                            (k not in fmap or fmap[k].field_status not in ("Invalidado", "Cargado", "Rechazado"))],
+        "category_codes": get_proposal_category_codes(object_session(proposal), proposal) if object_session(proposal) else {"OCDE": [], "ODS": []},
         "completeness_fields": completeness_fields(proposal),
         "palabras_clave": kw,
         "fuente_financiamiento": fund_list or None,

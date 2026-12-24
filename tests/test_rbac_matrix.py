@@ -180,6 +180,33 @@ class TestRBACMatrix(unittest.TestCase):
         with self.ms3_client() as client:
             check(client, "ms3")
 
+    def test_rf37_operational_notifications_scoped_and_without_audit(self):
+        self.db.add_all([
+            _ms4_models.Job(id_proposal=self.prop_a.id, stage="Recuperacion", source="Crossref", status="Fallido", last_error="private diagnostic A"),
+            _ms4_models.Job(id_proposal=self.prop_b.id, stage="Clasificacion", status="Reintentando", last_error="private diagnostic B"),
+            _ms4_models.ProposalStatusHistory(id_proposal=self.prop_a.id, to_status_id=self.prop_a.id_status, trigger_event="Match_dudoso"),
+            _ms4_models.CampaignRun(status="COMPLETED", config={}, progress={"failed_count": 1, "last_error": "private campaign diagnostic"}),
+        ])
+        self.db.commit()
+        endpoint = "/dspace/notifications"
+        self.assertEqual(self.client_ms4.get(endpoint).status_code, 401)
+        for h in (self.h_admin, self.h_curator):
+            r = self.client_ms4.get(endpoint, headers=h)
+            self.assertEqual(r.status_code, 200)
+            self.assertIn("Pub A", r.text)
+            self.assertIn("Pub B", r.text)
+            self.assertIn("Campaña finalizada", r.text)
+            self.assertNotIn("private", r.text)
+            self.assertTrue(any(n["level"] == "error" for n in r.json()))
+        r = self.client_ms4.get(endpoint, headers=self.h_acad_a)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Pub A", r.text)
+        self.assertNotIn("Pub B", r.text)
+        self.assertNotIn("Campaña", r.text)
+        self.assertNotIn("private", r.text)
+        self.assertEqual(self.client_ms4.get(endpoint + "?limit=1", headers=self.h_admin).json().__len__(), 1)
+        self.assertEqual(self.client_ms4.get("/dspace/curation-catalog", headers=self.h_acad_a).status_code, 403)
+
     def test_seg05_all_academic_reads_use_same_author_index(self):
         for headers, expected in ((self.h_acad_a, self.prop_a.id), (self.h_acad_b, self.prop_b.id)):
             with self.subTest(proposal=expected):

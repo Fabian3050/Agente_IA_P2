@@ -737,6 +737,56 @@ class TestIntegrationV3(unittest.TestCase):
         self.assertIn("job_id", pub_payload)
         self.assertEqual(len(pub_payload["source_jobs"]), 5)
 
+    def test_rf21_edit_controlled_categories_save_and_approve(self):
+        adapter = import_service_module("ms4_orchestrator", "services.proposal_adapter")
+        _, prop = self._create_proposal("rf21-edit", ProposalStatus.EN_REVISION, title="Curación")
+        adapter.upsert_item_categories(self.db, prop.id, "OCDE", [{"code": "1.01.01", "name": "Mathematics"}])
+        adapter.upsert_item_categories(self.db, prop.id, "ODS", [{"code": "9", "name": "Industria"}])
+        self.db.add(_ms4_models.ProposalFunding(id_proposal=prop.id, funding_agency="Original", source="Crossref"))
+        self.db.commit()
+        catalog = [{"code": "1.02.01", "name": "Computer sciences", "scheme": "OCDE"},
+                   {"code": "1.02.02", "name": "Information science", "scheme": "OCDE"}]
+        actor = uuid.uuid4()
+        with patch.object(self.orchestrator.ms2, "get_categories", new_callable=AsyncMock, return_value=catalog), \
+                patch.object(self.orchestrator.ms3, "record_audit", new_callable=AsyncMock, return_value={}):
+            result = asyncio.run(self.orchestrator.apply_curation(self.db, prop, actor, "Guardar",
+                edited_fields={"area_ocde": ["1.02.02", "1.02.01"], "area_ods": [],
+                               "dc.description.sponsorship": "ANID"}, dspace_live_fields={}))
+            self.assertEqual(result["result"], "EDITADA")
+            self.db.refresh(prop)
+            self.assertEqual(prop.status.name, ProposalStatus.EN_REVISION)
+            current = adapter.get_proposal_category_codes(self.db, prop)
+            self.assertEqual(current, {"OCDE": ["1.02.02", "1.02.01"], "ODS": []})
+            self.assertTrue(all(c.origin == "Curador" and c.confidence_score is None and not c.is_approved for c in prop.categories))
+            fields = {f.field_name: f for f in prop.field_proposals}
+            self.assertIn("Mathematics", fields["area_ocde"].proposed_value)
+            self.assertEqual(fields["area_ods"].final_value, "")
+            self.assertEqual(fields["dc.description.sponsorship"].final_value, "ANID")
+            self.assertEqual([f.funding_agency for f in prop.fundings], ["ANID"])
+            edits = [e.payload for e in self.db.query(_ms4_models.OutboxEvent).all() if e.payload.get("action") == "Editar"]
+            self.assertTrue(any(e.get("field_proposal_id") and e["new_value"].get("field") == "area_ocde" and e["user_id"] == str(actor) for e in edits))
+            self.assertEqual(asyncio.run(self.orchestrator.apply_curation(self.db, prop, actor, "Aprobar", dspace_live_fields={}))['result'], "APROBADA")
+        row = self.orchestrator.csv_row(prop)
+        self.assertEqual(row[adapter.OCDE_DSPACE_FIELD], "1.02.02 Information science || 1.02.01 Computer sciences")
+        self.assertNotIn(adapter.ODS_DSPACE_FIELD, row)
+        self.assertEqual(row["dc.description.sponsorship"], "ANID")
+
+    def test_rf21_rejects_invalid_duplicate_or_live_existing_classifications(self):
+        from fastapi import HTTPException
+        adapter = import_service_module("ms4_orchestrator", "services.proposal_adapter")
+        _, prop = self._create_proposal("rf21-invalid", ProposalStatus.EN_REVISION)
+        adapter.upsert_item_categories(self.db, prop.id, "OCDE", [{"code": "1.01.01", "name": "Mathematics"}])
+        self.db.commit()
+        for codes in (["inventado"], ["1.01.01", "1.01.01"], ["1.01.01", "2", "3"]):
+            with patch.object(self.orchestrator.ms2, "get_categories", new_callable=AsyncMock, return_value=[{"code": "1.01.01", "name": "Mathematics"}]), self.assertRaises(HTTPException) as err:
+                asyncio.run(self.orchestrator.apply_curation(self.db, prop, uuid.uuid4(), "Guardar", {"area_ocde": codes}, dspace_live_fields={}))
+            self.assertEqual(err.exception.status_code, 422)
+            self.db.rollback()
+        with self.assertRaises(adapter.InvalidStateTransitionError):
+            asyncio.run(self.orchestrator.apply_curation(self.db, prop, uuid.uuid4(), "Guardar", {"area_ocde": []}, dspace_live_fields={"area_ocde": "Existe"}))
+        self.db.rollback()
+        self.assertEqual(adapter.get_proposal_category_codes(self.db, prop)["OCDE"], ["1.01.01"])
+
     def test_3nf_categories_funding_audit_per_field_and_reprocess_exclusions(self):
         import asyncio
         from unittest.mock import AsyncMock, patch
