@@ -72,6 +72,19 @@ class TestCampaignService(unittest.TestCase):
             self.assertTrue(self.manager.is_running)
             self.assertEqual(self.manager.trigger_type, "MANUAL")
 
+    def test_fin_scheduled_campaign_scans_even_with_backlog(self):
+        import asyncio
+        db = mock.MagicMock()
+        query = db.query.return_value.join.return_value.filter.return_value
+        query.count.return_value = 5
+        query.order_by.return_value.all.return_value = []
+        dspace = mock.MagicMock()
+        dspace.count_missing_metadata_optimized = mock.AsyncMock()
+        with mock.patch.object(_cs, "SessionLocal", return_value=db), \
+             mock.patch.object(_cs, "DSpaceService", return_value=dspace):
+            asyncio.run(self.manager._execute_campaign_pipeline(auto_harvest=True, is_scheduled=True))
+        dspace.count_missing_metadata_optimized.assert_awaited_once()
+
     def test_fin_campaign_checkpoint_restores_after_restart(self):
         from sqlalchemy.orm import sessionmaker
         from tests.test_utils import create_sqlite_test_engine

@@ -11,10 +11,10 @@ Base: «Levantamiento de requerimientos actualizado», versión propuesta del 17
 | FIN-03 | Curaduría lee DSpace sin caché; aprobación exige campos nuevos exportables; revalidación de todo campo cargado, sin cierre ante conflicto; CSV agrupados y verificación por lote. | test_fin_approval*, test_fin_recheck*, test_csv*, test_reconcile*; prueba importación real pendiente. |
 | FIN-04 | Cada fuente DOI debe superar el umbral y no contradecir DOI; match dudoso presenta solo mejor fuente; procedencia por palabra clave y financiación, derechos/licencia/versión. | test_fin_doi_consolidation*, test_observacion5_matching |
 | FIN-05 | Solicitud RabbitMQ persistida junto a jobs vía OutboxEvent; reentrega con misma clave y control de respuestas tardías, expiración a 30 min; continuación clasificación. | test_fin_outbox_retry*, prueba broker real y reinicio pendiente. |
-| FIN-06 | Escaneo anual incluso con cola existente, zona America/Santiago, CampaignRun persistente y restauración de ejecución no terminada, solo año completado sin fallas; procesa IDs y checkpoint por registro. | test_fin_campaign_checkpoint*, pruebas de campaña; ensayo real de reinicio pendiente. |
+| FIN-06 | Escaneo anual incluso con cola existente, zona America/Santiago, CampaignRun persistente y restauración de ejecución no terminada, solo año completado sin fallas; procesa IDs y checkpoint por registro. | test_fin_campaign_checkpoint*, test_fin_scheduled_campaign_scans_even_with_backlog; ensayo real de reinicio pendiente. |
 | FIN-07 | Variables de entorno de umbrales, modelo Ollama (archivo docker-compose.final.yml); no se inventa el score faltante ni se interpreta como confianza del LLM. | test_observacion5_matching, build Vue. Calibración pendiente. |
 | FIN-08 | Última propuesta por publicación; seis campos, conjuntos separados de original/propuesto/aprobado/verificado, financiación, período de consulta y persistencia del historial en volumen. | test_fin_completeness_union*, test_candidate_selection_ranking. Completitud de cola no extrapolable al repositorio. |
-| FIN-09 | Lectura de cola por páginas de 200, sin truncamiento de 1000; reproceso informa errores; verificación de lote por IDs registrados y continúa ante fallos individuales. | Build Vue; ensayo con >1000 registros y DSpace simulado/real pendiente. |
+| FIN-09 | Lectura de cola por páginas de 200, sin truncamiento de 1000; reproceso informa errores; verificación de lote por IDs registrados y continúa ante fallos individuales. | Build Vue; test_fin_verify_large_batch_continues_after_individual_failure (1001 registros, una falla individual simulada); ensayo real pendiente. |
 | FIN-10 | Regresiones anteriores más suite RBAC, JWT, OIDC, SQL y build automatizado. | Ejecutar workflow Security regression y conservar resultados del commit. |
 
 ## Requerimientos funcionales
@@ -54,10 +54,10 @@ Base: «Levantamiento de requerimientos actualizado», versión propuesta del 17
 | RF-29 | I | conjuntos original/proposed/approved/verified del FIN-08; el aumento real necesita carga comprobada. |
 | RF-30 | I | ProposalStatusHistory, versiones, FieldProposal, DSpaceSyncLog, Outbox y AuditLog. |
 | RF-31 | E | Escaneo guarda total_revisados; dashboard muestra snapshot; confirmar universo de publicaciones DSpace y fecha de escaneo. |
-| RF-32 | P | Dashboard cuenta últimas propuestas con campos faltantes originales/verificados; no equivale a censo actualizado de todo DSpace si escaneo incompleto o cambios externos. |
+| RF-32 | E | Escaneo registra publicaciones con al menos uno de seis campos objetivo faltantes, completitud y fecha. Dashboard distingue censo del último escaneo y cola; validar contra DSpace real. |
 | RF-33 | I | Reportes cuentan últimas versiones por publicación y distinguen propuestas, aprobación, verificación. |
 | RF-34 | I | campaign/status y estados de cola, progreso y persistencia de ejecución. |
-| RF-35 | I | Actividad reciente de auditoría disponible para Admin vía MS3; no exponer auditoría al Curador. |
+| RF-35 | I | Actividad reciente en Dashboard Admin vía MS3 y vista de auditoría; panel oculto para Curador/Académico y backend aplica RBAC. |
 | RF-36 | I | ValidacionView, AprobacionView y contadores por rol de propuestas pendientes; notificaciones en interfaz, no push/correo. |
 | RF-37 | P | Error de jobs/estado campaña y mensajes UI; falta prueba integral de presentación por rol de cada evento relevante. |
 | RF-38 | I | Campaña manual como única acción global visible, /campaign/start. |

@@ -165,6 +165,34 @@ class TestIntegrationV3(unittest.TestCase):
         self.orchestrator.handle_retrieval_response(self.db, {**original, "outcome": "COINCIDENCIA_DUDOSA"})
         self.assertEqual(prop.status.name, ProposalStatus.EN_CLASIFICACION)
 
+    def test_fin_verify_large_batch_continues_after_individual_failure(self):
+        # More than the former UI limit: each original log is checked server-side.
+        st = self.orchestrator.get_status_by_name(self.db, ProposalStatus.EXPORTADA)
+        items = [DSpaceItem(id=uuid.uuid4(), uuid_dspace=str(uuid.uuid4())) for _ in range(1001)]
+        proposals = [EnrichmentProposal(id=uuid.uuid4(), id_dspace_item=item.id,
+                     id_status=st.id, is_active=True, proposal_number=1) for item in items]
+        self.db.add_all(items)
+        self.db.flush()
+        self.db.add_all(proposals)
+        self.db.flush()
+        self.db.add_all([DSpaceSyncLog(id_proposal=prop.id, batch_filename="batch_large.csv",
+                                       sync_type="Export_CSV") for prop in proposals])
+        self.db.commit()
+        ms4 = import_service_module("ms4_orchestrator", "main")
+        svc = import_service_module("ms4_orchestrator", "services.dspace_service")
+        def verify(db, pid, **kwargs):
+            if pid == proposals[0].id:
+                raise RuntimeError("simulated unavailable item")
+            return {"result": "CERRADA"}
+        with patch.object(svc, "live_export_checker", new_callable=AsyncMock,
+                          return_value=lambda uid: {"fields": {}}), \
+             patch.object(ms4.orchestrator, "mark_as_loaded", side_effect=verify) as mock_verify:
+            result = asyncio.run(ms4.verify_batch("batch_large.csv", self.db))
+        self.assertEqual(mock_verify.call_count, 1001)
+        self.assertEqual(result["total"], 1001)
+        self.assertEqual(result["closed"], 1000)
+        self.assertEqual(sum(r["result"] == "ERROR_VERIFICACION" for r in result["results"]), 1)
+
     def test_fin_state_event_matrix(self):
         pa = import_service_module("ms4_orchestrator", "services.proposal_adapter")
         for origin in ProposalStatus.ALL:

@@ -173,12 +173,13 @@ class AnnualCampaignManager:
                 )
             )
         else:
-            # Fallback seguro: hilo dedicado con su propio loop
+            # Capturar la corrutina antes de iniciar el hilo.
+            execute = self._execute_campaign_pipeline
             def run_in_dedicated_thread():
                 new_loop = asyncio.new_event_loop()
                 asyncio.set_event_loop(new_loop)
                 new_loop.run_until_complete(
-                    self._execute_campaign_pipeline(
+                    execute(
                         classify_with_ai=classify_with_ai,
                         auto_harvest=auto_harvest,
                         batch_size=batch_size,
@@ -427,6 +428,8 @@ class AnnualCampaignManager:
             self.completed_at = datetime.utcnow().isoformat()
             try:
                 self._checkpoint()
+            except Exception:
+                logger.exception("No se pudo persistir el checkpoint de finalización")
             finally:
                 db.close()
 
@@ -437,7 +440,10 @@ class AnnualCampaignManager:
         y activa la campaña autónoma si no se ha ejecutado ese año.
         """
         logger.info(f"[CampaignScheduler] Vigilancia activa. Próxima fecha objetivo: Mes {ANNUAL_CAMPAIGN_MONTH}, Día {ANNUAL_CAMPAIGN_DAY}, {ANNUAL_CAMPAIGN_HOUR:02d}:00 hrs.")
-        self.restore_campaign()
+        try:
+            self.restore_campaign()
+        except Exception:
+            logger.exception("No se pudo restaurar el checkpoint de campaña")
         while True:
             try:
                 await asyncio.sleep(ANNUAL_CAMPAIGN_CHECK_INTERVAL_SECONDS)

@@ -232,10 +232,11 @@ def _normalize_field_value(val: Any) -> str:
     if val is None:
         return ""
     if isinstance(val, (list, tuple)):
-        parts = [str(x).strip() for x in val if str(x).strip()]
+        parts = [_normalize_field_value(x) for x in val if x is not None]
+        parts = [x for x in parts if x]
         return " || ".join(sorted(parts))
     s = str(val).strip()
-    if not s or s.lower() in ("none", "null", "[]"):
+    if not s or s.lower() in ("none", "null", "[]", "no disponible", "sin resumen", "[no abstract available]", "undefined"):
         return ""
     if s.startswith("["):
         try:
@@ -351,7 +352,7 @@ def reconcile_proposal_with_dspace(
     all_loaded = bool(reconcilable_fps) and all(fp.field_status == "Cargado" for fp in reconcilable_fps)
     partial_loaded = bool(loaded_fields) and any(fp.field_status in ("Aprobado", "Editado") for fp in reconcilable_fps)
 
-    if all_invalidated or (current_status == ProposalStatus.EXPORTADA and invalidated_fields and not any(fp.field_status in ("Aprobado", "Editado") for fp in reconcilable_fps)) :
+    if all_invalidated or (current_status == ProposalStatus.EXPORTADA and any(fp.field_status == "Invalidado" for fp in reconcilable_fps) and not any(fp.field_status in ("Aprobado", "Editado") for fp in reconcilable_fps)):
         transition_proposal(db, proposal, ProposalStatus.INVALIDADA, "Reconciliacion_todos_invalidados")
         proposal.csv_expires_at = None
         return {"status": "INVALIDATED_ALL", "invalidated_fields": invalidated_fields, "loaded_fields": loaded_fields}
@@ -827,6 +828,8 @@ def save_metrics_snapshot(resultado_metricas: Dict[str, Any]) -> Dict[str, Any]:
         "total_revisados": resultado_metricas.get("total_revisados", 0),
         "total_valid_resource_types": resultado_metricas.get("total_valid_resource_types", 0),
         "total_candidatos_detectados": resultado_metricas.get("total_candidatos_detectados"),
+        "total_objetivo_incompletos": resultado_metricas.get("total_objetivo_incompletos"),
+        "completitud_objetivo": resultado_metricas.get("completitud_objetivo"),
         "total_sin_title": resultado_metricas.get("total_sin_title", 0),
         "total_sin_abstract": resultado_metricas.get("total_sin_abstract", 0),
         "total_no_abstract_disponible": resultado_metricas.get("total_no_abstract_disponible", 0),

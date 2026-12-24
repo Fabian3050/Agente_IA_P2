@@ -682,9 +682,10 @@ class DSpaceService:
                     values = [str(v["value"]) for v in raw_values if v.get("value")]
                     if values:
                         original_fields[context_key] = " || ".join(values) if context_key == "dc.title.alternative" else values[0]
-                if not original_fields["area_ocde"]:
+                from services.proposal_adapter import _normalize_field_value
+                if not _normalize_field_value(original_fields["area_ocde"]):
                     falencias.append("SIN_OCDE")
-                if not original_fields["area_ods"]:
+                if not _normalize_field_value(original_fields["area_ods"]):
                     falencias.append("SIN_ODS")
                 # Si le falta cualquiera de los metadatos analizados, es candidato para enriquecimiento
                 if falencias:
@@ -739,11 +740,12 @@ class DSpaceService:
         total_uuids_sin_doi_ni_abstract.extend(uuids_sin_doi_ni_abstract0)
         total_candidatos_enriquecimiento.extend(cand_pag0)
 
+        scan_failed = False
         if total_pages > 1:
             semaphore = asyncio.Semaphore(max_concurrent)
 
             async def fetch_and_process_page(page_num):
-                nonlocal author_scan_failed
+                nonlocal author_scan_failed, scan_failed
                 async with semaphore:
                     try:
                         print(f"Consultando página {page_num}/{total_pages - 1}...")
@@ -751,6 +753,7 @@ class DSpaceService:
                         collect_author_identities(resultado.get("items"))
                         return procesar_items(resultado.get("items", []))
                     except Exception as e:
+                        scan_failed = True
                         if refresh_authors:
                             author_scan_failed = True
                         print(f"Error procesando página {page_num}: {e}")
@@ -788,6 +791,16 @@ class DSpaceService:
                 total_uuids_sin_doi_ni_abstract.extend(uuids_sin_doi_ni_abstract_pag)
                 total_candidatos_enriquecimiento.extend(cand_pag)
 
+        if scan_failed:
+            raise RuntimeError("Escaneo incompleto: no se guardarán métricas parciales.")
+        from services.proposal_adapter import TARGET_FIELDS, _normalize_field_value
+        missing_counts = [
+            sum(not _normalize_field_value((candidate.get("original_fields") or {}).get(name)) for name in TARGET_FIELDS)
+            for candidate in total_candidatos_enriquecimiento
+        ]
+        total_objetivo_incompletos = sum(n > 0 for n in missing_counts)
+        completitud_objetivo = (round(100 * (6 * total_valid_resource_types - sum(missing_counts)) /
+                                     (6 * total_valid_resource_types), 2) if total_valid_resource_types else None)
         total_elements = page_info.get("totalElements")
         if total_elements is not None:
             total_revisados = total_elements
@@ -810,6 +823,8 @@ class DSpaceService:
             "uuids_sin_abstract_con_doi": total_uuids_sin_abstract_con_doi,
             "uuids_sin_doi_ni_abstract": total_uuids_sin_doi_ni_abstract,
             "total_candidatos_detectados": len(total_candidatos_enriquecimiento),
+            "total_objetivo_incompletos": total_objetivo_incompletos,
+            "completitud_objetivo": completitud_objetivo,
             "candidatos_enriquecimiento": total_candidatos_enriquecimiento,
         }
 

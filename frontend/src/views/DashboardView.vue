@@ -20,6 +20,9 @@
         </button>
       </div>
 
+      <p v-if="!isAcademico && !loading" class="mb-3 text-xs text-slate-500">
+        {{ scanDate ? `Último escaneo DSpace: ${scanDate}; las cifras del repositorio corresponden a esa fecha.` : 'Sin escaneo institucional disponible; se muestran los registros de la cola local.' }}
+      </p>
       <!-- KPIs -->
       <div class="grid grid-cols-2 xl:grid-cols-3 gap-4 mb-6">
         <Card v-for="kpi in kpis" :key="kpi.label" customClass="p-4">
@@ -116,7 +119,7 @@
     </div>
 
     <!-- Recent Activity Panel -->
-    <aside class="w-72 flex-shrink-0 overflow-y-auto hidden lg:block">
+    <aside v-if="isAdmin" class="w-72 flex-shrink-0 overflow-y-auto hidden lg:block">
       <Card customClass="p-4 h-full">
         <div class="flex items-center justify-between mb-4">
           <h3 class="text-sm font-semibold text-[#1a2332]">Actividad reciente</h3>
@@ -141,7 +144,7 @@
             v-else-if="recentActivity.length === 0"
             class="py-8 text-center text-xs text-[#6b7a90]"
           >
-            No hay actividad reciente registrada en la base de datos.
+            No hay actividad reciente disponible.
           </div>
           <template v-else>
             <div
@@ -186,6 +189,7 @@ import {
 import Card from '../components/common/Card.vue'
 import SectionHeader from '../components/common/SectionHeader.vue'
 import { proposalService } from '../services/proposalService'
+import { auditService } from '../services/auditService'
 import type { Page } from '../types'
 
 const props = defineProps<{
@@ -193,6 +197,7 @@ const props = defineProps<{
 }>()
 
 const isAcademico = computed(() => props.user?.role === 'Academico')
+const isAdmin = computed(() => ['Admin', 'Administrador'].includes(props.user?.role || ''))
 
 const emit = defineEmits<{
   (e: 'nav', page: Page): void
@@ -204,6 +209,8 @@ const registrosIncompletos = ref(0)
 const metadatosEnriquecidos = ref(0)
 const pendientesValidacion = ref(0)
 const porcentajeCompletitud = ref(0)
+const scanDate = ref('')
+const censusAvailable = ref(false)
 const tiempoPromedio = ref('--')
 
 const donutData = ref([
@@ -235,9 +242,9 @@ const kpis = computed(() => {
     ]
   }
   return [
-    { label: 'Total registros monitoreados', value: totalMonitoreados.value.toLocaleString('es-CL'), icon: Database, color: '#1565C0', bg: '#e3f2fd' },
-    { label: 'Registros incompletos', value: registrosIncompletos.value.toLocaleString('es-CL'), icon: AlertCircle, color: '#F57C00', bg: '#fff3e0' },
-    { label: 'Metadatos enriquecidos', value: metadatosEnriquecidos.value.toLocaleString('es-CL'), icon: CheckCircle, color: '#00aea7', bg: '#e0f7f6' },
+    { label: scanDate.value ? 'Publicaciones en último escaneo' : 'Publicaciones en cola', value: totalMonitoreados.value.toLocaleString('es-CL'), icon: Database, color: '#1565C0', bg: '#e3f2fd' },
+    { label: censusAvailable.value ? 'Publicaciones incompletas (escaneo)' : 'Incompletas (cola)', value: registrosIncompletos.value.toLocaleString('es-CL'), icon: AlertCircle, color: '#F57C00', bg: '#fff3e0' },
+    { label: 'Publicaciones con propuestas', value: metadatosEnriquecidos.value.toLocaleString('es-CL'), icon: CheckCircle, color: '#00aea7', bg: '#e0f7f6' },
     { label: 'Pendientes de validación', value: pendientesValidacion.value.toLocaleString('es-CL'), icon: Clock, color: '#7B1FA2', bg: '#f3e5f5' },
     { label: 'Completitud verificada (cola)', value: `${porcentajeCompletitud.value}%`, icon: TrendingUp, color: '#2E7D32', bg: '#e8f5e9', progress: porcentajeCompletitud.value },
     { label: 'Tiempo prom. por registro', value: tiempoPromedio.value, icon: Zap, color: '#E53935', bg: '#ffebee' },
@@ -277,6 +284,8 @@ onMounted(async () => {
         pendientesValidacion.value = stats.pendientes_validacion || 0
         metadatosEnriquecidos.value = stats.por_estado?.ENRIQUECIDO || 0
       } else {
+        scanDate.value = stats.fecha_escaneo ? new Date(stats.fecha_escaneo + (stats.fecha_escaneo.endsWith('Z') ? '' : 'Z')).toLocaleString('es-CL') : ''
+        censusAvailable.value = stats.registros_incompletos_ambito === 'Escaneo de DSpace'
         totalMonitoreados.value = stats.total_repositorio ?? stats.total_monitoreados ?? 0
         registrosIncompletos.value = stats.registros_incompletos || 0
         metadatosEnriquecidos.value = stats.metadatos_enriquecidos || 0
@@ -291,8 +300,9 @@ onMounted(async () => {
       if (Array.isArray(stats.bar_data) && stats.bar_data.length > 0) {
         barData.value = stats.bar_data
       }
-      if (Array.isArray(stats.recent_activity) && stats.recent_activity.length > 0) {
-        recentActivity.value = stats.recent_activity.map((log: any) => {
+      if (isAdmin.value) {
+        const logs = await auditService.getAuditLogs(10)
+        recentActivity.value = logs.map((log: any) => {
           const d = new Date(log.timestamp)
           const dateStr = d.toLocaleDateString('es-CL', { day: '2-digit', month: 'short' })
           const timeStr = d.toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' })

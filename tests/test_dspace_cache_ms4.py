@@ -215,6 +215,7 @@ class TestDSpaceCacheMS4(unittest.IsolatedAsyncioTestCase):
         mock_query = MagicMock()
         mock_db.query.return_value = mock_query
         mock_query.join.return_value = mock_query
+        mock_query.options.return_value = mock_query
         mock_query.filter.return_value = mock_query
         mock_query.order_by.return_value = mock_query
         mock_query.offset.return_value = mock_query
@@ -272,6 +273,7 @@ class TestDSpaceCacheMS4(unittest.IsolatedAsyncioTestCase):
                     "doi": "10.1000/solar123",
                     "abstract": "No disponible",
                     "keywords": ["Solar"],
+                    "all_metadata": {"dc.subject": [{"value": "Solar"}]},
                     "funding": [],
                     "rights": None,
                     "license": None,
@@ -290,6 +292,8 @@ class TestDSpaceCacheMS4(unittest.IsolatedAsyncioTestCase):
         res = await service.count_missing_metadata_optimized(save_to_db=False, use_cache=True)
         self.assertGreaterEqual(res["total_candidatos_detectados"], 1)
         self.assertEqual(res["total_sin_financiamiento"], 1)
+        self.assertEqual(res["total_objetivo_incompletos"], 1)
+        self.assertEqual(res["completitud_objetivo"], 16.67)
         
         # Encontrar candidato
         candidato = next(c for c in res["candidatos_enriquecimiento"] if c["dspace_uuid"] == "uuid-item-multi")
