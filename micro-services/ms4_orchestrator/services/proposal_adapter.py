@@ -4,6 +4,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional
 from sqlalchemy.orm import Session, object_session
+from common.metadata_values import TARGET_FIELDS, normalize_field_value as _normalize_field_value
 
 from models import (
     DSpaceItem, EnrichmentProposal, ProposalStatusHistory,
@@ -226,27 +227,6 @@ DSPACE_RECONCILABLE_FIELDS = {
     "cris.concept",
 }
 
-
-def _normalize_field_value(val: Any) -> str:
-    """Normaliza None/[]/espacios/separadores de listas para comparar DSpace-CRIS vs FieldProposal."""
-    if val is None:
-        return ""
-    if isinstance(val, (list, tuple)):
-        parts = [_normalize_field_value(x) for x in val if x is not None]
-        parts = [x for x in parts if x]
-        return " || ".join(sorted(parts))
-    s = str(val).strip()
-    if not s or s.lower() in ("none", "null", "[]", "no disponible", "sin resumen", "[no abstract available]", "undefined"):
-        return ""
-    if s.startswith("["):
-        try:
-            return _normalize_field_value(json.loads(s))
-        except (ValueError, TypeError):
-            pass
-    if "||" in s:
-        parts = [p.strip() for p in s.split("||") if p.strip()]
-        return " || ".join(sorted(parts))
-    return s
 
 
 def parse_dspace_live_result(raw: Any) -> tuple[Optional[datetime], Optional[Dict[str, Optional[str]]]]:
@@ -722,8 +702,6 @@ def get_proposal_categories_by_scheme(
     return out
 
 
-TARGET_FIELDS = ("dc.description.abstract", "dc.subject", "dc.rights.accessRights",
-                 "dc.description.sponsorship", "area_ocde", "area_ods")
 
 def completeness_fields(proposal):
     """Independent original/proposed/approved/last verified sets; never count rejected data."""

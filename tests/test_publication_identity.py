@@ -123,7 +123,8 @@ class TestFreshInstitutionalAuthorship(unittest.IsolatedAsyncioTestCase):
             Path(__file__).resolve().parents[1] / "micro-services" / "ms4_orchestrator"
             / "services" / "dspace_service.py",
         )
-        with patch.dict(sys.modules, {
+        micro_services = str(Path(__file__).resolve().parents[1] / "micro-services")
+        with patch.object(sys, "path", [micro_services, *sys.path]), patch.dict(sys.modules, {
             "clients.dspace_auth_client": stub,
             "services.publication_identity": identity,
         }):

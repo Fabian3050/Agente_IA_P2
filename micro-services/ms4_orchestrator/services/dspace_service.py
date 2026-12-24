@@ -5,6 +5,7 @@ from clients.dspace_auth_client import DSpaceAuthClient
 import asyncio
 from datetime import datetime
 import httpx
+from common.metadata_values import TARGET_FIELDS, normalize_field_value
 from services.publication_identity import (
     extract_author_identities, normalize_person_id, extract_person_orcid, build_person_orcid_map,
 )
@@ -682,11 +683,18 @@ class DSpaceService:
                     values = [str(v["value"]) for v in raw_values if v.get("value")]
                     if values:
                         original_fields[context_key] = " || ".join(values) if context_key == "dc.title.alternative" else values[0]
-                from services.proposal_adapter import _normalize_field_value
-                if not _normalize_field_value(original_fields["area_ocde"]):
-                    falencias.append("SIN_OCDE")
-                if not _normalize_field_value(original_fields["area_ods"]):
-                    falencias.append("SIN_ODS")
+                # Use the same canonical definition for candidate selection and census.
+                target_gaps = {
+                    "dc.description.abstract": "SIN_ABSTRACT", "dc.subject": "SIN_PALABRAS_CLAVE",
+                    "dc.rights.accessRights": "SIN_DERECHOS_ACCESO",
+                    "dc.description.sponsorship": "SIN_FINANCIAMIENTO",
+                    "area_ocde": "SIN_OCDE", "area_ods": "SIN_ODS",
+                }
+                for key, gap in target_gaps.items():
+                    if not normalize_field_value(original_fields[key]) and gap not in falencias:
+                        if gap == "SIN_ABSTRACT" and any("ABSTRACT" in f for f in falencias):
+                            continue
+                        falencias.append(gap)
                 # Si le falta cualquiera de los metadatos analizados, es candidato para enriquecimiento
                 if falencias:
                     candidatos_pag.append({
@@ -793,9 +801,8 @@ class DSpaceService:
 
         if scan_failed:
             raise RuntimeError("Escaneo incompleto: no se guardarán métricas parciales.")
-        from services.proposal_adapter import TARGET_FIELDS, _normalize_field_value
         missing_counts = [
-            sum(not _normalize_field_value((candidate.get("original_fields") or {}).get(name)) for name in TARGET_FIELDS)
+            sum(not normalize_field_value((candidate.get("original_fields") or {}).get(name)) for name in TARGET_FIELDS)
             for candidate in total_candidatos_enriquecimiento
         ]
         total_objetivo_incompletos = sum(n > 0 for n in missing_counts)
