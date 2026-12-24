@@ -203,7 +203,7 @@ const totalMonitoreados = ref(0)
 const registrosIncompletos = ref(0)
 const metadatosEnriquecidos = ref(0)
 const pendientesValidacion = ref(0)
-const porcentajeCompletitud = ref(100)
+const porcentajeCompletitud = ref(0)
 const tiempoPromedio = ref('--')
 
 const donutData = ref([
@@ -239,7 +239,7 @@ const kpis = computed(() => {
     { label: 'Registros incompletos', value: registrosIncompletos.value.toLocaleString('es-CL'), icon: AlertCircle, color: '#F57C00', bg: '#fff3e0' },
     { label: 'Metadatos enriquecidos', value: metadatosEnriquecidos.value.toLocaleString('es-CL'), icon: CheckCircle, color: '#00aea7', bg: '#e0f7f6' },
     { label: 'Pendientes de validación', value: pendientesValidacion.value.toLocaleString('es-CL'), icon: Clock, color: '#7B1FA2', bg: '#f3e5f5' },
-    { label: 'Porcentaje de completitud', value: `${porcentajeCompletitud.value}%`, icon: TrendingUp, color: '#2E7D32', bg: '#e8f5e9', progress: porcentajeCompletitud.value },
+    { label: 'Completitud verificada (cola)', value: `${porcentajeCompletitud.value}%`, icon: TrendingUp, color: '#2E7D32', bg: '#e8f5e9', progress: porcentajeCompletitud.value },
     { label: 'Tiempo prom. por registro', value: tiempoPromedio.value, icon: Zap, color: '#E53935', bg: '#ffebee' },
   ]
 })
@@ -277,11 +277,11 @@ onMounted(async () => {
         pendientesValidacion.value = stats.pendientes_validacion || 0
         metadatosEnriquecidos.value = stats.por_estado?.ENRIQUECIDO || 0
       } else {
-        totalMonitoreados.value = stats.total_monitoreados || 0
+        totalMonitoreados.value = stats.total_repositorio ?? stats.total_monitoreados ?? 0
         registrosIncompletos.value = stats.registros_incompletos || 0
         metadatosEnriquecidos.value = stats.metadatos_enriquecidos || 0
         pendientesValidacion.value = stats.pendientes_validacion || 0
-        porcentajeCompletitud.value = stats.porcentaje_completitud ?? 100
+        porcentajeCompletitud.value = stats.porcentaje_completitud ?? 0
         tiempoPromedio.value = stats.tiempo_promedio || '--'
       }
 

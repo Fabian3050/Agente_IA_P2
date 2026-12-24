@@ -88,6 +88,9 @@ class MS1RetrievalWorker:
                     return cand
             return None
 
+        def normalized_doi(value):
+            return str(value or "").strip().lower().removeprefix("https://doi.org/").removeprefix("http://doi.org/").removeprefix("doi:").strip()
+
         has_doi = bool(doi and doi.strip())
         doi_clean = doi.strip() if has_doi else None
 
@@ -159,7 +162,10 @@ class MS1RetrievalWorker:
                             score, _ = score_candidate(dspace_titles, author, year, meta)
                         else:
                             score = 0.0
-                        if not has_doi and score < TAU_DUBIOUS:
+                        if has_doi and normalized_doi(meta.doi) and normalized_doi(meta.doi) != normalized_doi(doi_clean):
+                            score = 0.0
+                            query_result = "descartada"
+                        elif not has_doi and score < TAU_DUBIOUS:
                             query_result = "descartada"
                         else:
                             query_result = "exitosa"
@@ -208,7 +214,15 @@ class MS1RetrievalWorker:
                 outcome = "ALTA_COINCIDENCIA"
             else:
                 outcome = "SIN_DATOS"
-            cluster_results = results_by_source
+            # Each contributor must independently meet the DOI threshold. For a doubtful
+            # match, show only the best candidate for human review; never mix articles.
+            if outcome == "ALTA_COINCIDENCIA":
+                cluster_results = {src: meta for src, meta in results_by_source.items()
+                                   if meta and match_scores.get(src, 0) >= TAU_DOI}
+            elif outcome == "COINCIDENCIA_DUDOSA":
+                cluster_results = {best_source: results_by_source[best_source]}
+            else:
+                cluster_results = {}
         else:
             outcome, winning_cluster, max_score = resolve_multi_source_candidates(
                 scored_candidates,
@@ -226,6 +240,8 @@ class MS1RetrievalWorker:
             else:
                 best_source = None
 
+        if query_statuses and all(status in ("fallida", "deshabilitada", "excluida") for status in query_statuses.values()) and "fallida" in query_statuses.values():
+            outcome = "ERROR"
         consolidated = self._consolidate(cluster_results, doi_clean, match_scores) if cluster_results else {}
 
         return {
@@ -302,6 +318,7 @@ class MS1RetrievalWorker:
 
         # Palabras clave del autor (filtrando fuentes descartadas por bajo score)
         author_kws = set()
+        keyword_sources = {}
         ranked_kws_sources = self._rank_sources(
             results_by_source,
             scores,
@@ -314,6 +331,7 @@ class MS1RetrievalWorker:
                 for k in kws:
                     if k and len(k.strip()) > 2:
                         author_kws.add(k.strip())
+                        keyword_sources.setdefault(k.strip(), []).append(s)
 
         # Conceptos automáticos algorítmicos (OpenAlex, sólo si tiene confianza suficiente)
         automated_concepts = set()
@@ -366,6 +384,7 @@ class MS1RetrievalWorker:
                         "agency": ag,
                         "funding_id": fid,
                         "grant_number": gr,
+                        "source": s,
                     })
                     if funding_agency is None:
                         funding_agency = ag
@@ -376,6 +395,7 @@ class MS1RetrievalWorker:
         oa_status = None
         license_val = None
         version_type = None
+        oa_source = license_source = version_source = None
         ranked_oa_sources = self._rank_sources(
             results_by_source,
             scores,
@@ -384,9 +404,12 @@ class MS1RetrievalWorker:
         for s in ranked_oa_sources:
             meta = results_by_source.get(s)
             if meta and (getattr(meta, "oa_status", None) or getattr(meta, "license", None) or getattr(meta, "version_type", None)):
-                oa_status = oa_status or getattr(meta, "oa_status", None)
-                license_val = license_val or getattr(meta, "license", None)
-                version_type = version_type or getattr(meta, "version_type", None)
+                if not oa_status and getattr(meta, "oa_status", None):
+                    oa_status, oa_source = meta.oa_status, s
+                if not license_val and getattr(meta, "license", None):
+                    license_val, license_source = meta.license, s
+                if not version_type and getattr(meta, "version_type", None):
+                    version_type, version_source = meta.version_type, s
 
         # DOI: si no se proporcionó uno original, se prioriza el DOI de la fuente con mayor match_score
         final_doi = best_doi
@@ -406,6 +429,9 @@ class MS1RetrievalWorker:
             "doi": final_doi,
             "abstract": abstract,
             "abstract_source": abstract_source,
+            "keyword_sources": keyword_sources,
+            "sources": [s for s, meta in results_by_source.items() if meta],
+            "oa_source": oa_source, "license_source": license_source, "version_source": version_source,
             "author_keywords": ", ".join(sorted(author_kws)) if author_kws else None,
             "automated_concepts": ", ".join(sorted(automated_concepts)) if automated_concepts else None,
             "funding_agency": funding_agency,

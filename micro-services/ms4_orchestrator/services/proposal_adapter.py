@@ -11,7 +11,7 @@ from models import (
     ItemCategory, CategoryCatalog, Job, DSpaceSyncLog
 )
 
-METRICS_HISTORY_FILE = "/tmp/dspace_metrics_history.json"
+METRICS_HISTORY_FILE = os.getenv("METRICS_HISTORY_FILE", os.path.join(os.environ["DSPACE_CACHE_DIR"], "metrics_history.json") if os.getenv("DSPACE_CACHE_DIR") else "/tmp/dspace_metrics_history.json")
 
 V4_TO_UI_ESTADO = {
     ProposalStatus.DETECTADA: "PENDIENTE",
@@ -144,6 +144,44 @@ EVENT_TARGETS = {
 }
 
 
+# An event is lawful only from the business stage that emits it.
+_EVENT_ORIGINS = {
+    "Inicio_recuperacion": {"Detectada", "En_recuperacion"},
+    "Despacho_RabbitMQ_MS1": {"Detectada", "En_recuperacion"},
+    "Inicio_enriquecimiento": {"Detectada", "En_recuperacion"},
+    "Inicio_clasificacion_MS2": {"En_recuperacion", "En_clasificacion", "Coincidencia_dudosa"},
+    "MS1_consolidado": {"En_recuperacion"},
+    "MS1_coincidencia_dudosa": {"En_recuperacion"},
+    "Match_dudoso": {"En_recuperacion"},
+    "MS1_DESCARTADA": {"En_recuperacion"},
+    "MS1_SIN_DATOS": {"En_recuperacion"},
+    "MS1_ERROR": {"En_recuperacion"},
+    "MS1_error_max_reintentos": {"En_recuperacion"},
+    "MS2_error_max_reintentos": {"En_clasificacion"},
+    "Max_reintentos": {"En_recuperacion", "En_clasificacion"},
+    "MS2_clasificado": {"En_clasificacion"},
+    "Enriquecido_para_revision": {"En_recuperacion", "En_clasificacion"},
+    "Sin_datos_revision_manual": {"En_clasificacion"},
+    "Validacion_manual": {"Coincidencia_dudosa"},
+    "Reencolado_por_error_servicio": {"En_recuperacion", "En_clasificacion", "En_revision"},
+    "Error_enriquecimiento_reencolado": {"En_recuperacion", "En_clasificacion", "En_revision"},
+    "Reencolado_manual": {"En_revision", "Detectada"},
+    "Decision_aprobacion": {"En_revision"},
+    "Aprobacion_curador": {"En_revision"},
+    "Edicion_y_aprobacion": {"En_revision"},
+    "Decision_rechazo": {"Coincidencia_dudosa", "En_revision", "Aprobada"},
+    "Rechazo_curador": {"Coincidencia_dudosa", "En_revision", "Aprobada"},
+    "Exportacion_CSV": {"Aprobada"},
+    "Exportacion_CSV_UI": {"Aprobada"},
+    "Reconciliacion_carga_completa": {"Exportada"},
+    "Reconciliacion_carga_parcial": {"Exportada"},
+    "Expiracion_CSV_reapertura_Aprobada": {"Exportada"},
+    "Reemision_CSV": {"Exportada"},
+    "Verificacion_DSpace_exitosa": {"Exportada"},
+    "Reconciliacion_timestamp_DSpace": set(ProposalStatus.ALL) - set(ProposalStatus.TERMINAL_STATES),
+    "Reconciliacion_todos_invalidados": set(ProposalStatus.ALL) - set(ProposalStatus.TERMINAL_STATES),
+}
+
 def lock_proposal(db: Session, proposal: EnrichmentProposal) -> EnrichmentProposal:
     """Bloqueo de fila para serializar decisiones sobre la misma propuesta."""
     db.flush()
@@ -264,21 +302,29 @@ def reconcile_proposal_with_dspace(
 
     reconcilable_fps = [
         fp for fp in proposal.field_proposals
-        if fp.field_name in DSPACE_RECONCILABLE_FIELDS and fp.field_status != "Rechazado" and _normalize_field_value(fp.final_value if fp.final_value is not None else fp.proposed_value)
+        if fp.field_name in DSPACE_RECONCILABLE_FIELDS and fp.field_status != "Rechazado" and not _normalize_field_value(fp.original_dspace_value) and _normalize_field_value(fp.final_value if fp.final_value is not None else fp.proposed_value)
     ]
 
     for fp in reconcilable_fps:
-        if fp.field_status in ("Invalidado", "Cargado"):
+        if fp.field_status == "Invalidado":
             continue
         live_raw = live_fields.get(fp.field_name)
         live_norm = _normalize_field_value(live_raw)
         orig_norm = _normalize_field_value(fp.original_dspace_value)
         final_raw = fp.final_value if fp.final_value is not None else fp.proposed_value
-        if fp.field_name == "dc.subject" and isinstance(final_raw, str) and ", " in final_raw and "||" not in final_raw and not final_raw.startswith("["):
+        if fp.field_name == "dc.subject" and fp.rule_applied != "palabras_clave_por_valor" and isinstance(final_raw, str) and ", " in final_raw and "||" not in final_raw and not final_raw.startswith("["):
             final_raw = final_raw.split(", ")
         final_norm = _normalize_field_value(final_raw)
 
         # Caso A: Confirmación de carga desde Exportada
+        if fp.field_status == "Cargado":
+            if live_norm != final_norm:
+                fp.field_status = "Invalidado"
+                fp.updated_at = datetime.utcnow()
+                invalidated_fields.append(fp.field_name)
+                if on_field_invalidated:
+                    on_field_invalidated(fp, live_raw)
+            continue
         if current_status == ProposalStatus.EXPORTADA and fp.field_status in ("Aprobado", "Editado") and final_norm and live_norm == final_norm:
             fp.field_status = "Cargado"
             fp.updated_at = datetime.utcnow()
@@ -302,10 +348,10 @@ def reconcile_proposal_with_dspace(
 
     all_invalidated = all(fp.field_status == "Invalidado" for fp in reconcilable_fps)
     approved_or_loaded = [fp for fp in reconcilable_fps if fp.field_status in ("Aprobado", "Editado", "Cargado")]
-    all_loaded = bool(approved_or_loaded) and all(fp.field_status == "Cargado" for fp in approved_or_loaded)
+    all_loaded = bool(reconcilable_fps) and all(fp.field_status == "Cargado" for fp in reconcilable_fps)
     partial_loaded = bool(loaded_fields) and any(fp.field_status in ("Aprobado", "Editado") for fp in reconcilable_fps)
 
-    if all_invalidated:
+    if all_invalidated or (current_status == ProposalStatus.EXPORTADA and invalidated_fields and not any(fp.field_status in ("Aprobado", "Editado") for fp in reconcilable_fps)) :
         transition_proposal(db, proposal, ProposalStatus.INVALIDADA, "Reconciliacion_todos_invalidados")
         proposal.csv_expires_at = None
         return {"status": "INVALIDATED_ALL", "invalidated_fields": invalidated_fields, "loaded_fields": loaded_fields}
@@ -342,6 +388,8 @@ def transition_proposal(
     old_status = proposal.status or (db.query(Status).filter(Status.id == old_id).first() if old_id else None)
     if old_status and old_status.name in ProposalStatus.TERMINAL_STATES:
         raise InvalidStateTransitionError("Una propuesta terminal no puede modificarse.")
+    if old_status and old_status.name not in _EVENT_ORIGINS.get(trigger_event, set()):
+        raise InvalidStateTransitionError("El evento no admite el estado de origen.")
     if old_status and old_status.name != target_status_name:
         allowed = ALLOWED_TRANSITIONS.get(old_status.name, set())
         if target_status_name not in allowed:
@@ -393,10 +441,15 @@ def expire_stale_exported_proposals(
 
     count = 0
     for prop in expired:
+        prop = lock_proposal(db, prop)
+        if prop.status.name != ProposalStatus.EXPORTADA or not prop.csv_expires_at or prop.csv_expires_at > now:
+            continue
         dspace_item = prop.dspace_item
         invalidated = False
         if dspace_live_checker and dspace_item:
             live_mod, live_fields = parse_dspace_live_result(dspace_live_checker(dspace_item.uuid_dspace))
+            if live_fields is None and live_mod is None:
+                continue
             rec_res = reconcile_proposal_with_dspace(db, prop, live_mod, live_fields)
             if rec_res["status"] in ("INVALIDATED_ALL", "CLOSED_VERIFIED"):
                 prop.csv_expires_at = None
@@ -651,10 +704,6 @@ def get_proposal_categories_by_scheme(
     sess = db or object_session(proposal)
     cat_map: Dict[uuid.UUID, CategoryCatalog] = {}
     if sess is not None:
-        try:
-            CategoryCatalog.__table__.create(bind=sess.get_bind(), checkfirst=True)
-        except Exception:
-            pass
         cat_ids = [ic.id_category for ic in filtered]
         for c in sess.query(CategoryCatalog).filter(CategoryCatalog.id.in_(cat_ids)).all():
             cat_map[c.id] = c
@@ -671,6 +720,41 @@ def get_proposal_categories_by_scheme(
             out[cat.scheme].append(label)
     return out
 
+
+TARGET_FIELDS = ("dc.description.abstract", "dc.subject", "dc.rights.accessRights",
+                 "dc.description.sponsorship", "area_ocde", "area_ods")
+
+def completeness_fields(proposal):
+    """Independent original/proposed/approved/last verified sets; never count rejected data."""
+    originals = set()
+    proposed = set()
+    approved = set()
+    verified = set()
+    rejected = proposal.status.name in (ProposalStatus.RECHAZADA, ProposalStatus.INVALIDADA)
+    for fp in proposal.field_proposals:
+        if fp.field_name not in TARGET_FIELDS:
+            continue
+        if _normalize_field_value(fp.original_dspace_value):
+            originals.add(fp.field_name)
+        if rejected or fp.field_status in ("Invalidado", "Rechazado"):
+            continue
+        if _normalize_field_value(fp.final_value if fp.final_value is not None else fp.proposed_value):
+            proposed.add(fp.field_name)
+            if fp.field_status in ("Aprobado", "Editado", "Cargado") and proposal.status.name in (ProposalStatus.APROBADA, ProposalStatus.EXPORTADA, ProposalStatus.CERRADA):
+                approved.add(fp.field_name)
+            if fp.field_status == "Cargado":
+                verified.add(fp.field_name)
+    if not rejected:
+        cats = get_proposal_categories_by_scheme(object_session(proposal), proposal)
+        for name, scheme in (("area_ocde", "OCDE"), ("area_ods", "ODS")):
+            fp = next((f for f in proposal.field_proposals if f.field_name == name), None)
+            if cats[scheme] and (not fp or fp.field_status not in ("Invalidado", "Rechazado")):
+                proposed.add(name)
+        fp = next((f for f in proposal.field_proposals if f.field_name == "dc.description.sponsorship"), None)
+        if proposal.fundings and (not fp or fp.field_status not in ("Invalidado", "Rechazado")):
+            proposed.add("dc.description.sponsorship")
+    return {k: sorted(v) for k,v in {"original": originals, "proposed": proposed,
+                                     "approved": approved, "verified": verified}.items()}
 
 def proposal_to_queue_dict(proposal: EnrichmentProposal) -> Dict[str, Any]:
     item = proposal.dspace_item
@@ -705,6 +789,7 @@ def proposal_to_queue_dict(proposal: EnrichmentProposal) -> Dict[str, Any]:
 
     return {
         "id": str(proposal.id),
+        "proposal_number": proposal.proposal_number,
         "dspace_uuid": item.uuid_dspace if item else "",
         "doi": (item.doi if item else None) or val("dc.identifier.doi"),
         "titulo": item.title if item else None,
@@ -717,6 +802,7 @@ def proposal_to_queue_dict(proposal: EnrichmentProposal) -> Dict[str, Any]:
         "batch_filename": next((log.batch_filename for log in sorted(proposal.sync_logs, key=lambda l: l.synced_at, reverse=True) if log.sync_type == "Export_CSV"), None),
         "resumen_original": orig("dc.description.abstract"),
         "original_fields": {k: orig(k) for k in DSPACE_RECONCILABLE_FIELDS},
+        "completeness_fields": completeness_fields(proposal),
         "palabras_clave": kw,
         "fuente_financiamiento": fund_list or None,
         "derechos_acceso": val("dc.rights.accessRights") or orig("dc.rights.accessRights"),
@@ -740,6 +826,7 @@ def save_metrics_snapshot(resultado_metricas: Dict[str, Any]) -> Dict[str, Any]:
         "fecha": datetime.utcnow().isoformat(),
         "total_revisados": resultado_metricas.get("total_revisados", 0),
         "total_valid_resource_types": resultado_metricas.get("total_valid_resource_types", 0),
+        "total_candidatos_detectados": resultado_metricas.get("total_candidatos_detectados"),
         "total_sin_title": resultado_metricas.get("total_sin_title", 0),
         "total_sin_abstract": resultado_metricas.get("total_sin_abstract", 0),
         "total_no_abstract_disponible": resultado_metricas.get("total_no_abstract_disponible", 0),
@@ -753,8 +840,13 @@ def save_metrics_snapshot(resultado_metricas: Dict[str, Any]) -> Dict[str, Any]:
     }
     history.insert(0, entry)
     try:
-        with open(METRICS_HISTORY_FILE, "w", encoding="utf-8") as f:
+        import tempfile
+        folder = os.path.dirname(METRICS_HISTORY_FILE) or "."
+        os.makedirs(folder, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=folder, delete=False) as f:
             json.dump(history[:200], f, ensure_ascii=False)
+            temp = f.name
+        os.replace(temp, METRICS_HISTORY_FILE)
     except Exception:
         pass
     return entry

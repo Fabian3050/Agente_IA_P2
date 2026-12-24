@@ -374,3 +374,15 @@ class CampaignScheduleRun(Base):
     __table_args__ = {"schema": "ms4_orchestrator", "extend_existing": True}
     year = Column(Integer, primary_key=True)
     completed_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class CampaignRun(Base):
+    """Checkpoint durable de cada ejecución, independiente del calendario anual."""
+    __tablename__ = "campaign_run"
+    __table_args__ = {"schema": "ms4_orchestrator", "extend_existing": True}
+    id = Column(Uuid, primary_key=True, default=uuid.uuid4)
+    status = Column(String(30), nullable=False, index=True)
+    config = Column(JSON, nullable=False)
+    progress = Column(JSON, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)

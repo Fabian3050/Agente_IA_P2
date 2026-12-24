@@ -398,11 +398,15 @@ class TestRBACMatrix(unittest.TestCase):
         prop_rev = EnrichmentProposal(id_dspace_item=it_rev.id, id_status=st_rev.id, proposal_number=1, is_active=True)
         self.db.add(prop_rev)
         self.db.commit()
-        r_curate = self.client_ms4.post(
-            f"/curate/{prop_rev.id}",
-            json={"user_id": str(uuid.uuid4()), "decision": "Aprobar"},
-            headers=self.h_curator,
-        )
+        self.db.add(FieldProposal(id_proposal=prop_rev.id, field_name="dc.subject", proposed_value="Nuevo"))
+        self.db.commit()
+        svc = import_service_module("ms4_orchestrator", "services.dspace_service")
+        with patch.object(svc, "live_curation_snapshot", new_callable=AsyncMock, return_value={"dspace_live_fields": {}}):
+            r_curate = self.client_ms4.post(
+                f"/curate/{prop_rev.id}",
+                json={"user_id": str(uuid.uuid4()), "decision": "Aprobar"},
+                headers=self.h_curator,
+            )
         self.assertEqual(r_curate.status_code, 200)
 
         # 10. Administrador consulta auditoría (/audit/ y /audit/{id}) -> 200

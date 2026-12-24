@@ -2,7 +2,7 @@
   <div class="h-full overflow-y-auto space-y-4">
     <SectionHeader
       title="Validación de metadatos"
-      description="Asegure la calidad de los metadatos recuperados con coincidencia dudosa (< 80%) antes de su aprobación final."
+      description="Asegure la calidad de los metadatos recuperados con coincidencia bibliográfica dudosa antes de su aprobación final."
     />
 
     <!-- Banner exclusivo para Perfil Académico -->
@@ -110,7 +110,7 @@
                 <p class="text-[11px] text-slate-400">
                   {{ user?.role === 'Academico'
                     ? 'Si no aparecen publicaciones propias, solicite a la VRIIC verificar su ORCID y actualizar el índice de autoría institucional.'
-                    : 'Los registros con coincidencia algorítmica menor al 80% aparecerán aquí para revisión manual.' }}
+                    : 'Las coincidencias bibliográficas dudosas aparecerán aquí para revisión manual.' }}
                 </p>
               </td>
             </tr>
@@ -164,14 +164,14 @@
                   <div class="w-14 h-1.5 bg-gray-100 rounded-full overflow-hidden">
                     <div
                       class="h-full rounded-full"
-                      :style="{ width: `${row.confianza}%`, background: row.confianza >= 60 ? '#F57C00' : '#E53935' }"
+                      :style="{ width: `${row.confianza ?? 0}%`, background: row.confianza >= 60 ? '#F57C00' : '#E53935' }"
                     />
                   </div>
                   <span
                     class="text-xs font-bold"
                     :style="{ color: row.confianza >= 60 ? '#F57C00' : '#E53935' }"
                   >
-                    {{ row.confianza }}%
+                    {{ row.confianza == null ? "Sin puntaje" : row.confianza + "%" }}
                   </span>
                 </div>
               </td>
@@ -253,7 +253,7 @@
                   class="px-2 py-0.5 text-[10px] font-bold rounded-full border"
                   :class="selectedVal.confianza >= 60 ? 'bg-amber-50 text-amber-700 border-amber-200' : 'bg-red-50 text-red-700 border-red-200'"
                 >
-                  Confianza: {{ selectedVal.confianza }}%
+                  Correspondencia: {{ selectedVal.confianza == null ? "Sin puntaje" : selectedVal.confianza + "%" }}
                 </span>
               </div>
               <p class="text-[11px] text-slate-500 truncate">
@@ -308,7 +308,7 @@
           <div class="p-3 rounded-xl bg-amber-50/70 border border-amber-200/80 flex items-start gap-2.5 text-xs text-amber-900">
             <AlertTriangle :size="16" class="text-amber-600 shrink-0 mt-0.5" />
             <div>
-              <p class="font-semibold">Revisión Manual Requerida ({{ selectedVal.confianza }}% de coincidencia)</p>
+              <p class="font-semibold">Revisión Manual Requerida ({{ selectedVal.confianza == null ? "Sin puntaje" : selectedVal.confianza + "% de coincidencia" }})</p>
               <p class="text-[11px] text-amber-800/90 mt-0.5">{{ selectedVal.detalle }}</p>
             </div>
           </div>
@@ -501,11 +501,11 @@ const isAcademico = computed(() => props.user?.role === 'Academico')
 const tableHeaders = computed(() =>
   isAcademico.value
     ? ['ID & Título', 'DOI', 'Metadatos recuperados', 'Fuente', 'Completitud', 'Acciones']
-    : ['ID & Título', 'DOI', 'Metadatos recuperados', 'Fuente', 'Confianza Enriquecimiento', 'Completitud', 'Acciones']
+    : ['ID & Título', 'DOI', 'Metadatos recuperados', 'Fuente', 'Puntaje de correspondencia', 'Completitud', 'Acciones']
 )
 
 const searchVal = ref('')
-const filterOptions = ['Todos', 'Confianza Media (60-79%)', 'Confianza Baja (<60%)']
+const filterOptions = ['Todos', 'Puntaje ≥ 60%', 'Puntaje < 60%', 'Sin puntaje']
 const filterStatus = ref('Todos')
 const selectedVal = ref<any | null>(null)
 const loading = ref(true)
@@ -594,12 +594,12 @@ const loadProposals = async () => {
           camposLista: buildCamposLista(p),
           propuestaIA: p.propuestaIA || 'Valor propuesto por fuente externa',
           fuenteHerramienta: p.fuenteHerramienta || 'Fuente Académica',
-          sintaxis: p.sintaxis || 'Validación manual requerida (Confianza < 80%)',
-          confianza: p.confianza !== undefined ? p.confianza : Math.round((p.match_score || 0.5) * 100),
+          sintaxis: p.sintaxis || 'Coincidencia dudosa; revisión requerida',
+          confianza: p.confianza ?? (p.match_score == null ? null : Math.round(p.match_score * 100)),
           completitud: p.completitud !== undefined ? p.completitud : compData.completitud,
           completitudDetalle: compData.detalle,
           estado: 'Pendiente de Validación',
-          detalle: p.detalle || 'Requiere validación manual por coincidencia menor al 80%.',
+          detalle: p.detalle || 'Requiere validación manual por coincidencia bibliográfica dudosa.',
           orcid: p.orcid || null,
           tipo_recurso: p.tipo_recurso || '',
           tipo_falencia: p.tipo_falencia || '',
@@ -650,10 +650,12 @@ const filtered = computed(() => {
       (r.doi && r.doi.toLowerCase().includes(s))
 
     let matchFilter = true
-    if (filterStatus.value === 'Confianza Media (60-79%)') {
-      matchFilter = r.confianza >= 60 && r.confianza < 80
-    } else if (filterStatus.value === 'Confianza Baja (<60%)') {
-      matchFilter = r.confianza < 60
+    if (filterStatus.value === 'Puntaje ≥ 60%') {
+      matchFilter = r.confianza != null && r.confianza >= 60
+    } else if (filterStatus.value === 'Puntaje < 60%') {
+      matchFilter = r.confianza != null && r.confianza < 60
+    } else if (filterStatus.value === "Sin puntaje") {
+      matchFilter = r.confianza == null
     }
 
     return matchSearch && matchFilter

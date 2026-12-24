@@ -3,12 +3,14 @@ import logging
 import os
 import threading
 from datetime import datetime
+from zoneinfo import ZoneInfo
+import uuid
 from typing import Optional, Dict, Any
 from sqlalchemy import case
 from sqlalchemy.orm import Session
 
 from common.database import SessionLocal
-from models import EnrichmentProposal, Status, ProposalStatus, CampaignScheduleRun
+from models import EnrichmentProposal, Status, ProposalStatus, CampaignScheduleRun, CampaignRun
 from services.audit_outbox import enqueue_audit, SYSTEM_ACTOR_ID
 from services.dspace_service import DSpaceService
 from services.enrichment_service import EnrichmentService
@@ -23,9 +25,15 @@ ANNUAL_CAMPAIGN_HOUR = int(os.getenv("ANNUAL_CAMPAIGN_HOUR", "2"))           # 0
 ANNUAL_CAMPAIGN_CHECK_INTERVAL_SECONDS = int(os.getenv("ANNUAL_CAMPAIGN_CHECK_INTERVAL_SECONDS", "3600"))
 
 
+CAMPAIGN_ZONE = ZoneInfo(os.getenv("ANNUAL_CAMPAIGN_TIMEZONE", "America/Santiago"))
+
+def local_now():
+    # Naive local calendar value for backwards-compatible API; UTC for persisted events.
+    return datetime.now(CAMPAIGN_ZONE).replace(tzinfo=None)
+
 def compute_next_scheduled_run() -> datetime:
     """Calcula la próxima fecha de ejecución programada en base al calendario anual."""
-    now = datetime.now()
+    now = local_now()
     target_year = now.year
     target_date = datetime(target_year, ANNUAL_CAMPAIGN_MONTH, ANNUAL_CAMPAIGN_DAY, ANNUAL_CAMPAIGN_HOUR, 0, 0)
     if now >= target_date:
@@ -57,6 +65,8 @@ class AnnualCampaignManager:
         self.last_error: Optional[str] = None
         self.stop_requested: bool = False
         self._background_task: Optional[asyncio.Task] = None
+        self.run_id = None
+        self._run_config = {}
         self.main_loop: Optional[asyncio.AbstractEventLoop] = None
 
     def set_main_loop(self, loop: asyncio.AbstractEventLoop):
@@ -71,6 +81,7 @@ class AnnualCampaignManager:
             progress_pct = round((self.processed_items / self.total_items) * 100, 1)
 
         return {
+            "run_id": str(self.run_id) if self.run_id else None,
             "is_running": self.is_running,
             "status": self.status,
             "trigger_type": self.trigger_type,
@@ -91,7 +102,8 @@ class AnnualCampaignManager:
                 "enabled": ANNUAL_CAMPAIGN_ENABLED,
                 "month": ANNUAL_CAMPAIGN_MONTH,
                 "day": ANNUAL_CAMPAIGN_DAY,
-                "hour": ANNUAL_CAMPAIGN_HOUR
+                "hour": ANNUAL_CAMPAIGN_HOUR,
+                "timezone": str(CAMPAIGN_ZONE)
             }
         }
 
@@ -101,7 +113,8 @@ class AnnualCampaignManager:
         auto_harvest: bool = False,
         batch_size: int = 10,
         is_scheduled: bool = False,
-        curator_user: Optional[Dict[str, Any]] = None
+        curator_user: Optional[Dict[str, Any]] = None,
+        resume=None,
     ) -> Dict[str, Any]:
         """Inicia la campaña de enriquecimiento en segundo plano."""
         if self.is_running:
@@ -125,6 +138,20 @@ class AnnualCampaignManager:
         self.current_step = "Iniciando campaña de enriquecimiento..."
         self.last_error = None
         self.stop_requested = False
+
+        self.run_id = uuid.UUID(resume["run_id"]) if resume else uuid.uuid4()
+        self._run_config = {"classify_with_ai": classify_with_ai, "auto_harvest": auto_harvest,
+                            "batch_size": batch_size, "is_scheduled": is_scheduled,
+                            "curator_user": curator_user}
+        if resume:
+            for name in ("total_items", "processed_items", "success_count", "failed_count", "started_at"):
+                setattr(self, name, resume.get(name, getattr(self, name)))
+        try:
+            self._checkpoint()
+        except Exception:
+            self.is_running = False
+            self.status = "ERROR"
+            return {"ok": False, "message": "No se pudo guardar el inicio de campaña.", "status": self.get_status()}
 
         print(f"[CampaignManager] Campaña iniciada ({self.trigger_type}) por {curator_user.get('name') if curator_user else 'Sistema'}", flush=True)
 
@@ -169,6 +196,44 @@ class AnnualCampaignManager:
             "status": self.get_status()
         }
 
+    def _checkpoint(self):
+        if not self.run_id:
+            return
+        db = SessionLocal()
+        try:
+            row = db.get(CampaignRun, self.run_id)
+            if not row:
+                row = CampaignRun(id=self.run_id, config=self._run_config, progress={}, status=self.status)
+                db.add(row)
+            row.status = self.status
+            row.progress = self.get_status()
+            db.commit()
+        finally:
+            db.close()
+
+    def restore_campaign(self):
+        """Resume interrupted work after a process restart, excluding terminal proposals."""
+        db = SessionLocal()
+        try:
+            row = db.query(CampaignRun).order_by(CampaignRun.created_at.desc()).first()
+            if not row:
+                return
+            cfg, progress = dict(row.config), dict(row.progress)
+            if row.status in ("SCANNING", "ENRICHING"):
+                self.start_campaign(**cfg, resume=progress)
+            else:
+                for name in ("status", "trigger_type", "total_items", "processed_items", "success_count",
+                             "failed_count", "started_at", "completed_at", "current_step", "last_error", "last_run_year"):
+                    if name in progress:
+                        setattr(self, name, progress[name])
+                self.run_id = row.id
+                if row.status == "STOPPING":
+                    self.status = "STOPPED"
+                    self._run_config = cfg
+                    self._checkpoint()
+        finally:
+            db.close()
+
     def stop_campaign(self) -> Dict[str, Any]:
         """Solicita la detención elegante de la campaña en curso."""
         if not self.is_running:
@@ -181,6 +246,7 @@ class AnnualCampaignManager:
         self.stop_requested = True
         self.status = "STOPPING"
         self.current_step = "Detención solicitada. Concluyendo el registro actual..."
+        self._checkpoint()
         print("[CampaignManager] Solicitud de detención recibida.", flush=True)
         return {
             "ok": True,
@@ -196,6 +262,7 @@ class AnnualCampaignManager:
         self.status = "IDLE"
         self.current_step = "Estado de campaña reiniciado a Inactivo."
         self.current_item_title = None
+        self._checkpoint()
         print("[CampaignManager] Estado reiniciado forzosamente a IDLE.", flush=True)
         return {"ok": True, "message": "Estado de la campaña reiniciado.", "status": self.get_status()}
 
@@ -229,8 +296,8 @@ class AnnualCampaignManager:
                     .filter(Status.name.in_(target_campaign_states))
                     .count()
                 )
-                if pending_count == 0:
-                    self.current_step = "Cola vacía. Escaneando DSpace-CRIS para detectar publicaciones incompletas..."
+                if is_scheduled or pending_count == 0:
+                    self.current_step = "Escaneando DSpace-CRIS para detectar publicaciones incompletas..."
                     print(f"[CampaignManager] {self.current_step}", flush=True)
                     try:
                         await dspace_service.count_missing_metadata_optimized(save_to_db=True, use_cache=False, db=db, actor_id=SYSTEM_ACTOR_ID)
@@ -255,15 +322,15 @@ class AnnualCampaignManager:
                 (Status.name.in_([ProposalStatus.EN_RECUPERACION, ProposalStatus.EN_CLASIFICACION]), 0),
                 else_=1,
             )
-            pending_items = (
-                db.query(EnrichmentProposal)
+            pending_query = (
+                db.query(EnrichmentProposal.id)
                 .join(Status)
                 .filter(Status.name.in_(target_campaign_states))
-                .order_by(in_progress_priority.asc(), EnrichmentProposal.created_at.asc())
-                .all()
+                .order_by(in_progress_priority.asc(), EnrichmentProposal.created_at.asc(), EnrichmentProposal.id.asc())
             )
-
-            self.total_items = len(pending_items)
+            pending_ids = [row[0] for row in pending_query.all()]
+            self.total_items = self.processed_items + len(pending_ids)
+            self._checkpoint()
             self.current_step = f"Enriqueciendo {self.total_items} publicaciones (en proceso y pendientes)..."
             print(f"[CampaignManager] Total de publicaciones a procesar: {self.total_items}", flush=True)
 
@@ -273,7 +340,12 @@ class AnnualCampaignManager:
                 print(f"[CampaignManager] {self.current_step}", flush=True)
                 return
 
-            for it in pending_items:
+            # Snapshot identifiers only; load one ORM object at a time and release after use.
+            for pid in pending_ids:
+                it = db.get(EnrichmentProposal, pid)
+                if not it or not it.is_active or it.status.name not in target_campaign_states:
+                    self.total_items -= 1
+                    continue
                 if self.stop_requested:
                     self.status = "STOPPED"
                     self.current_step = f"Campaña detenida por el usuario tras procesar {self.processed_items}/{self.total_items} publicaciones."
@@ -286,8 +358,10 @@ class AnnualCampaignManager:
 
                 try:
                     res = await enrichment_service.enrich_item(it, db, classify_with_ai=classify_with_ai)
-                    st = res.get("estado") if isinstance(res, dict) and not str(res.get("status","")).startswith("ERROR") else "ERROR"
-                    if st in ["ENRIQUECIDO", "COMPLETO", "PENDIENTE_VALIDACION", "CLASIFICADO_LLM", "ENRIQUECIDO_FUENTES"]:
+                    st = res.get("status") if isinstance(res, dict) else "ERROR"
+                    if st == "BUSY":
+                        self.failed_count += 1
+                    elif st in ("EN_REVISION", "COINCIDENCIA_DUDOSA") and not res.get("mensaje_error"):
                         self.success_count += 1
                     else:
                         self.failed_count += 1
@@ -298,13 +372,13 @@ class AnnualCampaignManager:
                     self.failed_count += 1
 
                 self.processed_items += 1
+                self._checkpoint()
+                db.expire_all()
                 await asyncio.sleep(0.1)
 
             if not self.stop_requested:
                 self.status = "COMPLETED"
                 self.current_step = f"Campaña concluida: {self.processed_items} publicaciones procesadas ({self.success_count} exitosas, {self.failed_count} con alertas)."
-                if is_scheduled:
-                    self.last_run_year = datetime.now().year
                 print(f"[CampaignManager] {self.current_step}", flush=True)
 
             self.completed_at = datetime.utcnow().isoformat()
@@ -339,17 +413,22 @@ class AnnualCampaignManager:
         finally:
             if is_scheduled and self.status == "COMPLETED" and self.failed_count == 0:
                 try:
-                    year = datetime.now().year
+                    year = local_now().year
                     if not db.get(CampaignScheduleRun, year):
                         db.add(CampaignScheduleRun(year=year))
                     db.commit()
                     self.last_run_year = year
                 except Exception:
                     db.rollback()
+                    self.status = "ERROR"
                     logger.warning("No se pudo persistir el calendario")
             self.is_running = False
             self.stop_requested = False
-            db.close()
+            self.completed_at = datetime.utcnow().isoformat()
+            try:
+                self._checkpoint()
+            finally:
+                db.close()
 
     async def scheduler_worker_loop(self):
         """
@@ -358,13 +437,14 @@ class AnnualCampaignManager:
         y activa la campaña autónoma si no se ha ejecutado ese año.
         """
         logger.info(f"[CampaignScheduler] Vigilancia activa. Próxima fecha objetivo: Mes {ANNUAL_CAMPAIGN_MONTH}, Día {ANNUAL_CAMPAIGN_DAY}, {ANNUAL_CAMPAIGN_HOUR:02d}:00 hrs.")
+        self.restore_campaign()
         while True:
             try:
                 await asyncio.sleep(ANNUAL_CAMPAIGN_CHECK_INTERVAL_SECONDS)
                 if not ANNUAL_CAMPAIGN_ENABLED:
                     continue
 
-                now = datetime.now()
+                now = local_now()
                 is_target_time = (
                     now.month == ANNUAL_CAMPAIGN_MONTH and
                     now.day == ANNUAL_CAMPAIGN_DAY and

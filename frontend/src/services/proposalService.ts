@@ -41,6 +41,23 @@ export const proposalService = {
     }
   },
 
+  // Bounded requests; no silent truncation or swallowed errors for bulk operations.
+  async getAllQueue(estado: string): Promise<any[]> {
+    const items = new Map<string, any>()
+    for (let page = 0; ; page++) {
+      const res = await ms4Client.get('/dspace/enrichment-queue', { params: { estado, page, size: 200 } })
+      const data = res.data
+      for (const row of data.items || []) items.set(row.id, row)
+      if (!data.items?.length || (page + 1) * 200 >= data.total) break
+    }
+    return [...items.values()]
+  },
+
+  async verifyBatch(filename: string): Promise<any> {
+    const res = await ms4Client.post('/batches/' + encodeURIComponent(filename) + '/verify', null, { timeout: 0 })
+    return res.data
+  },
+
   async getDashboardStats(): Promise<any> {
     try {
       const res = await ms4Client.get('/dspace/dashboard-stats')

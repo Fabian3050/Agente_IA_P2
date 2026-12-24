@@ -855,7 +855,7 @@ const loadRealData = async () => {
   loading.value = true
   try {
     const [queueRes, proposals, auditLogs] = await Promise.all([
-      proposalService.getQueue({ estado: 'ENRIQUECIDO,EXPORTADO,SINCRONIZADO_DSPACE,COMPLETO,RECHAZADO', size: 1000 }),
+      proposalService.getAllQueue('ENRIQUECIDO,EXPORTADO,SINCRONIZADO_DSPACE,COMPLETO,RECHAZADO').then(items => ({ items })),
       proposalService.listProposals(),
       canVerifyExport.value ? auditService.getAuditLogs() : Promise.resolve([])
     ])
@@ -909,7 +909,7 @@ const loadRealData = async () => {
           preview = 'Metadatos consolidados y validados por el motor de enriquecimiento'
         }
 
-        const score = recMeta.max_score || recMeta.match_score
+        const score = recMeta.max_score ?? recMeta.match_score
         const confianza = score == null ? null : Math.round(Number(score) * 100)
 
         const mappedRecord = {
@@ -974,26 +974,6 @@ const loadRealData = async () => {
           // Registros en estado 'ENRIQUECIDO' (En_revision) esperando aprobación manual
           pendingItems.push(mappedRecord)
         }
-      }
-    } else if (proposals && proposals.length > 0) {
-      // Fallback a propuestas v3 si la cola aún no tiene registros enriquecidos
-      const pending = proposals.filter((p: any) => p.status === 'PENDING_CURATION' || p.status === 'VALIDATING' || p.status === 'ENRICHING' || !p.status || p.status === 'DETECTED' || p.status === 'En_revision')
-      for (const p of pending) {
-        pendingItems.push({
-          fullId: p.id,
-          id: p.id,
-          registro: `#${String(p.id || '').substring(0, 8)}`,
-          title: p.title || `Propuesta #${p.id}`,
-          doi: p.doi || p.candidate_doi || '',
-          campo: p.field_name || p.field || 'Metadato',
-          camposList: [p.field_name || p.field || 'Metadato'],
-          valor: p.suggested_value || p.new_value || p.value || 'Propuesta de valor recuperado',
-          fuente: p.source || p.best_source || 'Motor IA / OpenAlex',
-          confianza: p.confidence == null ? null : Math.round(p.confidence * 100),
-          responsable: 'Curador VRIIC',
-          rol: 'Curador',
-          resumenOriginal: '[Campo incompleto / No registrado]'
-        })
       }
     }
 
@@ -1226,14 +1206,14 @@ const saveEditedMetadata = async () => {
 const reprocessRejected = async () => {
   if (!confirm('Crear una nueva versión de las publicaciones rechazadas para la próxima campaña?')) return
   try {
-    const data = await proposalService.getQueue({ estado: 'RECHAZADO', size: 1000 })
+    const rows = await proposalService.getAllQueue('RECHAZADO')
     const latest = new Map<string, any>()
-    for (const row of data.items) latest.set(row.dspace_uuid, row)
-    let count = 0
+    for (const row of rows) latest.set(row.dspace_uuid, row)
+    let count = 0, failed = 0
     for (const row of latest.values()) {
-      try { await proposalService.requeueQueueItem(row.id); count++ } catch {}
+      try { await proposalService.requeueQueueItem(row.id); count++ } catch { failed++ }
     }
-    alert(`Se reencolaron ${count} publicaciones. Ejecute la campaña para procesarlas.`)
+    alert(`Se reencolaron ${count} publicaciones; ${failed} no reencoladas. Ejecute la campaña para procesarlas.`)
     await loadRealData()
   } catch (err: any) {
     alert(err?.response?.data?.detail || err.message)
@@ -1254,13 +1234,9 @@ const checkBatch = async (filename: string) => {
 const verifyBatch = async (filename: string) => {
   verificationBusy.value = true
   try {
-    let count = 0, pending = 0
-    for (const row of exportedRows.value.filter(r => r.batch_filename === filename)) {
-      const result: any = await proposalService.markLoaded(row.id)
-      if (result.result === 'CERRADA') count++
-      else pending++
-    }
-    alert(`Verificación real: ${count} cerradas, ${pending} sin cierre completo.`)
+    const result = await proposalService.verifyBatch(filename)
+    const errors = result.results.filter((r: any) => r.result === 'ERROR_VERIFICACION').length
+    alert(`Verificación del lote: ${result.closed} cerradas, ${result.total - result.closed} sin cierre completo (${errors} errores de consulta/estado).`)
     await loadRealData()
   } catch (err: any) { alert(err?.response?.data?.detail || err.message) }
   finally { verificationBusy.value = false }

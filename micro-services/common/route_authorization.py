@@ -127,6 +127,7 @@ GET /dspace/campaign/status
 """),
         (ADMIN, """
 POST /batches/{batch_filename}/pre-import-check
+POST /batches/{batch_filename}/verify
 POST /v3/proposals/detect-missing
 POST /v3/proposals/{item_id}/mark-loaded
 POST /v3/proposals/{item_id}/mark-closed

@@ -124,4 +124,5 @@ class RetrievalResponse(BaseModel):
     best_source: Optional[str] = None
     consolidated: Dict[str, Any]
     query_statuses: Dict[str, str]
+    query_attempts: Dict[str, int] = Field(default_factory=dict)
 

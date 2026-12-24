@@ -63,7 +63,7 @@
           1. Rendimiento y Actividad General del Agente IA ({{ currentPeriodLabel }})
         </h3>
         <span class="text-[11px] text-[#6b7a90] print:block">
-          Universo total monitoreado: <strong class="text-[#1a2332]">{{ totalMonitoreados.toLocaleString('es-CL') }}</strong> registros
+          Publicaciones con propuesta en el periodo: <strong class="text-[#1a2332]">{{ totalMonitoreados.toLocaleString('es-CL') }}</strong> registros
         </span>
       </div>
 
@@ -329,9 +329,9 @@ const pingingSource = ref<string | null>(null)
 const toastMessage = ref<string | null>(null)
 
 // Métricas reactivas
-const totalMonitoreados = ref(13109)
+const totalMonitoreados = ref(0)
 const totalProcesados = ref(0)
-const tasaExito = ref('100%')
+const tasaExito = ref('—')
 const totalValidaciones = ref(0)
 const totalAprobaciones = ref(0)
 const llmCalls = ref(0)
@@ -433,9 +433,9 @@ const loadAnalytics = async () => {
     const analytics = await proposalService.getReportsAnalytics(selectedPeriod.value)
     if (analytics) {
       if (analytics.kpis) {
-        totalMonitoreados.value = analytics.kpis.total_monitoreados ?? 13109
+        totalMonitoreados.value = analytics.kpis.total_monitoreados ?? 0
         totalProcesados.value = analytics.kpis.total_procesados ?? 0
-        tasaExito.value = analytics.kpis.tasa_exito ?? '100%'
+        tasaExito.value = analytics.kpis.tasa_exito ?? '—'
         totalValidaciones.value = analytics.kpis.total_validaciones ?? 0
         totalAprobaciones.value = analytics.kpis.total_aprobaciones ?? 0
         llmCalls.value = analytics.kpis.llm_calls ?? 0

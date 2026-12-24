@@ -16,6 +16,10 @@ TAU_DOI = float(os.getenv("MATCH_TAU_DOI", "0.80"))
 TAU_AUTO = float(os.getenv("MATCH_TAU_AUTO", "0.95"))
 TAU_DUBIOUS = float(os.getenv("MATCH_TAU_DUBIOUS", "0.70"))
 
+if not (0 <= TAU_DUBIOUS <= TAU_AUTO <= 1 and 0 <= TAU_DOI <= 1
+        and 0 <= TITLE_VETO_MIN <= 1 and 0 <= AMBIGUITY_MARGIN <= 1):
+    raise ValueError("Umbrales de correspondencia bibliográfica inválidos")
+
 STOPWORDS = {
     # Español
     "el", "la", "los", "las", "un", "una", "unos", "unas", "de", "del", "al",

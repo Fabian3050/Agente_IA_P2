@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 from typing import Optional
 from datetime import datetime
 
-from services.dspace_service import DSpaceService, live_export_checker
+from services.dspace_service import DSpaceService, live_export_checker, live_curation_snapshot
 from services.orchestrator_service import MS4Orchestrator
 from services.publication_access import scope_publications, filter_by_author_orcid, linked_person_for_academic
 from services.publication_identity import (
@@ -21,7 +21,7 @@ from services.proposal_adapter import (
     V4_TO_UI_ESTADO, UI_TO_V4_ESTADOS, set_proposal_status, set_proposal_ui_estado,
     upsert_field_proposal, find_proposal_by_identifier, proposal_to_queue_dict,
     load_metrics_history, transition_proposal, expire_stale_exported_proposals, CSV_EXPIRATION_DAYS,
-    lock_proposal, require_state, InvalidStateTransitionError
+    lock_proposal, require_state, InvalidStateTransitionError, completeness_fields, TARGET_FIELDS
 )
 
 router = APIRouter(
@@ -129,6 +129,11 @@ def calculate_record_completitud(i):
     6. Derechos de acceso
     """
     d = i if isinstance(i, dict) else proposal_to_queue_dict(i)
+    if "completeness_fields" in d:
+        fields = d["completeness_fields"]
+        before = set(fields["original"])
+        phase = "verified" if d.get("estado_v4") == ProposalStatus.CERRADA else "approved" if d.get("estado_v4") in (ProposalStatus.APROBADA, ProposalStatus.EXPORTADA) else "proposed"
+        return round(100 * len(before | set(fields[phase])) / 6), round(100 * len(before) / 6)
     rec_meta = d.get("metadatos_recuperados") or {}
 
     has_funding = bool(d.get("fuente_financiamiento")) or bool(rec_meta.get("funding"))
@@ -154,7 +159,8 @@ def calculate_record_completitud(i):
         from services.proposal_adapter import _normalize_field_value
         keys = ("dc.description.sponsorship", "dc.description.abstract", "dc.subject", "area_ocde", "area_ods", "dc.rights.accessRights")
         count_pre = sum(bool(_normalize_field_value(d["original_fields"].get(key))) for key in keys)
-        count_post = max(count_pre, count_post)
+        proposed_flags = dict(zip(keys, [has_funding, has_abstract, has_keywords, has_ocde, has_ods, has_access]))
+        count_post = sum(bool(_normalize_field_value(d["original_fields"].get(key))) or proposed_flags[key] for key in keys)
         completitud = round(count_post / 6 * 100)
     else:
         count_pre = sum([had_funding, had_abstract, had_keywords, False, False, had_access])
@@ -176,7 +182,12 @@ def get_enrichment_queue(
     Retorna publicaciones en la cola de enriquecimiento con filtros y paginación para el dashboard.
     """
     from sqlalchemy import or_
-    query = db.query(EnrichmentProposal).join(DSpaceItem).join(Status)
+    from sqlalchemy.orm import selectinload, joinedload
+    query = db.query(EnrichmentProposal).join(DSpaceItem).join(Status).options(
+        joinedload(EnrichmentProposal.dspace_item), joinedload(EnrichmentProposal.status),
+        selectinload(EnrichmentProposal.field_proposals), selectinload(EnrichmentProposal.fundings),
+        selectinload(EnrichmentProposal.categories), selectinload(EnrichmentProposal.jobs),
+        selectinload(EnrichmentProposal.sync_logs))
     query = scope_publications(query, claims)
     if estado:
         estados_list = [e.strip().upper() for e in estado.split(",") if e.strip()] if "," in estado else [estado.strip().upper()]
@@ -201,7 +212,7 @@ def get_enrichment_queue(
         )
 
     total = query.count()
-    items = query.order_by(EnrichmentProposal.created_at.asc()).offset(page * size).limit(size).all()
+    items = query.order_by(EnrichmentProposal.created_at.asc(), EnrichmentProposal.id.asc()).offset(page * size).limit(size).all()
     serialized_items = []
     for prop in items:
         d = proposal_to_queue_dict(prop)
@@ -323,81 +334,37 @@ def get_dashboard_stats(
         return _DASHBOARD_STATS_CACHE["data"]
 
     try:
-        # 1 y 2. Conteos por estado en una sola consulta agregada
-        status_counts_rows = (
-            db.query(Status.name, func.count(EnrichmentProposal.id))
-            .join(EnrichmentProposal, EnrichmentProposal.id_status == Status.id)
-            .group_by(Status.name)
-            .all()
-        )
-        status_counts = {st_name: count for st_name, count in status_counts_rows}
-        total_monitoreados = sum(status_counts.values())
-        metadatos_enriquecidos = status_counts.get(ProposalStatus.EN_REVISION, 0)
-
-        # 3. Pendientes de validación (confianza / match_score < 0.8 / 80%) sin N+1
-        candidate_uuid_set = set()
-        try:
-            low_candidates_raw = db.execute(text(
-                "SELECT id_proposal FROM ms1_retrieval.candidate_match WHERE match_score > 0.0 AND match_score < 0.8"
-            )).fetchall()
-            candidate_uuid_set = {str(r[0]) for r in low_candidates_raw if r[0]}
-        except Exception as e_cm:
-            db.rollback()
-            print(f"[DashboardStats] Advertencia consultando ms1_retrieval.candidate_match: {e_cm}")
-
-        excluded_val_statuses = [
-            ProposalStatus.EN_REVISION, ProposalStatus.APROBADA,
-            ProposalStatus.EXPORTADA, ProposalStatus.CERRADA,
-            ProposalStatus.DETECTADA, ProposalStatus.RECHAZADA, ProposalStatus.INVALIDADA
-        ]
-        non_terminal_rows = (
-            db.query(
-                EnrichmentProposal.id,
-                Status.name,
-                DSpaceItem.uuid_dspace,
-                case(
-                    (FieldProposal.final_value.isnot(None), FieldProposal.final_value),
-                    else_=FieldProposal.proposed_value,
-                ),
-            )
-            .join(Status, EnrichmentProposal.id_status == Status.id)
-            .outerjoin(DSpaceItem, EnrichmentProposal.id_dspace_item == DSpaceItem.id)
-            .outerjoin(
-                FieldProposal,
-                (FieldProposal.id_proposal == EnrichmentProposal.id)
-                & (FieldProposal.field_name == "metadatos_recuperados"),
-            )
-            .filter(Status.name.notin_(excluded_val_statuses))
-            .all()
-        )
-
-        pendientes_val_ids = set()
-        for prop_id, st_name, dspace_uuid, meta_raw in non_terminal_rows:
-            if st_name == ProposalStatus.COINCIDENCIA_DUDOSA:
-                pendientes_val_ids.add(prop_id)
-                continue
-            if str(prop_id) in candidate_uuid_set or (dspace_uuid and dspace_uuid in candidate_uuid_set):
-                pendientes_val_ids.add(prop_id)
-                continue
-            if meta_raw and "max_score" in meta_raw:
-                try:
-                    rec = json.loads(meta_raw)
-                    ms = rec.get("max_score") if isinstance(rec, dict) else None
-                    if ms is not None and 0.0 < float(ms) < 0.8:
-                        pendientes_val_ids.add(prop_id)
-                except Exception:
-                    pass
-
-        pendientes_validacion = len(pendientes_val_ids)
-
-        # 4. Registros incompletos (total - enriquecidos)
-        registros_incompletos = max(0, total_monitoreados - metadatos_enriquecidos)
-
-        # 5. Porcentaje de completitud
-        if total_monitoreados > 0:
-            porcentaje_completitud = round((metadatos_enriquecidos / total_monitoreados) * 100, 1)
-        else:
-            porcentaje_completitud = 100.0
+        ranked = db.query(EnrichmentProposal.id.label("id"), func.row_number().over(
+            partition_by=EnrichmentProposal.id_dspace_item,
+            order_by=EnrichmentProposal.proposal_number.desc()).label("rn")).subquery()
+        from sqlalchemy.orm import joinedload, selectinload
+        latest = db.query(EnrichmentProposal).join(ranked, ranked.c.id == EnrichmentProposal.id).filter(ranked.c.rn == 1).options(
+            joinedload(EnrichmentProposal.status), selectinload(EnrichmentProposal.field_proposals),
+            selectinload(EnrichmentProposal.fundings), selectinload(EnrichmentProposal.categories)).all()
+        snapshot = next(iter(load_metrics_history(1)), {})
+        total_monitoreados = snapshot.get("total_valid_resource_types") or len(latest)
+        metadatos_enriquecidos = pendientes_validacion = registros_incompletos = verified_total = 0
+        original_count = proposed_count = approved_count = verified_count = 0
+        missing = {name: 0 for name in TARGET_FIELDS}
+        for prop in latest:
+            f = completeness_fields(prop)
+            original, proposed, approved, verified = map(set, (f["original"], f["proposed"], f["approved"], f["verified"]))
+            original_count += len(original)
+            proposed_count += len(original | proposed)
+            approved_count += len(original | approved)
+            verified_count += len(original | verified)
+            if proposed - original and prop.status.name in (ProposalStatus.EN_REVISION, ProposalStatus.APROBADA, ProposalStatus.EXPORTADA, ProposalStatus.CERRADA):
+                metadatos_enriquecidos += 1
+            if prop.status.name == ProposalStatus.COINCIDENCIA_DUDOSA:
+                pendientes_validacion += 1
+            if prop.status.name == ProposalStatus.CERRADA:
+                verified_total += 1
+            missing_fields = set(TARGET_FIELDS) - (original | verified)
+            if missing_fields:
+                registros_incompletos += 1
+            for name in missing_fields:
+                missing[name] += 1
+        porcentaje_completitud = round(verified_count / (6 * len(latest)) * 100, 1) if latest else None
 
         # 6. Tiempo promedio de ejecución por registro enriquecido (1 sola consulta escalar)
         enriched_time_rows = (
@@ -456,156 +423,11 @@ def get_dashboard_stats(
             prom_sec = 0.0
             tiempo_promedio = "--"
 
-        # 7. Distribución de metadatos incompletos (Donut Chart) en 1 sola agregación SQL
-        eff_val = case(
-            (FieldProposal.final_value.isnot(None), FieldProposal.final_value),
-            else_=FieldProposal.proposed_value,
-        )
-        eff_trimmed = func.trim(func.coalesce(eff_val, ""))
-        eff_or_orig_trimmed = func.trim(
-            func.coalesce(func.nullif(eff_trimmed, ""), FieldProposal.original_dspace_value, "")
-        )
-        empty_tokens = ["", "[]", "{}", "null"]
-
-        fp_agg = (
-            db.query(
-                FieldProposal.id_proposal.label("id_proposal"),
-                func.max(
-                    case(
-                        (FieldProposal.field_name == "tipo_falencia", func.upper(func.coalesce(eff_val, ""))),
-                        else_="",
-                    )
-                ).label("fal_str"),
-                func.max(
-                    case(
-                        (
-                            (FieldProposal.field_name == "dc.description.abstract")
-                            & (
-                                func.coalesce(
-                                    func.nullif(FieldProposal.final_value, ""),
-                                    func.nullif(FieldProposal.proposed_value, ""),
-                                ).isnot(None)
-                            ),
-                            1,
-                        ),
-                        else_=0,
-                    )
-                ).label("has_abstract"),
-                func.max(
-                    case(
-                        (
-                            (FieldProposal.field_name == "dc.subject")
-                            & (eff_trimmed.notin_(empty_tokens)),
-                            1,
-                        ),
-                        else_=0,
-                    )
-                ).label("has_kw"),
-                func.max(
-                    case(
-                        (
-                            FieldProposal.field_name.in_(["dc.rights.accessRights", "dc.rights.uri"])
-                            & (eff_or_orig_trimmed.notin_(empty_tokens)),
-                            1,
-                        ),
-                        else_=0,
-                    )
-                ).label("has_rights"),
-            )
-            .filter(
-                FieldProposal.field_name.in_([
-                    "tipo_falencia",
-                    "dc.description.abstract",
-                    "dc.subject",
-                    "dc.rights.accessRights",
-                    "dc.rights.uri",
-                ])
-            )
-            .group_by(FieldProposal.id_proposal)
-            .subquery()
-        )
-
-        cat_agg = (
-            db.query(
-                ItemCategory.id_proposal.label("id_proposal"),
-                func.max(case((CategoryCatalog.scheme == "OCDE", 1), else_=0)).label("has_ocde"),
-                func.max(case((CategoryCatalog.scheme == "ODS", 1), else_=0)).label("has_ods"),
-            )
-            .join(CategoryCatalog, ItemCategory.id_category == CategoryCatalog.id)
-            .group_by(ItemCategory.id_proposal)
-            .subquery()
-        )
-
-        fal_col = func.coalesce(fp_agg.c.fal_str, "")
-        donut_counts = (
-            db.query(
-                func.coalesce(
-                    func.sum(
-                        case(
-                            ((func.coalesce(fp_agg.c.has_abstract, 0) == 0) | fal_col.like("%SIN_ABSTRACT%"), 1),
-                            else_=0,
-                        )
-                    ),
-                    0,
-                ),
-                func.coalesce(
-                    func.sum(
-                        case(
-                            ((func.coalesce(fp_agg.c.has_kw, 0) == 0) | fal_col.like("%SIN_PALABRAS_CLAVE%"), 1),
-                            else_=0,
-                        )
-                    ),
-                    0,
-                ),
-                func.coalesce(
-                    func.sum(
-                        case(
-                            ((func.coalesce(cat_agg.c.has_ocde, 0) == 0) | fal_col.like("%SIN_AREA_OCDE%"), 1),
-                            else_=0,
-                        )
-                    ),
-                    0,
-                ),
-                func.coalesce(
-                    func.sum(
-                        case(
-                            ((func.coalesce(cat_agg.c.has_ods, 0) == 0) | fal_col.like("%SIN_AREA_ODS%"), 1),
-                            else_=0,
-                        )
-                    ),
-                    0,
-                ),
-                func.coalesce(
-                    func.sum(
-                        case(
-                            (
-                                (func.coalesce(fp_agg.c.has_rights, 0) == 0)
-                                | fal_col.like("%SIN_DERECHOS%")
-                                | fal_col.like("%SIN_LICENCIA%"),
-                                1,
-                            ),
-                            else_=0,
-                        )
-                    ),
-                    0,
-                ),
-            )
-            .select_from(EnrichmentProposal)
-            .outerjoin(fp_agg, fp_agg.c.id_proposal == EnrichmentProposal.id)
-            .outerjoin(cat_agg, cat_agg.c.id_proposal == EnrichmentProposal.id)
-            .one()
-        )
-
-        sin_abstract, sin_kw, sin_ocde, sin_ods, sin_rights = (int(x or 0) for x in donut_counts)
-
-        total_faltantes = sin_abstract + sin_kw + sin_ocde + sin_ods + sin_rights or 1
-        donut_data = [
-            {"name": "Abstract", "value": round((sin_abstract / total_faltantes) * 100), "color": "#00aea7"},
-            {"name": "Palabras clave", "value": round((sin_kw / total_faltantes) * 100), "color": "#F57C00"},
-            {"name": "Área OCDE", "value": round((sin_ocde / total_faltantes) * 100), "color": "#7B1FA2"},
-            {"name": "Área ODS", "value": round((sin_ods / total_faltantes) * 100), "color": "#2E7D32"},
-            {"name": "Derechos de acceso", "value": round((sin_rights / total_faltantes) * 100), "color": "#E53935"},
-        ]
+        total_faltantes = sum(missing.values()) or 1
+        labels = ["Abstract", "Palabras clave", "Derechos de acceso", "Financiamiento", "Área OCDE", "Área ODS"]
+        colors = ["#00aea7", "#F57C00", "#E53935", "#1565C0", "#7B1FA2", "#2E7D32"]
+        donut_data = [{"name": label, "value": round(missing[key] / total_faltantes * 100), "color": color}
+                      for key, label, color in zip(TARGET_FIELDS, labels, colors)]
 
         # 8. Registros enriquecidos esta semana (Bar Chart)
         dias_nombres = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
@@ -632,6 +454,10 @@ def get_dashboard_stats(
 
         result = {
             "total_monitoreados": total_monitoreados,
+            "total_repositorio": snapshot.get("total_revisados"),
+            "publicaciones_con_propuesta": len(latest),
+            "verificadas": verified_total,
+            "completitud_ambito": "Últimas propuestas locales, valores originales y carga verificada",
             "registros_incompletos": registros_incompletos,
             "metadatos_enriquecidos": metadatos_enriquecidos,
             "pendientes_validacion": pendientes_validacion,
@@ -648,18 +474,7 @@ def get_dashboard_stats(
     except Exception as err:
         print(f"[DashboardStats] Error crítico generando estadísticas del Dashboard:")
         traceback.print_exc()
-        return {
-            "total_monitoreados": 0,
-            "registros_incompletos": 0,
-            "metadatos_enriquecidos": 0,
-            "pendientes_validacion": 0,
-            "porcentaje_completitud": 100.0,
-            "tiempo_promedio": "--",
-            "tiempo_promedio_segundos": 0.0,
-            "donut_data": [],
-            "bar_data": [{"day": d, "value": 0} for d in ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]],
-            "recent_activity": []
-        }
+        raise HTTPException(503, "No se pudieron calcular las métricas actuales.")
 
 @router.get("/reports/analytics", dependencies=[Depends(require_admin)])
 def get_reports_analytics(
@@ -685,68 +500,71 @@ def get_reports_analytics(
         num_buckets = 4
         bucket_days = 90.0 / 4.0
     elif period == "all":
-        start_date = now - timedelta(days=365)
-        period_label = "Histórico Anual"
+        start_date = db.query(func.min(EnrichmentProposal.created_at)).scalar() or now - timedelta(days=30)
+        period_label = "Histórico"
         num_buckets = 4
-        bucket_days = 365.0 / 4.0
+        bucket_days = max((now - start_date).total_seconds() / 86400 / 4, 1 / 24)
     else:
         start_date = now - timedelta(days=30)
         period_label = "Este mes"
         num_buckets = 4
         bucket_days = 30.0 / 4.0
 
-    # 1. Total monitoreados y estados
-    total_monitoreados = db.query(func.count(func.distinct(EnrichmentProposal.id_dspace_item))).scalar() or 0
-    enriquecidos_total = db.query(func.count(EnrichmentProposal.id)).join(Status).filter(Status.name == ProposalStatus.EN_REVISION).scalar() or 0
-    completos_total = db.query(func.count(EnrichmentProposal.id)).join(Status).filter(Status.name.in_([ProposalStatus.APROBADA, ProposalStatus.EXPORTADA, ProposalStatus.CERRADA])).scalar() or 0
-    pendientes_val_total = db.query(func.count(EnrichmentProposal.id)).join(Status).filter(Status.name == ProposalStatus.COINCIDENCIA_DUDOSA).scalar() or 0
-    pendientes_cola = db.query(func.count(EnrichmentProposal.id)).join(Status).filter(Status.name == ProposalStatus.DETECTADA).scalar() or 0
-
-    total_procesados = db.query(func.count(EnrichmentProposal.id)).join(Status).filter(Status.name != ProposalStatus.DETECTADA).scalar() or 0
-
-    exitosos = enriquecidos_total + completos_total
-    tasa_exito_num = round((exitosos / max(total_procesados, 1)) * 100, 1) if total_procesados > 0 else 0.0
+    # Latest version per publication; period measures proposals updated in the period.
+    ranked = db.query(EnrichmentProposal.id.label("id"), func.row_number().over(
+        partition_by=EnrichmentProposal.id_dspace_item,
+        order_by=EnrichmentProposal.proposal_number.desc()).label("rn")).subquery()
+    from sqlalchemy.orm import selectinload, joinedload
+    cohort = db.query(EnrichmentProposal).join(ranked, ranked.c.id == EnrichmentProposal.id).filter(ranked.c.rn == 1)
+    if period != "all":
+        cohort = cohort.filter(EnrichmentProposal.updated_at >= start_date)
+    props = cohort.options(joinedload(EnrichmentProposal.status),
+        selectinload(EnrichmentProposal.field_proposals), selectinload(EnrichmentProposal.jobs),
+        selectinload(EnrichmentProposal.categories), selectinload(EnrichmentProposal.fundings)).all()
+    total_monitoreados = len(props)
+    enriched_ids, approved_ids, verified_ids = set(), set(), set()
+    counts = {name: 0 for name in TARGET_FIELDS}
+    pre_count = proposed_count = approved_count = verified_count = 0
+    pendientes_val_total = pendientes_cola = total_procesados = 0
+    for prop in props:
+        state = prop.status.name
+        f = completeness_fields(prop)
+        original, proposed, approved, verified = map(set, (f["original"], f["proposed"], f["approved"], f["verified"]))
+        pre_count += len(original)
+        proposed_count += len(original | proposed)
+        approved_count += len(original | approved)
+        verified_count += len(original | verified)
+        if state == ProposalStatus.COINCIDENCIA_DUDOSA: pendientes_val_total += 1
+        if state == ProposalStatus.DETECTADA: pendientes_cola += 1
+        if state not in (ProposalStatus.DETECTADA, ProposalStatus.EN_RECUPERACION, ProposalStatus.EN_CLASIFICACION):
+            total_procesados += 1
+        if proposed - original and state in (ProposalStatus.EN_REVISION, ProposalStatus.APROBADA, ProposalStatus.EXPORTADA, ProposalStatus.CERRADA):
+            enriched_ids.add(prop.id_dspace_item)
+        if state in (ProposalStatus.APROBADA, ProposalStatus.EXPORTADA, ProposalStatus.CERRADA):
+            approved_ids.add(prop.id_dspace_item)
+        if state == ProposalStatus.CERRADA:
+            verified_ids.add(prop.id_dspace_item)
+        for name in proposed - original:
+            counts[name] += 1
+    enriquecidos_total = len(enriched_ids)
+    completos_total = len(approved_ids)
+    tasa_exito_num = round(enriquecidos_total / total_procesados * 100, 1) if total_procesados else 0.0
     tasa_exito_str = f"{tasa_exito_num}%"
-
-    total_aprobaciones = db.query(func.count(func.distinct(ProposalStatusHistory.id_proposal))).join(Status, Status.id == ProposalStatusHistory.to_status_id).filter(Status.name == ProposalStatus.APROBADA).scalar() or 0
-    total_validaciones = db.query(func.count(func.distinct(ProposalStatusHistory.id_proposal))).filter(ProposalStatusHistory.trigger_event == "Validacion_manual").scalar() or 0
-
-    # 2. Distribución de metadatos enriquecidos reales (Donut)
-    enriched_props = (
-        db.query(EnrichmentProposal)
-        .join(Status)
-        .filter(Status.name.in_([ProposalStatus.EN_REVISION, ProposalStatus.APROBADA, ProposalStatus.EXPORTADA, ProposalStatus.CERRADA]))
-        .all()
-    )
-
-    abs_count = 0
-    kw_count = 0
-    ocde_count = 0
-    ods_count = 0
-    rights_count = 0
-
-    for prop in enriched_props:
-        d = proposal_to_queue_dict(prop)
-        if d.get("abstract_enriquecido") and str(d["abstract_enriquecido"]).strip():
-            abs_count += 1
-        if d.get("palabras_clave"):
-            kw_count += 1
-        if d.get("area_ocde"):
-            ocde_count += 1
-        if d.get("area_ods"):
-            ods_count += 1
-        if (d.get("derechos_acceso") and str(d["derechos_acceso"]).strip()) or (d.get("licencia") and str(d["licencia"]).strip()):
-            rights_count += 1
-
-    total_fields = abs_count + kw_count + ocde_count + ods_count + rights_count or 1
-    donut_data = [
-        {"name": "Abstract", "count": abs_count, "value": round((abs_count / total_fields) * 100), "color": "#00aea7"},
-        {"name": "Palabras clave", "count": kw_count, "value": round((kw_count / total_fields) * 100), "color": "#F57C00"},
-        {"name": "Área OCDE", "count": ocde_count, "value": round((ocde_count / total_fields) * 100), "color": "#7B1FA2"},
-        {"name": "Área ODS", "count": ods_count, "value": round((ods_count / total_fields) * 100), "color": "#2E7D32"},
-        {"name": "Derechos de acceso", "count": rights_count, "value": round((rights_count / total_fields) * 100), "color": "#E53935"},
-    ]
-
+    history = db.query(ProposalStatusHistory).join(EnrichmentProposal, EnrichmentProposal.id == ProposalStatusHistory.id_proposal)
+    if period != "all":
+        history = history.filter(ProposalStatusHistory.changed_at >= start_date)
+    total_aprobaciones = history.join(Status, Status.id == ProposalStatusHistory.to_status_id).filter(
+        Status.name == ProposalStatus.APROBADA).with_entities(func.count(func.distinct(EnrichmentProposal.id_dspace_item))).scalar() or 0
+    total_validaciones = history.filter(ProposalStatusHistory.trigger_event == "Validacion_manual").with_entities(
+        func.count(func.distinct(EnrichmentProposal.id_dspace_item))).scalar() or 0
+    names = ["Abstract", "Palabras clave", "Derechos de acceso", "Financiamiento", "Área OCDE", "Área ODS"]
+    colors = ["#00aea7", "#F57C00", "#E53935", "#1565C0", "#7B1FA2", "#2E7D32"]
+    total_fields = sum(counts.values()) or 1
+    donut_data = [{"name": label, "count": counts[key], "value": round(counts[key] / total_fields * 100),
+                   "color": color} for key, label, color in zip(TARGET_FIELDS, names, colors)]
+    completeness = {name: round(100 * value / (6 * len(props)), 2) if props else None
+                    for name, value in (("original", pre_count), ("proposed", proposed_count),
+                                        ("approved", approved_count), ("verified", verified_count))}
     # 3. Actividad agrupada en 4 buckets cronológicos
     bucket_intervals = []
     for i in range(num_buckets):
@@ -759,7 +577,7 @@ def get_reports_analytics(
         cnt_det = db.query(func.count(func.distinct(EnrichmentProposal.id_dspace_item))).filter(
             EnrichmentProposal.created_at >= b_start, EnrichmentProposal.created_at < b_end).scalar() or 0
         def count_event(state):
-            return db.query(func.count(func.distinct(ProposalStatusHistory.id_proposal))).join(
+            return db.query(func.count(func.distinct(EnrichmentProposal.id_dspace_item))).join(ProposalStatusHistory, ProposalStatusHistory.id_proposal == EnrichmentProposal.id).join(
                 Status, Status.id == ProposalStatusHistory.to_status_id).filter(
                 Status.name == state, ProposalStatusHistory.changed_at >= b_start,
                 ProposalStatusHistory.changed_at < b_end).scalar() or 0
@@ -770,13 +588,18 @@ def get_reports_analytics(
     llm_calls = 0
     llm_avg_ms = 0
     try:
-        llm_calls = db.execute(text("SELECT count(*) FROM ms2_classification.llm_classification_log")).scalar() or 0
-        llm_avg_ms = db.execute(text("SELECT coalesce(round(avg(execution_time_ms)), 0) FROM ms2_classification.llm_classification_log WHERE execution_time_ms > 0")).scalar() or 0
+        predicate = "" if period == "all" else " WHERE created_at >= :start"
+        llm_calls = db.execute(text("SELECT count(*) FROM ms2_classification.llm_classification_log" + predicate), {"start": start_date}).scalar() or 0
+        predicate = " WHERE execution_time_ms > 0" + ("" if period == "all" else " AND created_at >= :start")
+        llm_avg_ms = db.execute(text("SELECT coalesce(round(avg(execution_time_ms)), 0) FROM ms2_classification.llm_classification_log" + predicate), {"start": start_date}).scalar() or 0
     except Exception:
         pass
 
     return {
+        "completeness": completeness,
+        "cohort": "Última propuesta por publicación; actualización en el periodo",
         "kpis": {
+            "verified": len(verified_ids),
             "total_procesados": total_procesados,
             "total_monitoreados": total_monitoreados,
             "enriquecidos": enriquecidos_total,
@@ -801,7 +624,7 @@ def _validation_candidate_scores(db):
     scores_by_uuid = {}
     try:
         low_candidates_raw = db.execute(text(
-            "SELECT id_proposal, match_score FROM ms1_retrieval.candidate_match WHERE match_score > 0.0 AND match_score < 0.8"
+            "SELECT id_proposal, match_score FROM ms1_retrieval.candidate_match WHERE match_score IS NOT NULL"
         )).fetchall()
 
         for r in low_candidates_raw:
@@ -814,7 +637,7 @@ def _validation_candidate_scores(db):
         print(f"[ValidationRecords] Advertencia consultando ms1_retrieval.candidate_match (id_proposal): {e_cm}")
         try:
             low_candidates_raw = db.execute(text(
-                "SELECT id_item_enrichment, match_score FROM ms1_retrieval.candidate_match WHERE match_score > 0.0 AND match_score < 0.8"
+                "SELECT id_item_enrichment, match_score FROM ms1_retrieval.candidate_match WHERE match_score IS NOT NULL"
             )).fetchall()
             for r in low_candidates_raw:
                 uid_str = str(r[0])
@@ -829,17 +652,13 @@ def _validation_candidate_scores(db):
 
 
 def _validation_score(prop, d, scores):
-    uid = d.get("dspace_uuid") or str(prop.id)
-    score = scores.get(str(prop.id)) or scores.get(uid)
     rec = d.get("metadatos_recuperados")
-    if score is None and isinstance(rec, dict):
+    if isinstance(rec, dict) and rec.get("max_score") is not None:
         try:
-            ms = float(rec.get("max_score", 0.0) or 0.0)
-            if ms > 0.0:
-                score = ms
+            return float(rec["max_score"])
         except (ValueError, TypeError):
             pass
-    return score
+    return scores.get(str(prop.id), scores.get(d.get("dspace_uuid")))
 
 
 def _is_pending_validation(prop, score):
@@ -897,7 +716,7 @@ def get_validation_records(
                 normalize_orcid(rec.get("orcid")) or normalize_orcid(rec.get("author_orcid"))
             )
 
-            confianza_pct = int(round((score or 0.5) * 100))
+            confianza_pct = int(round(score * 100)) if score is not None else None
             campos = []
             if d.get("abstract_enriquecido") or rec.get("abstract"):
                 campos.append("Resumen")
@@ -924,16 +743,17 @@ def get_validation_records(
                 "campo": campo_str,
                 "propuestaIA": propuesta_str,
                 "fuenteHerramienta": d.get("fuente_enriquecimiento") or rec.get("best_source") or "Fuente Académica Externa",
-                "sintaxis": "Validación manual requerida (Confianza < 80%)",
+                "sintaxis": "Coincidencia bibliográfica dudosa; revisión requerida",
                 "confianza": confianza_pct,
-                "match_score": score or (confianza_pct / 100.0),
+                "match_score": score,
                 "orcid": item_orcid,
                 "estado": "Pendiente de Validación",
-                "detalle": f"El puntaje de confianza algorítmica es {confianza_pct}% (menor al umbral del 80%). Se requiere revisión manual antes de consolidar en DSpace-CRIS.",
+                "detalle": (f"Puntaje de correspondencia: {confianza_pct}%. " if confianza_pct is not None else "Puntaje no disponible. ") + "La decisión depende de la coincidencia bibliográfica, no de la confianza del LLM.",
                 "tipo_recurso": d.get("tipo_recurso"),
                 "tipo_falencia": d.get("tipo_falencia"),
                 "resumen_original": d.get("resumen_original"),
                 "abstract_enriquecido": d.get("abstract_enriquecido") or rec.get("abstract"),
+                "completitud": calculate_record_completitud(d)[0],
                 "palabras_clave": d.get("palabras_clave") if d.get("palabras_clave") else (rec.get("keywords") or []),
                 "area_ocde": d.get("area_ocde") if d.get("area_ocde") else (rec.get("area_ocde") or []),
                 "area_ods": d.get("area_ods") if d.get("area_ods") else (rec.get("area_ods") or []),
@@ -1024,7 +844,7 @@ async def validate_record(
         "status": "VALIDATED",
         "id": str(item.id),
         "estado": d.get("estado"),
-        "message": f"Registro #{item.id} validado y aprobado exitosamente como ENRIQUECIDO."
+        "message": f"Registro #{item.id} validado; pendiente de clasificación y aprobación final."
     }
 
 @router.post("/enrichment-queue/{item_id}/approve", dependencies=[Depends(require_curator_or_admin)])
@@ -1041,7 +861,9 @@ async def approve_queue_item(
     if not item:
         raise HTTPException(status_code=404, detail=f"No se encontró el registro #{item_id}")
 
-    await MS4Orchestrator().apply_curation(db, item, claims["sub"], "Aprobar")
+    result = await MS4Orchestrator().apply_curation(db, item, claims["sub"], "Aprobar", **await live_curation_snapshot(db, item, "Aprobar"))
+    if result["result"] != "APROBADA":
+        raise HTTPException(409, "Propuesta invalidada por cambios en DSpace.")
     _DASHBOARD_STATS_CACHE["data"] = None
     return {"status": "APPROVED", "id": str(item.id), "estado": "COMPLETO"}
 
@@ -1152,6 +974,10 @@ def requeue_item(
         require_state(item, ProposalStatus.EN_REVISION, ProposalStatus.DETECTADA)
         if item.status.name == ProposalStatus.EN_REVISION and not any(j.status == "Fallido" for j in item.jobs):
             raise InvalidStateTransitionError("Solo se reencolan propuestas rechazadas, invalidadas o con error.")
+        # Restart explicitly failed stages with fresh retry budgets, keeping the old jobs.
+        for stage in {j.stage for j in item.jobs if j.status == "Fallido"}:
+            if stage in ("Recuperacion", "Clasificacion"):
+                db.add(Job(id_proposal=item.id, stage=stage, status="Pendiente"))
         set_proposal_status(db, item, ProposalStatus.DETECTADA, "Reencolado_manual")
         target_prop = item
 
@@ -1193,7 +1019,11 @@ async def edit_queue_item(
     if "area_ocde" in payload or "area_ods" in payload:
         raise HTTPException(status_code=422, detail="Las clasificaciones no son editables mediante este endpoint.")
     approve_after = payload.get("approve", True)
-    await MS4Orchestrator().apply_curation(db, item, claims["sub"], "Editar" if approve_after else "Guardar", edited_fields=fields)
+    decision = "Editar" if approve_after else "Guardar"
+    result = await MS4Orchestrator().apply_curation(db, item, claims["sub"], decision, edited_fields=fields,
+        **await live_curation_snapshot(db, item, decision))
+    if result["result"] == "INVALIDADA":
+        raise HTTPException(409, "Propuesta invalidada por cambios en DSpace.")
     _DASHBOARD_STATS_CACHE["data"] = None
     return {"status": "EDITED_AND_APPROVED" if approve_after else "EDITED", "id": str(item.id),
             "estado": "COMPLETO" if approve_after else "ENRIQUECIDO"}
@@ -1276,17 +1106,7 @@ async def generate_vriic_sample(
     Guarda las clasificaciones en la base de datos y exporta el archivo Excel en la raíz del proyecto para validación con la VRIIC.
     Si force_reclassify=True, vuelve a ejecutar el LLM en todos los ítems de la muestra.
     """
-    from services.enrichment_service import EnrichmentService
-    service = EnrichmentService()
-    try:
-        return await service.generate_vriic_sample(
-            db=db,
-            sample_size=sample_size,
-            output_filename=str(workbook_path(output_filename)),
-            force_reclassify=force_reclassify
-        )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error generando la muestra VRIIC: {str(e)}")
+    raise HTTPException(410, "Utilice /dspace/classify-excel para evaluaciones aisladas sin modificar propuestas.")
 
 @router.post("/reset-classifications", dependencies=[Depends(require_admin)])
 def reset_classifications(
@@ -1299,9 +1119,7 @@ def reset_classifications(
     Elimina las clasificaciones realizadas (OCDE y ODS) en 'dspace_enrichment_queue' 
     y restablece su estado a PENDIENTE o ENRIQUECIDO_FUENTES para poder volver a clasificarlas.
     """
-    from services.enrichment_service import EnrichmentService
-    service = EnrichmentService()
-    return service.reset_classifications(db=db, item_id=item_id, dspace_uuid=dspace_uuid, reset_all=reset_all)
+    raise HTTPException(410, "El borrado masivo está deshabilitado para preservar el historial.")
 
 @router.get("/download-vriic-sample", dependencies=[Depends(require_admin)])
 def download_vriic_sample(

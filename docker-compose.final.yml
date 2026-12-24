@@ -1,0 +1,21 @@
+# Parámetros operativos no sensibles de consolidación.
+# Usar junto a docker-compose.yml y docker-compose.override.yml.
+services:
+  ms1-retrieval:
+    environment:
+      MATCH_TAU_DOI: ${MATCH_TAU_DOI:-0.80}
+      MATCH_TAU_AUTO: ${MATCH_TAU_AUTO:-0.95}
+      MATCH_TAU_DUBIOUS: ${MATCH_TAU_DUBIOUS:-0.70}
+      MATCH_TITLE_VETO_MIN: ${MATCH_TITLE_VETO_MIN:-0.50}
+      MATCH_AMBIGUITY_MARGIN: ${MATCH_AMBIGUITY_MARGIN:-0.05}
+  ms2-classification:
+    environment:
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.1}
+  ms4-orchestrator:
+    environment:
+      METRICS_HISTORY_FILE: /app/cache_dspace/metrics_history.json
+      ANNUAL_CAMPAIGN_TIMEZONE: ${ANNUAL_CAMPAIGN_TIMEZONE:-America/Santiago}
+      ANNUAL_CAMPAIGN_ENABLED: ${ANNUAL_CAMPAIGN_ENABLED:-true}
+      ANNUAL_CAMPAIGN_MONTH: ${ANNUAL_CAMPAIGN_MONTH:-4}
+      ANNUAL_CAMPAIGN_DAY: ${ANNUAL_CAMPAIGN_DAY:-15}
+      ANNUAL_CAMPAIGN_HOUR: ${ANNUAL_CAMPAIGN_HOUR:-2}

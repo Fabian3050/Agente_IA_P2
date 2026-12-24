@@ -37,6 +37,25 @@ class TestObservacion5Matching(unittest.TestCase):
     def tearDown(self):
         self.db.close()
 
+    def test_fin_doi_consolidation_rejects_mismatched_source(self):
+        title = "Machine learning for renewable energy forecasting"
+        good = MetadataResponse(title=title, doi="10.1000/good", source="crossref",
+                                author_keywords=["renewable energy"])
+        wrong = MetadataResponse(title=title, doi="10.1000/other", source="openalex",
+                                 author_keywords=["contamination"], funders=[{"agency": "Wrong"}])
+        weak = MetadataResponse(title="marine biology in the pacific ocean", doi="10.1000/good",
+                                source="unpaywall", oa_status="closed")
+        with patch.object(retrieval_mod, "get_by_doi_crossref", new=AsyncMock(return_value=good)), \
+             patch.object(retrieval_mod, "get_by_doi_openalex", new=AsyncMock(return_value=wrong)), \
+             patch.object(retrieval_mod, "get_metadata_by_doi_unpaywall", new=AsyncMock(return_value=weak)), \
+             patch.object(retrieval_mod, "get_by_doi_semantic_scholar", new=AsyncMock(return_value=None)), \
+             patch.object(retrieval_mod, "get_by_doi_europe_pmc", new=AsyncMock(return_value=None)):
+            res = asyncio.run(self.worker.execute_retrieval(uuid.uuid4(), "10.1000/good", title, self.db))
+        self.assertEqual(res["outcome"], "ALTA_COINCIDENCIA")
+        self.assertEqual(res["consolidated"]["keyword_sources"], {"renewable energy": ["Crossref"]})
+        self.assertFalse(res["consolidated"]["funders"])
+        self.assertIsNone(res["consolidated"]["oa_status"])
+
     def test_token_matching_bilingual_author_year_and_veto(self):
         # Título en español + alternativo en inglés + inversión sintáctica + subtítulo extra
         cand_en = MetadataResponse(

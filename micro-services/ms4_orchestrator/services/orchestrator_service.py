@@ -231,8 +231,6 @@ class MS4Orchestrator:
             job = Job(id=j_id, id_proposal=proposal.id, stage="Recuperacion", source=src_name, status="En_Progreso")
             db.add(job)
             source_jobs[src_name] = str(j_id)
-        db.commit()
-
         dspace_item = proposal.dspace_item
         exclusions = self._collect_reprocess_exclusions(db, dspace_item, current_proposal_id=proposal.id)
         alt_titles, first_author, pub_year = self._extract_disambiguation_context(proposal)
@@ -252,10 +250,78 @@ class MS4Orchestrator:
             "excluded_sources": exclusions["excluded_sources"],
             "reply_queue": "dspace.retrieval.responses",
         }
-        published = publish_event("dspace.retrieval.requests", payload)
-        if not published:
-            logger.warning(f"No se pudo despachar por RabbitMQ para propuesta {proposal.id}, fallback a sincrono.")
+        event = OutboxEvent(event_id=primary_job_id, event_type="RETRIEVAL_REQUEST",
+                            payload=payload, status="Pendiente")
+        db.add(event)
+        db.commit()  # jobs and message are durable together, before attempting transport
+        return self._deliver_retrieval_event(db, event.event_id)
+
+    def _deliver_retrieval_event(self, db, event_id):
+        """Same idempotency key on each publish; until response, retry after a lease."""
+        event = db.query(OutboxEvent).filter_by(event_id=event_id, event_type="RETRIEVAL_REQUEST").first()
+        if event is None:
+            return False
+        payload = event.payload
+        proposal = db.query(EnrichmentProposal).filter_by(id=uuid.UUID(payload["proposal_id"])).first()
+        if proposal is None:
+            return False
+        proposal = lock_proposal(db, proposal)
+        event = db.query(OutboxEvent).filter_by(event_id=event_id).populate_existing().with_for_update().one()
+        if event.status != "Pendiente":
+            db.commit()
+            return False
+        if not proposal.is_active or proposal.status.name != ProposalStatus.EN_RECUPERACION:
+            event.status = "Fallido"
+            db.commit()
+            return False
+        now = datetime.utcnow()
+        # Delivery attempts persist; successful publish waits for response before resending.
+        delay = timedelta(minutes=5) if event.last_error is None else timedelta(seconds=30)
+        if event.processed_at and event.processed_at + delay > now:
+            db.commit()
+            return True
+        if event.created_at < now - timedelta(minutes=30):
+            for j in db.query(Job).filter(Job.id.in_([uuid.UUID(x) for x in payload["source_jobs"].values()])).all():
+                j.status = "Fallido"
+                j.last_error = "Recuperación sin respuesta dentro del plazo"
+            event.status = "Fallido"
+            self._transition_status(db, proposal, ProposalStatus.EN_REVISION, "MS1_error_max_reintentos")
+            db.commit()
+            return False
+        try:
+            published = bool(publish_event("dspace.retrieval.requests", payload))
+        except Exception:
+            published = False
+        event.retry_count += 1
+        event.processed_at = now
+        event.last_error = None if published else "Publicación pendiente de reintento"
+        db.commit()
         return published
+
+    def recover_retrieval_dispatches(self, db, limit=25):
+        ids = [r[0] for r in db.query(OutboxEvent.event_id).filter_by(
+            event_type="RETRIEVAL_REQUEST", status="Pendiente"
+        ).order_by(OutboxEvent.processed_at.asc().nullsfirst()).limit(limit).all()]
+        for event_id in ids:
+            self._deliver_retrieval_event(db, event_id)
+        stale = db.query(Job.id_proposal).filter(
+            Job.stage == "Recuperacion", Job.source.isnot(None), Job.status == "En_Progreso",
+            Job.updated_at < datetime.utcnow() - timedelta(minutes=30)).distinct().limit(limit).all()
+        for (pid,) in stale:
+            proposal = db.get(EnrichmentProposal, pid)
+            if not proposal:
+                continue
+            proposal = lock_proposal(db, proposal)
+            if db.query(OutboxEvent).filter(OutboxEvent.event_type == "RETRIEVAL_REQUEST",
+                    OutboxEvent.status == "Pendiente", OutboxEvent.payload["proposal_id"].as_string() == str(pid)).first():
+                db.commit()
+                continue
+            if proposal.is_active and proposal.status.name == ProposalStatus.EN_RECUPERACION:
+                for j in db.query(Job).filter_by(id_proposal=pid, stage="Recuperacion", status="En_Progreso").all():
+                    j.status = "Fallido"
+                    j.last_error = "Trabajo anterior sin mensaje recuperable; requiere reencolado"
+                self._transition_status(db, proposal, ProposalStatus.EN_REVISION, "MS1_error_max_reintentos")
+            db.commit()
 
     def handle_retrieval_response(self, db: Session, payload: Dict[str, Any]) -> None:
         prop_id_raw = payload.get("proposal_id") or payload.get("item_id")
@@ -271,33 +337,39 @@ class MS4Orchestrator:
         proposal = lock_proposal(db, proposal)
         if not proposal.is_active or proposal.status.name != ProposalStatus.EN_RECUPERACION:
             return
+        if not payload.get("job_id"):
+            return
+        event = db.query(OutboxEvent).filter_by(event_id=uuid.UUID(str(payload["job_id"])), event_type="RETRIEVAL_REQUEST").first()
+        if event is None or event.status != "Pendiente" or event.payload.get("proposal_id") != str(proposal.id):
+            return
         if payload.get("job_id"):
             matching = db.query(Job).filter_by(id=uuid.UUID(str(payload["job_id"])), id_proposal=proposal.id).first()
             if matching is None or matching.status != "En_Progreso":
                 return
         jobs = (
             db.query(Job)
-            .filter(Job.id_proposal == proposal.id, Job.stage == "Recuperacion")
+            .filter(Job.id.in_([uuid.UUID(x) for x in event.payload["source_jobs"].values()]))
             .order_by(Job.created_at.desc())
             .all()
         )
-        job = jobs[0] if jobs else None
+        event.status = "Enviado"
+        event.processed_at = datetime.utcnow()
         query_statuses = payload.get("query_statuses") or {}
         for j in jobs:
             if j.source and j.source in query_statuses:
                 st_q = query_statuses[j.source]
-                if st_q in ("exitosa", "sin_datos"):
+                if st_q in ("exitosa", "sin_datos", "descartada", "deshabilitada", "excluida"):
                     j.status = "Completado"
                 elif st_q == "fallida":
                     j.retry_count += 1
-                    j.status = "Reintentando" if j.retry_count < j.max_retries else "Fallido"
+                    j.status = "Fallido"
                     j.last_error = payload.get("error", f"Falla en fuente {j.source}")
 
         outcome = payload.get("outcome")
         consolidated = payload.get("consolidated") or {}
         upsert_field_proposal(db, proposal, "metadatos_recuperados", proposed_value={
             "best_source": payload.get("best_source"), "max_score": payload.get("max_score"),
-            "doi": consolidated.get("doi"), "outcome": outcome, "query_statuses": query_statuses}, source="MS1")
+            "doi": consolidated.get("doi"), "outcome": outcome, "query_statuses": query_statuses, "keyword_sources": consolidated.get("keyword_sources"), "sources": consolidated.get("sources")}, source="MS1")
 
         if outcome == "COINCIDENCIA_DUDOSA":
             if consolidated:
@@ -314,10 +386,13 @@ class MS4Orchestrator:
             for j in jobs:
                 if j.status == "En_Progreso":
                     j.retry_count += 1
-                    j.status = "Reintentando" if j.retry_count < j.max_retries else "Fallido"
-                    j.last_error = payload.get("error", f"Resultado {outcome}")
-            if not job or job.retry_count >= job.max_retries:
-                self._transition_status(db, proposal, ProposalStatus.EN_REVISION, f"MS1_{outcome}")
+                    j.status = "Fallido" if outcome == "ERROR" else "Completado"
+                    j.last_error = payload.get("error", f"Resultado {outcome}") if outcome == "ERROR" else None
+            if outcome == "ERROR":
+                self._transition_status(db, proposal, ProposalStatus.EN_REVISION, "MS1_ERROR")
+            else:
+                # Even without external results, the original abstract can be classified.
+                self._transition_status(db, proposal, ProposalStatus.EN_CLASIFICACION, "MS1_consolidado")
             db.commit()
             return
 
@@ -350,7 +425,7 @@ class MS4Orchestrator:
             .first()
         )
         if existing:
-            if _normalize_field_value(existing.original_dspace_value):
+            if existing.field_status in ("Invalidado", "Cargado", "Rechazado") or _normalize_field_value(existing.original_dspace_value):
                 return
             if existing.original_dspace_value is None and original_dspace_value is not None:
                 existing.original_dspace_value = original_dspace_value
@@ -385,11 +460,11 @@ class MS4Orchestrator:
         orig_map = original_fields or {}
         fields_to_save = [
             ("dc.description.abstract", consolidated.get("abstract"), consolidated.get("abstract_source") or "MS1", "prioridad_abstract"),
-            ("dc.subject", consolidated.get("author_keywords"), "Fuentes combinadas", "palabras_clave_autor"),
+            ("dc.subject", list(consolidated["keyword_sources"]) if consolidated.get("keyword_sources") else consolidated.get("author_keywords"), ", ".join(sorted({src for sources in (consolidated.get("keyword_sources") or {}).values() for src in sources})) or "MS1", "palabras_clave_por_valor" if consolidated.get("keyword_sources") else "palabras_clave_autor"),
             ("cris.concept", consolidated.get("automated_concepts"), "OpenAlex", "conceptos_algoritmicos"),
-            ("dc.rights.accessRights", consolidated.get("oa_status"), "Unpaywall", "open_access_estandar"),
-            ("dc.rights.uri", normalize_license(consolidated.get("license")), "Unpaywall", "licencia_estandar"),
-            ("oaire.version", consolidated.get("version_type"), "OpenAlex/Unpaywall", "version_manuscrito"),
+            ("dc.rights.accessRights", consolidated.get("oa_status"), consolidated.get("oa_source") or "MS1", "open_access_estandar"),
+            ("dc.rights.uri", normalize_license(consolidated.get("license")), consolidated.get("license_source") or "MS1", "licencia_estandar"),
+            ("oaire.version", consolidated.get("version_type"), consolidated.get("version_source") or "MS1", "version_manuscrito"),
         ]
         for f_name, val, src, rule in fields_to_save:
             self._upsert_field_proposal(
@@ -408,7 +483,7 @@ class MS4Orchestrator:
                         funding_agency=str(ag)[:255],
                         funding_id=str(f.get("funding_id"))[:100] if f.get("funding_id") else None,
                         funding_grant_number=str(f.get("grant_number"))[:100] if f.get("grant_number") else None,
-                        source=str(consolidated.get("funding_source") or "Crossref/OpenAlex")[:100],
+                        source=str(f.get("source") or consolidated.get("funding_source") or "MS1")[:100],
                     ))
         elif consolidated.get("funding_agency"):
             db.add(ProposalFunding(
@@ -442,6 +517,10 @@ class MS4Orchestrator:
                     return {"status": "BUSY"}
             proposal = lock_proposal(db, proposal)
             require_state(proposal, ProposalStatus.DETECTADA, ProposalStatus.EN_RECUPERACION, ProposalStatus.EN_CLASIFICACION)
+            if proposal.status.name == ProposalStatus.EN_RECUPERACION and db.query(Job).filter_by(
+                id_proposal=pid, stage="Recuperacion", status="En_Progreso"
+            ).filter(Job.source.isnot(None)).first():
+                return {"status": "BUSY"}
             item = proposal.dspace_item
             if proposal.status.name != ProposalStatus.EN_CLASIFICACION:
                 self._transition_status(db, proposal, ProposalStatus.EN_RECUPERACION, "Inicio_recuperacion")
@@ -469,7 +548,7 @@ class MS4Orchestrator:
                         upsert_field_proposal(db, proposal, "metadatos_recuperados", proposed_value={
                             "best_source": res.get("best_source"), "max_score": res.get("max_score"),
                             "doi": consolidated.get("doi"), "outcome": outcome,
-                            "query_statuses": res.get("query_statuses")}, source="MS1")
+                            "query_statuses": res.get("query_statuses"), "keyword_sources": consolidated.get("keyword_sources"), "sources": consolidated.get("sources")}, source="MS1")
                         if outcome not in ("DESCARTADA", "SIN_DATOS"):
                             self._apply_consolidated_metadata(db, proposal, consolidated)
                         job.status = "Completado"
@@ -548,6 +627,8 @@ class MS4Orchestrator:
         if job is None or job.status == "Completado":
             job = Job(id_proposal=prop.id, stage=stage, status="Pendiente")
             db.add(job)
+        db.flush()
+        job.status = "En_Progreso" if job.retry_count < job.max_retries else "Fallido"
         db.commit()
         return job
 
@@ -589,7 +670,7 @@ class MS4Orchestrator:
         """Publica eventos Outbox pendientes hacia MS3 usando event_id idempotente."""
         pending = (
             db.query(OutboxEvent)
-            .filter(OutboxEvent.status.in_(["Pendiente", "Fallido"]))
+            .filter(OutboxEvent.event_type == "AUDIT_LOG", OutboxEvent.status.in_(["Pendiente", "Fallido"]))
             .order_by(OutboxEvent.retry_count.asc(), OutboxEvent.created_at.asc())
             .with_for_update(skip_locked=True)
             .limit(limit)
@@ -645,40 +726,12 @@ class MS4Orchestrator:
         if edited_fields and set(edited_fields) - {"dc.identifier.doi", "dc.description.abstract", "dc.subject", "dc.rights.accessRights", "dc.rights.uri", "dc.description.sponsorship"}:
             raise InvalidStateTransitionError("Campo no editable por curaduría.")
         dspace_item = item.dspace_item
-        if dspace_live_last_modified and dspace_item and dspace_item.last_modified_dspace:
-            if dspace_live_last_modified != dspace_item.last_modified_dspace:
-                invalidated_events: List[Tuple[FieldProposal, Optional[str]]] = []
-                rec_res = reconcile_proposal_with_dspace(
-                    db,
-                    item,
-                    dspace_live_last_modified,
-                    live_fields=dspace_live_fields,
-                    on_field_invalidated=lambda fp, live_v: invalidated_events.append((fp, live_v)),
-                )
-                for fp, live_v in invalidated_events:
-                    self._enqueue_audit_outbox(
-                        db,
-                        user_id=user_id,
-                        proposal_id=item.id,
-                        field_proposal_id=fp.id,
-                        action="Invalidar",
-                        previous_value={"field": fp.field_name, "original": fp.original_dspace_value},
-                        new_value={"field": fp.field_name, "live_dspace_value": live_v},
-                        rejection_reason="Campo modificado externamente en DSpace-CRIS antes de finalizar curaduría.",
-                    )
-                if rec_res["status"] == "INVALIDATED_ALL":
-                    if not invalidated_events:
-                        self._enqueue_audit_outbox(
-                            db,
-                            user_id=user_id,
-                            proposal_id=item.id,
-                            action="Invalidar",
-                            rejection_reason="Registro modificado en DSpace antes de finalizar curaduría.",
-                        )
-                    db.commit()
-                    await self.process_outbox_events(db)
-                    return {"result": "INVALIDADA", "message": "Registro invalidado por modificación en DSpace."}
-                db.commit()
+        # All HTTP approval/edit paths supply fresh DSpace fields; internal unit tests may
+        # omit them. Never trust live metadata sent by a browser.
+        if decision != "Rechazar" and dspace_live_fields is not None:
+            for name in (edited_fields or {}):
+                if _normalize_field_value(dspace_live_fields.get(name)):
+                    raise InvalidStateTransitionError("No se puede editar un campo ya presente en DSpace.")
 
         prev_data = self._get_field_map(item)
         prev_by_field = {
@@ -746,6 +799,8 @@ class MS4Orchestrator:
                     .first()
                 )
                 if fp:
+                    if fp.field_status in ("Invalidado", "Cargado", "Rechazado") or _normalize_field_value(fp.original_dspace_value):
+                        raise InvalidStateTransitionError("Campo no editable: ya existe, fue invalidado o cargado.")
                     fp.final_value = val_str
                     fp.is_edited_by_curator = True
                     fp.field_status = "Editado"
@@ -781,6 +836,31 @@ class MS4Orchestrator:
         for fp in (item.field_proposals or []):
             if fp.field_status == "Pendiente":
                 fp.field_status = "Aprobado"
+
+        # Materialization precedes reconciliation so funding and controlled categories
+        # are checked against live DSpace too.
+        self.materialize_export_fields(db, item)
+        db.flush()
+        db.refresh(item)
+        if dspace_live_fields is not None:
+            invalidated = []
+            rec = reconcile_proposal_with_dspace(db, item, dspace_live_last_modified, dspace_live_fields,
+                on_field_invalidated=lambda fp, live_v: invalidated.append((fp, live_v)))
+            for fp, live_v in invalidated:
+                self._enqueue_audit_outbox(db, user_id, item.id, "Invalidar",
+                    {"field": fp.field_name, "original": fp.original_dspace_value},
+                    {"field": fp.field_name, "live_dspace_value": live_v}, field_proposal_id=fp.id)
+            if rec["status"] == "INVALIDATED_ALL":
+                db.commit()
+                return {"result": "INVALIDADA"}
+        elif dspace_live_last_modified is not None:
+            rec = reconcile_proposal_with_dspace(db, item, dspace_live_last_modified)
+            if rec["status"] == "INVALIDATED_ALL":
+                db.commit()
+                return {"result": "INVALIDADA"}
+        if len(self.csv_row(item)) <= 1:
+            db.rollback()
+            raise InvalidStateTransitionError("No hay metadatos nuevos exportables para aprobar.")
 
         self._transition_status(db, item, ProposalStatus.APROBADA, "Decision_aprobacion")
         new_data = self._get_field_map(item)
@@ -836,7 +916,7 @@ class MS4Orchestrator:
             if not _normalize_field_value(val):
                 continue
             if fp.field_name in {"dc.subject", "cris.concept", "area_ocde", "area_ods", "dc.description.sponsorship"}:
-                if fp.field_name == "dc.subject" and isinstance(val, str) and ", " in val and "||" not in val and not val.startswith("["):
+                if fp.field_name == "dc.subject" and fp.rule_applied != "palabras_clave_por_valor" and isinstance(val, str) and ", " in val and "||" not in val and not val.startswith("["):
                     val = " || ".join(x.strip() for x in val.split(", ") if x.strip())
                 elif isinstance(val, str) and "||" in val:
                     val = " || ".join(x.strip() for x in val.split("||") if x.strip())
@@ -870,7 +950,8 @@ class MS4Orchestrator:
                     prop.csv_expires_at = datetime.utcnow() + timedelta(days=CSV_EXPIRATION_DAYS)
                     db.add(DSpaceSyncLog(id_proposal=prop.id, batch_filename=filename, sync_type="Export_CSV", http_status_code=200))
             if export and user_id:
-                self._enqueue_audit_outbox(db, user_id, entries[0][0].id, "Exportar", new_value={"archivo": filename, "total_exportados": len(entries)})
+                for prop, _ in entries:
+                    self._enqueue_audit_outbox(db, user_id, prop.id, "Exportar", new_value={"archivo": filename, "total_exportados": len(entries)})
             result.append({"batch_filename": filename, "columns": list(cols), "total_rows": len(entries),
                            "proposal_ids": [str(p.id) for p, _ in entries], "csv_content": buf.getvalue()})
         return result
@@ -936,6 +1017,7 @@ class MS4Orchestrator:
         http_status_code: int = 200,
         dspace_live_last_modified: Optional[datetime] = None,
         dspace_live_fields: Optional[Dict[str, Optional[str]]] = None,
+        expected_batch: Optional[str] = None,
     ) -> Dict[str, Any]:
         proposal = db.query(EnrichmentProposal).filter(EnrichmentProposal.id == item_id).first()
         if not proposal:
@@ -943,6 +1025,10 @@ class MS4Orchestrator:
 
         proposal = lock_proposal(db, proposal)
         require_state(proposal, ProposalStatus.EXPORTADA)
+        if expected_batch:
+            latest = db.query(DSpaceSyncLog).filter_by(id_proposal=proposal.id, sync_type="Export_CSV").order_by(DSpaceSyncLog.synced_at.desc()).first()
+            if not latest or latest.batch_filename != expected_batch:
+                raise InvalidStateTransitionError("El lote ya no está vigente.")
         if dspace_live_fields is None:
             raise InvalidStateTransitionError("No se puede cerrar sin comprobar los valores reales de DSpace.")
         self.materialize_export_fields(db, proposal)

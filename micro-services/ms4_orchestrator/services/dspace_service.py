@@ -907,3 +907,11 @@ async def live_export_checker(db, proposals=None):
             Status.name.in_([ProposalStatus.APROBADA, ProposalStatus.EXPORTADA])).all()
     snapshots = await DSpaceService().fetch_live_snapshots(proposals)
     return snapshots.get
+
+
+async def live_curation_snapshot(db, item, decision):
+    if decision == "Rechazar":
+        return {}
+    checker = await live_export_checker(db, [item])
+    snapshot = checker(item.dspace_item.uuid_dspace)
+    return {"dspace_live_fields": snapshot["fields"], "dspace_live_last_modified": snapshot.get("last_modified")}

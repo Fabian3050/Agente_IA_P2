@@ -72,6 +72,27 @@ class TestCampaignService(unittest.TestCase):
             self.assertTrue(self.manager.is_running)
             self.assertEqual(self.manager.trigger_type, "MANUAL")
 
+    def test_fin_campaign_checkpoint_restores_after_restart(self):
+        from sqlalchemy.orm import sessionmaker
+        from tests.test_utils import create_sqlite_test_engine
+        models = import_service_module("ms4_orchestrator", "models")
+        engine = create_sqlite_test_engine()
+        models.CampaignRun.__table__.create(engine)
+        sessions = sessionmaker(bind=engine)
+        import uuid
+        with mock.patch.object(_cs, "SessionLocal", sessions):
+            self.manager.run_id = uuid.uuid4()
+            self.manager.status = "ENRICHING"
+            self.manager._run_config = {"auto_harvest": False, "is_scheduled": False}
+            self.manager.processed_items = 7
+            self.manager._checkpoint()
+            restarted = AnnualCampaignManager()
+            with mock.patch.object(restarted, "start_campaign") as start:
+                restarted.restore_campaign()
+                self.assertEqual(start.call_args.kwargs["resume"]["processed_items"], 7)
+                self.assertFalse(start.call_args.kwargs["auto_harvest"])
+        engine.dispose()
+
     def test_reset_state(self):
         """Verifica que reset_state fuerce el estado a IDLE y limpie flags."""
         self.manager.is_running = True

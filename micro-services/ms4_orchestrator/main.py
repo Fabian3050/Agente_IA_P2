@@ -72,12 +72,21 @@ def process_rabbitmq_response(payload: dict):
         db.close()
 
 
+def recover_dispatches():
+    db = SessionLocal()
+    try:
+        orchestrator.recover_retrieval_dispatches(db)
+    finally:
+        db.close()
+
+
 async def audit_delivery_loop():
     import asyncio
     while True:
         db = SessionLocal()
         try:
             await orchestrator.process_outbox_events(db, limit=25)
+            await asyncio.to_thread(recover_dispatches)
         except Exception:
             db.rollback()
             logger.warning("No se pudo entregar el outbox de auditoría; se reintentará")
@@ -85,6 +94,34 @@ async def audit_delivery_loop():
             db.close()
         await asyncio.sleep(10)
 
+
+
+async def retrieval_classification_loop():
+    """Complete recovered publications even when no manual campaign is running."""
+    import asyncio
+    from models import OutboxEvent, ProposalStatus
+    while True:
+        await asyncio.sleep(10)
+        db = SessionLocal()
+        try:
+            from services.campaign_service import campaign_manager
+            if campaign_manager.is_running:
+                continue
+            # Probe only the outstanding classification state, then check durable async origin.
+            from sqlalchemy import exists
+            candidates = db.query(EnrichmentProposal).join(Status).filter(
+                Status.name == ProposalStatus.EN_CLASIFICACION, EnrichmentProposal.is_active.is_(True)).all()
+            for proposal in candidates:
+                if not db.query(OutboxEvent).filter(OutboxEvent.event_type == "RETRIEVAL_REQUEST",
+                    OutboxEvent.status == "Enviado", OutboxEvent.payload["proposal_id"].as_string() == str(proposal.id)).first():
+                    continue
+                await orchestrator.run_pipeline_for_item(db, proposal)
+                break
+        except Exception:
+            db.rollback()
+            logger.warning("Clasificación de recuperación pendiente; se reintentará.")
+        finally:
+            db.close()
 
 @app.on_event("startup")
 def startup():
@@ -122,6 +159,7 @@ def startup():
         campaign_manager.set_main_loop(loop)
         loop.create_task(campaign_manager.scheduler_worker_loop())
         loop.create_task(audit_delivery_loop())
+        loop.create_task(retrieval_classification_loop())
         logger.info("[MS4] Vigilancia del Scheduler de Campaña Anual iniciada exitosamente.")
     except Exception as e:
         logger.warning(f"[MS4] Advertencia al iniciar scheduler de campaña anual: {e}")
@@ -181,6 +219,7 @@ async def curate_publication(
     if not item:
         raise HTTPException(status_code=404, detail="Ítem no encontrado")
 
+    from services.dspace_service import live_curation_snapshot
     result = await orchestrator.apply_curation(
         db=db,
         item=item,
@@ -188,8 +227,7 @@ async def curate_publication(
         decision=payload.decision,
         edited_fields=payload.edited_fields,
         rejection_reason=payload.rejection_reason,
-        dspace_live_last_modified=None,
-        dspace_live_fields=None,
+        **await live_curation_snapshot(db, item, payload.decision),
     )
     return result
 
@@ -219,6 +257,34 @@ async def pre_import_check(batch_filename: str, db: Session = Depends(get_db)):
     if "error" in res:
         raise HTTPException(status_code=404, detail=res["error"])
     return res
+
+
+@app.post("/batches/{batch_filename}/verify", dependencies=[Depends(require_admin)])
+async def verify_batch(batch_filename: str, db: Session = Depends(get_db)):
+    from models import DSpaceSyncLog
+    from services.dspace_service import live_export_checker
+    from models import ProposalStatus
+    ids = [r[0] for r in db.query(DSpaceSyncLog.id_proposal).filter_by(
+        batch_filename=batch_filename, sync_type="Export_CSV").distinct().all()]
+    if not ids:
+        raise HTTPException(404, "Lote no encontrado")
+    results = []
+    for pid in ids:
+        try:
+            item = db.get(EnrichmentProposal, pid)
+            latest = db.query(DSpaceSyncLog).filter_by(id_proposal=pid, sync_type="Export_CSV").order_by(
+                DSpaceSyncLog.synced_at.desc()).first()
+            if item.status.name != ProposalStatus.EXPORTADA or latest.batch_filename != batch_filename:
+                results.append({"id": str(pid), "result": "LOTE_NO_VIGENTE"})
+                continue
+            live = (await live_export_checker(db, [item]))(item.dspace_item.uuid_dspace)
+            results.append(orchestrator.mark_as_loaded(db, pid, dspace_live_fields=live["fields"],
+                                                       expected_batch=batch_filename))
+        except Exception:
+            db.rollback()
+            results.append({"id": str(pid), "result": "ERROR_VERIFICACION"})
+    return {"total": len(ids), "closed": sum(r["result"] == "CERRADA" for r in results),
+            "results": results}
 
 
 if __name__ == "__main__":

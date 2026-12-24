@@ -223,7 +223,7 @@ def dispatch_async(item_id: uuid.UUID, db: Session = Depends(get_db)):
 
     published = orchestrator.dispatch_retrieval_async(db, item)
     return {
-        "status": "DISPATCHED_ASYNC" if published else "FAILED_DISPATCH",
+        "status": "DISPATCHED_ASYNC" if published else "PENDING_DELIVERY_OR_ALREADY_RUNNING",
         "queue": "dspace.retrieval.requests",
         "item_id": str(item.id)
     }
@@ -241,6 +241,7 @@ async def curate_proposal(
     if not item:
         raise HTTPException(status_code=404, detail="Propuesta no encontrada")
 
+    from services.dspace_service import live_curation_snapshot
     res = await orchestrator.apply_curation(
         db=db,
         item=item,
@@ -248,7 +249,7 @@ async def curate_proposal(
         decision=payload.decision,
         edited_fields=payload.edited_fields,
         rejection_reason=payload.rejection_reason,
-        dspace_live_last_modified=None
+        **await live_curation_snapshot(db, item, payload.decision)
     )
     return res
 

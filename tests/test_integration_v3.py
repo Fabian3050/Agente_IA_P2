@@ -100,6 +100,99 @@ class TestIntegrationV3(unittest.TestCase):
         self.db.flush()
         return ds_item, prop
 
+    def test_fin_retry_exhausted_keeps_old_job(self):
+        _, prop = self._create_proposal("fin-retry", ProposalStatus.EN_REVISION, title="Retry paper")
+        old = Job(id_proposal=prop.id, stage="Recuperacion", status="Fallido", retry_count=3)
+        self.db.add(old)
+        self.db.commit()
+        mod = import_service_module("ms4_orchestrator", "api.dspace_router")
+        result = mod.requeue_item(str(prop.id), db=self.db, claims={"sub": str(uuid.uuid4())})
+        self.assertEqual(result["estado"], "PENDIENTE")
+        new = self.orchestrator._stage_job(self.db, prop, "Recuperacion")
+        self.assertNotEqual(new.id, old.id)
+        self.assertEqual(new.retry_count, 0)
+        self.assertEqual(old.retry_count, 3)
+        self.assertEqual(old.status, "Fallido")
+
+    def test_fin_approval_requires_new_exportable_field(self):
+        _, prop = self._create_proposal("fin-empty", ProposalStatus.EN_REVISION)
+        self.db.add(FieldProposal(id_proposal=prop.id, field_name="dc.description.abstract",
+                                  original_dspace_value="Original", proposed_value="Original"))
+        self.db.commit()
+        with self.assertRaises(ValueError):
+            asyncio.run(self.orchestrator.apply_curation(self.db, prop, uuid.uuid4(), "Aprobar",
+                                                        dspace_live_fields={"dc.description.abstract": ["Original"]}))
+        self.assertEqual(prop.status.name, ProposalStatus.EN_REVISION)
+
+    def test_fin_approval_live_conflict_invalidates(self):
+        _, prop = self._create_proposal("fin-conflict", ProposalStatus.EN_REVISION)
+        self.db.add(FieldProposal(id_proposal=prop.id, field_name="dc.subject", proposed_value="Propuesto"))
+        self.db.commit()
+        result = asyncio.run(self.orchestrator.apply_curation(self.db, prop, uuid.uuid4(), "Aprobar",
+                                                            dspace_live_fields={"dc.subject": ["Externo"]}))
+        self.assertEqual(result["result"], "INVALIDADA")
+        self.assertEqual(prop.field_proposals[0].field_status, "Invalidado")
+
+    def test_fin_recheck_previously_loaded_field(self):
+        _, prop = self._create_proposal("fin-removed", ProposalStatus.EXPORTADA)
+        self.db.add_all([
+            FieldProposal(id_proposal=prop.id, field_name="dc.description.abstract",
+                          final_value="Anterior", field_status="Cargado"),
+            FieldProposal(id_proposal=prop.id, field_name="dc.subject",
+                          final_value="Nuevo", field_status="Aprobado")])
+        self.db.commit()
+        result = self.orchestrator.mark_as_loaded(self.db, prop.id, dspace_live_fields={
+            "dc.description.abstract": [], "dc.subject": ["Nuevo"]})
+        self.assertNotEqual(result["result"], "CERRADA")
+
+    def test_fin_outbox_retry_same_job_and_stale_response(self):
+        _, prop = self._create_proposal("fin-broker", ProposalStatus.DETECTADA)
+        self.db.commit()
+        mod = import_service_module("ms4_orchestrator", "services.orchestrator_service")
+        with patch.object(mod, "publish_event", return_value=False) as pub:
+            self.assertFalse(self.orchestrator.dispatch_retrieval_async(self.db, prop))
+        original = pub.call_args.args[1]
+        ev = self.db.query(_ms4_models.OutboxEvent).filter_by(event_type="RETRIEVAL_REQUEST").one()
+        ev.processed_at = datetime.utcnow() - timedelta(minutes=6)
+        self.db.commit()
+        with patch.object(mod, "publish_event", return_value=True) as pub:
+            MS4Orchestrator().recover_retrieval_dispatches(self.db)
+        self.assertEqual(pub.call_args.args[1]["job_id"], original["job_id"])
+        self.orchestrator.handle_retrieval_response(self.db, {"proposal_id": str(prop.id), "job_id": str(uuid.uuid4()), "outcome": "ALTA_COINCIDENCIA"})
+        self.assertEqual(prop.status.name, ProposalStatus.EN_RECUPERACION)
+        self.orchestrator.handle_retrieval_response(self.db, {**original, "outcome": "ALTA_COINCIDENCIA", "consolidated": {"abstract": "Recuperado"}})
+        self.assertEqual(prop.status.name, ProposalStatus.EN_CLASIFICACION)
+        self.orchestrator.handle_retrieval_response(self.db, {**original, "outcome": "COINCIDENCIA_DUDOSA"})
+        self.assertEqual(prop.status.name, ProposalStatus.EN_CLASIFICACION)
+
+    def test_fin_state_event_matrix(self):
+        pa = import_service_module("ms4_orchestrator", "services.proposal_adapter")
+        for origin in ProposalStatus.ALL:
+            for event, targets in pa.EVENT_TARGETS.items():
+                for target in targets:
+                    allowed = (origin not in ProposalStatus.TERMINAL_STATES and
+                               origin in pa._EVENT_ORIGINS.get(event, set()) and
+                               (target == origin or target in pa.ALLOWED_TRANSITIONS[origin]))
+                    with self.subTest(origin=origin, event=event, target=target):
+                        _, prop = self._create_proposal(str(uuid.uuid4()), origin)
+                        if allowed:
+                            pa.transition_proposal(self.db, prop, target, event)
+                            self.assertEqual(prop.status.name, target)
+                        else:
+                            with self.assertRaises(pa.InvalidStateTransitionError):
+                                pa.transition_proposal(self.db, prop, target, event)
+                        self.db.rollback()
+
+    def test_fin_completeness_union_excludes_rejected_fields(self):
+        _, prop = self._create_proposal("fin-completeness", ProposalStatus.EN_REVISION)
+        self.db.add_all([
+            FieldProposal(id_proposal=prop.id, field_name="dc.subject", original_dspace_value="Original"),
+            FieldProposal(id_proposal=prop.id, field_name="dc.description.abstract", final_value="Nuevo"),
+            FieldProposal(id_proposal=prop.id, field_name="area_ocde", final_value="Invalidada", field_status="Invalidado")])
+        self.db.commit()
+        mod = import_service_module("ms4_orchestrator", "api.dspace_router")
+        self.assertEqual(mod.calculate_record_completitud(prop), (33, 17))
+
     def test_double_detection(self):
         ds_item, prop = self._create_proposal(
             uuid_dspace="uuid-item-001",
@@ -349,8 +442,12 @@ class TestIntegrationV3(unittest.TestCase):
     def test_coincidencia_dudosa_stops_for_curator(self):
         _, prop = self._create_proposal("uuid-dubious-001", ProposalStatus.EN_RECUPERACION, title="Ambigua")
         self.db.commit()
+        mod = import_service_module("ms4_orchestrator", "services.orchestrator_service")
+        with patch.object(mod, "publish_event", return_value=True) as pub:
+            self.orchestrator.dispatch_retrieval_async(self.db, prop)
+        payload = pub.call_args.args[1]
         self.orchestrator.handle_retrieval_response(self.db, {
-            "item_id": str(prop.id),
+            "item_id": str(prop.id), "job_id": payload["job_id"],
             "outcome": "COINCIDENCIA_DUDOSA",
             "consolidated": {},
         })
