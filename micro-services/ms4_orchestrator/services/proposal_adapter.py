@@ -667,6 +667,8 @@ def upsert_item_categories(
 def get_proposal_category_codes(db: Session, proposal: EnrichmentProposal) -> Dict[str, List[str]]:
     """Ordered current selections, not inferred by parsing display labels."""
     out = {"OCDE": [], "ODS": []}
+    if not proposal.categories:
+        return out
     rows = (db.query(ItemCategory, CategoryCatalog).join(CategoryCatalog, ItemCategory.id_category == CategoryCatalog.id)
             .filter(ItemCategory.id_proposal == proposal.id).order_by(ItemCategory.priority_order).all())
     for assignment, cat in rows:
